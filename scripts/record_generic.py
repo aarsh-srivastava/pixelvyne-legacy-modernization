@@ -1,8 +1,9 @@
 """Record Oracle's answers for the M2 generated tests (DRAFT prototype, not for merge).
 
 Reads the Oracle .sql files, samples the source data the generator needs from Oracle (keys and
-dates), generates the cases (app/validation/generic.py) and runs each one twice on Oracle,
-each run in its own rolled-back transaction: nothing is committed. Writes the recording only
+dates), generates the cases (app/validation/generic.py) and runs the whole set twice on Oracle,
+each run in its own rolled-back transaction: nothing is committed. After a case that ends in an
+error, the next one gets a fresh session. Writes the recording only
 when every case gave the same result both times (sequence-fed columns aside, as in
 run_edge_cases.py --record) and none hit a harness error.
 
@@ -19,9 +20,11 @@ Exit codes: 0 recorded; 1 not recorded (unstable or harness errors, listed); 2 n
 from __future__ import annotations
 
 import argparse
+import contextlib
 import datetime as dt
 import os
 import sys
+import time
 from collections import Counter
 from pathlib import Path
 
@@ -34,6 +37,26 @@ from app.validation import edge_corpus, generic  # noqa: E402
 
 HOST_DEFAULTS = {"ORACLE_DSN": "localhost:1521/FREEPDB1", "ORACLE_USER": "legacy", "ORACLE_PASSWORD": "legacy"}
 ORACLE_CALL_TIMEOUT_MS = 30_000
+
+
+PROBE_TIMEOUT_MS = 5_000
+
+
+def probe(conn, obj, case, tables, by_id) -> None:
+    """Environment check, printed only: run the first case that ended in an Oracle error again in
+    the same session, with a short timeout. On 23 Nov this repeat hung (DPY-4024) after
+    ORA-01438 in apply_raise, while a fresh session answered; this shows whether it still does."""
+    from app.validation.harness import _guarded
+    from app.validation.oracle_runner import run_oracle
+
+    conn.call_timeout = PROBE_TIMEOUT_MS
+    started = time.perf_counter()
+    again = _guarded("oracle", run_oracle, conn, obj, case, tables, by_id)
+    seconds = time.perf_counter() - started
+    conn.call_timeout = ORACLE_CALL_TIMEOUT_MS
+    code = again.error.code if again.error else "no error"
+    print(f"  Probe: {case.test_id} again in the same session after its error: {code} in {seconds:.1f} s "
+          f"({'the session is not usable after that error' if code.startswith('DPY-') else 'the session is fine'}).")
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -61,33 +84,53 @@ def main(argv: list[str] | None = None) -> int:
     def env(name: str) -> str:
         return os.getenv(name, HOST_DEFAULTS[name])
 
+    def connect():
+        conn = oracledb.connect(user=env("ORACLE_USER"), password=env("ORACLE_PASSWORD"), dsn=env("ORACLE_DSN"))
+        conn.call_timeout = ORACLE_CALL_TIMEOUT_MS
+        return conn
+
     try:
-        ora = oracledb.connect(user=env("ORACLE_USER"), password=env("ORACLE_PASSWORD"), dsn=env("ORACLE_DSN"))
+        ora = connect()
     except oracledb.Error as exc:
         print(f"Could not connect to Oracle ({type(exc).__name__}). Is the Oracle container running? Nothing was run.")
         return 2
-    ora.call_timeout = ORACLE_CALL_TIMEOUT_MS
     try:
         data = generic.sample_data(ora.cursor(), generic.sample_columns(objects))
         ora.rollback()
         generated = generic.generate(objects, columns, data, seed=args.seed, per_object=args.per_object)
         cases = generic.all_cases(generated)
-        print(f"Oracle {ora.version}: {len(cases)} generated case(s) for {len(generated)} object(s).")
-        first, second = {}, {}
-        for n, case in enumerate(cases, 1):
-            obj = by_id[case.object_id]
-            first[case.test_id] = _guarded("oracle", run_oracle, ora, obj, case, tables, by_id)
-            second[case.test_id] = _guarded("oracle", run_oracle, ora, obj, case, tables, by_id)
-            if n % 20 == 0:
-                print(f"  {n}/{len(cases)}", flush=True)
         version = ora.version
+        print(f"Oracle {version}, python-oracledb {oracledb.__version__} "
+              f"({'thin' if ora.thin else 'thick'} mode): {len(cases)} generated case(s) for {len(generated)} object(s).")
+        results: list[dict] = [{}, {}]
+        probed = False
+        # Two passes over the whole set, each case in its own rolled-back transaction. After a
+        # case that ended in an error the session is replaced, so no case runs in a session an
+        # earlier error left behind (see the probe below for why).
+        for pass_no, found in enumerate(results, 1):
+            for n, case in enumerate(cases, 1):
+                obj = by_id[case.object_id]
+                found[case.test_id] = result = _guarded("oracle", run_oracle, ora, obj, case, tables, by_id)
+                if result.error and not probed and result.error.code.startswith("ORA-"):
+                    probed = True
+                    probe(ora, obj, case, tables, by_id)
+                if result.error:
+                    with contextlib.suppress(oracledb.Error):
+                        ora.close()
+                    ora = connect()
+                if n % 40 == 0:
+                    print(f"  pass {pass_no}: {n}/{len(cases)}", flush=True)
+        first, second = results
     finally:
         ora.close()
 
     from app.validation.triage import unstable_cases   # same check as run_edge_cases.py --record
 
     unstable = sorted(unstable_cases(cases, first, second))
-    harness = sorted(k for k, r in first.items() if r.error and r.error.code == "HARNESS")
+    # a harness error, or an error from the driver (DPY-: timeouts, lost connections) rather than
+    # from Oracle, is never recorded as Oracle's answer
+    harness = sorted({k for run in (first, second) for k, r in run.items()
+                      if r.error and (r.error.code == "HARNESS" or r.error.code.startswith("DPY-"))})
     per_object = Counter(by_id[c.object_id].name for c in cases)
     errors = Counter(by_id[c.object_id].name for c in cases if first[c.test_id].error)
     print(f"\n{'object':22} {'cases':>5} {'Oracle errors':>14}")
