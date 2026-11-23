@@ -464,6 +464,9 @@ KNOWN_DIFFERENCES: dict[str, tuple[str, str]] = {
     # conversion's CAST(FLOOR(p_n) AS BIGINT) overflows (22003). New in M2; reported, not fixed here.
     **{test_id: ("translation_defect", "M2 finding: top_earners p_n beyond BIGINT overflows")
        for test_id in ("m2-top_earners-boundary-d441af4c", "m2-top_earners-combination-799c0092")},
+    # a name containing the SYS_CONNECT_BY_PATH separator: Oracle ORA-30004, the recorded Gemini view returns
+    # rows. The same defect as 7c's gen-oc-hierarchy-cef703cf (DEF-7c-1), found again by the B2 view rule.
+    "m2-org_chart-separator-265bcb43": ("translation_defect", "DEF-7c-1: org_chart separator in a name (ORA-30004)"),
 }
 
 
@@ -505,7 +508,8 @@ def test_db_m2_3_the_real_conversion_passes_every_generated_case(live, recording
             found[case.test_id] = (result.failure_class.value, result.reason)
     assert {k: v[0] for k, v in found.items()} == {k: v[0] for k, v in KNOWN_DIFFERENCES.items()}, found
     out_of_contract = {c.test_id for c in cases if not c.generation.in_contract}
-    assert {k for k, v in KNOWN_DIFFERENCES.items() if v[0] == "translation_defect"} <= out_of_contract
+    new_defects = {k for k, v in KNOWN_DIFFERENCES.items() if v[0] == "translation_defect" and "DEF-7c" not in v[1]}
+    assert new_defects <= out_of_contract   # anything new and in contract would need a decision first
 
 
 @needs_recording

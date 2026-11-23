@@ -1,0 +1,6994 @@
+{
+ "header": {
+  "case_count": 126,
+  "case_set_hash": "705cdb42cbc356e523219e3a39b4518cdd1c9700709c6e800870e3b0741ebaeb",
+  "data_sample": {
+   "rows": {
+    "employees": {
+     "base_salary": 240000,
+     "dept_id": 10,
+     "email": "asha@pv.test",
+     "emp_id": 101,
+     "full_name": "Asha Verma",
+     "hire_date": {
+      "$datetime": "2015-01-12T00:00:00"
+     },
+     "manager_id": null,
+     "perf_rating": "A",
+     "status": "ACTIVE"
+    }
+   },
+   "values": {
+    "employees.dept_id": [
+     10,
+     20,
+     30
+    ],
+    "employees.emp_id": [
+     101,
+     102,
+     103,
+     104,
+     105,
+     106,
+     107,
+     108,
+     109,
+     110,
+     111
+    ],
+    "employees.hire_date": [
+     {
+      "$datetime": "2015-01-12T00:00:00"
+     },
+     {
+      "$datetime": "2017-08-08T00:00:00"
+     },
+     {
+      "$datetime": "2018-06-01T00:00:00"
+     },
+     {
+      "$datetime": "2019-03-15T00:00:00"
+     },
+     {
+      "$datetime": "2020-10-05T00:00:00"
+     },
+     {
+      "$datetime": "2021-07-19T00:00:00"
+     },
+     {
+      "$datetime": "2022-11-30T00:00:00"
+     },
+     {
+      "$datetime": "2023-01-31T00:00:00"
+     },
+     {
+      "$datetime": "2024-02-29T00:00:00"
+     },
+     {
+      "$datetime": "2026-03-31T00:00:00"
+     },
+     {
+      "$datetime": "2026-09-17T00:00:00"
+     }
+    ]
+   }
+  },
+  "format": "m2-draft-3",
+  "generator_version": "m2.2-draft",
+  "oracle_version": "23.26.3.0.0",
+  "per_object": 12,
+  "recorded_at": "2026-11-23T11:46:07+00:00",
+  "results_sha256": "d1d51295725d557bbff93603ae6f60ff94fcd3ccd32440e5e421be186b914ffd",
+  "seed": 2000011,
+  "sources": {
+   "01_schema.sql": "87842e7d50f57c68ec75cbb058dd85a5f9f85be4033ea2dbf38b385e06afbb4c",
+   "02_seed_data.sql": "b02ab5e2e34f52b9d9e2fcf9c9b9069fbf61d66facb4fc5bc97800c6c832b33a",
+   "03_payroll_pkg.sql": "e4d4fd37b56deff488d6e634fd16c1cc1301755e0ee79300ff3ea689292c97da",
+   "04_functions.sql": "d445dfb6eba7f54f22ec7fa901fe6b793b697abc430ff5bf1d9851f6d74fe28e",
+   "05_procedures.sql": "438247cb11e026906b421fba8b2a26e72d94c75a0f9cc11e9d0256546093c684",
+   "06_triggers.sql": "2f33f39663e89090aee94a9eace7aacedcdba645dbb1bbd43ea53b6c9532d1bb",
+   "07_views.sql": "c8836e98eeed8c65f44cf4e15e6002ab0d750c6aeca08b56c7f248dc42f33f33"
+  }
+ },
+ "results": {
+  "m2-apply_raise-boundary-38e12b92": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "240000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-boundary-38e12b92"
+  },
+  "m2-apply_raise-boundary-6d3ad834": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-01438",
+    "context": "ORA-06512: at \"LEGACY.APPLY_RAISE\", line 16\nORA-06512: at line 1",
+    "message": "ORA-01438: value 240000000000000000237600 greater than specified precision (10, 2) for column "
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-boundary-6d3ad834"
+  },
+  "m2-apply_raise-boundary-81caa6e4": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-01438",
+    "context": "ORA-06512: at \"LEGACY.APPLY_RAISE\", line 16\nORA-06512: at line 1",
+    "message": "ORA-01438: value 2400240000 greater than specified precision (10, 2) for column "
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-boundary-81caa6e4"
+  },
+  "m2-apply_raise-boundary-8ed3cea7": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "242400"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "242400"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "asha@pv.test",
+        "emp_id": {
+         "$decimal": "101"
+        },
+        "full_name": "Asha Verma",
+        "hire_date": {
+         "$datetime": "2015-01-12T00:00:00"
+        },
+        "manager_id": null,
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "240000"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "asha@pv.test",
+        "emp_id": {
+         "$decimal": "101"
+        },
+        "full_name": "Asha Verma",
+        "hire_date": {
+         "$datetime": "2015-01-12T00:00:00"
+        },
+        "manager_id": null,
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "101"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "95"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "new_salary": {
+        "$decimal": "242400"
+       },
+       "old_salary": {
+        "$decimal": "240000"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-boundary-8ed3cea7"
+  },
+  "m2-apply_raise-boundary-f6481911": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "237600"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "237600"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "asha@pv.test",
+        "emp_id": {
+         "$decimal": "101"
+        },
+        "full_name": "Asha Verma",
+        "hire_date": {
+         "$datetime": "2015-01-12T00:00:00"
+        },
+        "manager_id": null,
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "240000"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "asha@pv.test",
+        "emp_id": {
+         "$decimal": "101"
+        },
+        "full_name": "Asha Verma",
+        "hire_date": {
+         "$datetime": "2015-01-12T00:00:00"
+        },
+        "manager_id": null,
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "101"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "96"
+       },
+       "change_type": "CUT",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "new_salary": {
+        "$decimal": "237600"
+       },
+       "old_salary": {
+        "$decimal": "240000"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-boundary-f6481911"
+  },
+  "m2-apply_raise-combination-0a17176d": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "-1"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-combination-0a17176d"
+  },
+  "m2-apply_raise-combination-23128616": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-01407",
+    "context": "ORA-06512: at \"LEGACY.APPLY_RAISE\", line 16\nORA-06512: at line 1",
+    "message": "ORA-01407: cannot update (\"LEGACY\".\"EMPLOYEES\".\"BASE_SALARY\") to NULL"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-combination-23128616"
+  },
+  "m2-apply_raise-combination-d290b870": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-01438",
+    "context": "ORA-06512: at \"LEGACY.APPLY_RAISE\", line 16\nORA-06512: at line 1",
+    "message": "ORA-01438: value 1200120000 greater than specified precision (10, 2) for column "
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-combination-d290b870"
+  },
+  "m2-apply_raise-missing_key-39911c85": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "-1"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-missing_key-39911c85"
+  },
+  "m2-apply_raise-null-96174bc5": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-01407",
+    "context": "ORA-06512: at \"LEGACY.APPLY_RAISE\", line 16\nORA-06512: at line 1",
+    "message": "ORA-01407: cannot update (\"LEGACY\".\"EMPLOYEES\".\"BASE_SALARY\") to NULL"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-null-96174bc5"
+  },
+  "m2-apply_raise-null-9a8b44b0": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "-1"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-apply_raise-null-9a8b44b0"
+  },
+  "m2-apply_raise-valid-0f659cbb": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "480000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "480000"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "asha@pv.test",
+        "emp_id": {
+         "$decimal": "101"
+        },
+        "full_name": "Asha Verma",
+        "hire_date": {
+         "$datetime": "2015-01-12T00:00:00"
+        },
+        "manager_id": null,
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "240000"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "asha@pv.test",
+        "emp_id": {
+         "$decimal": "101"
+        },
+        "full_name": "Asha Verma",
+        "hire_date": {
+         "$datetime": "2015-01-12T00:00:00"
+        },
+        "manager_id": null,
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "101"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "87"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "new_salary": {
+        "$decimal": "480000"
+       },
+       "old_salary": {
+        "$decimal": "240000"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-0f659cbb"
+  },
+  "m2-apply_raise-valid-1f99126e": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "202001.5"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "202001.5"
+        },
+        "dept_id": {
+         "$decimal": "30"
+        },
+        "email": "ira@pv.test",
+        "emp_id": {
+         "$decimal": "111"
+        },
+        "full_name": "Ira Kapoor",
+        "hire_date": {
+         "$datetime": "2020-10-05T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "103"
+        },
+        "perf_rating": "C",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "101000.75"
+        },
+        "dept_id": {
+         "$decimal": "30"
+        },
+        "email": "ira@pv.test",
+        "emp_id": {
+         "$decimal": "111"
+        },
+        "full_name": "Ira Kapoor",
+        "hire_date": {
+         "$datetime": "2020-10-05T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "103"
+        },
+        "perf_rating": "C",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "111"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "94"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "new_salary": {
+        "$decimal": "202001.5"
+       },
+       "old_salary": {
+        "$decimal": "101000.75"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-1f99126e"
+  },
+  "m2-apply_raise-valid-35883ebc": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "240000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "240000"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "rohan@pv.test",
+        "emp_id": {
+         "$decimal": "102"
+        },
+        "full_name": "Rohan Mehta",
+        "hire_date": {
+         "$datetime": "2018-06-01T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "101"
+        },
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "120000"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "rohan@pv.test",
+        "emp_id": {
+         "$decimal": "102"
+        },
+        "full_name": "Rohan Mehta",
+        "hire_date": {
+         "$datetime": "2018-06-01T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "101"
+        },
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "102"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "88"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "new_salary": {
+        "$decimal": "240000"
+       },
+       "old_salary": {
+        "$decimal": "120000"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-35883ebc"
+  },
+  "m2-apply_raise-valid-3a5c257c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "170001"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "170001"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "neha@pv.test",
+        "emp_id": {
+         "$decimal": "105"
+        },
+        "full_name": "Neha Gupta",
+        "hire_date": {
+         "$datetime": "2022-11-30T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "102"
+        },
+        "perf_rating": "C",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "85000.5"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "neha@pv.test",
+        "emp_id": {
+         "$decimal": "105"
+        },
+        "full_name": "Neha Gupta",
+        "hire_date": {
+         "$datetime": "2022-11-30T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "102"
+        },
+        "perf_rating": "C",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "105"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "90"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "new_salary": {
+        "$decimal": "170001"
+       },
+       "old_salary": {
+        "$decimal": "85000.5"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-3a5c257c"
+  },
+  "m2-apply_raise-valid-659b4d54": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "300000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "300000"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "dev@pv.test",
+        "emp_id": {
+         "$decimal": "110"
+        },
+        "full_name": "Dev Malhotra",
+        "hire_date": {
+         "$datetime": "2017-08-08T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "101"
+        },
+        "perf_rating": "B",
+        "status": "INACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "150000"
+        },
+        "dept_id": {
+         "$decimal": "10"
+        },
+        "email": "dev@pv.test",
+        "emp_id": {
+         "$decimal": "110"
+        },
+        "full_name": "Dev Malhotra",
+        "hire_date": {
+         "$datetime": "2017-08-08T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "101"
+        },
+        "perf_rating": "B",
+        "status": "INACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "110"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "93"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "110"
+       },
+       "new_salary": {
+        "$decimal": "300000"
+       },
+       "old_salary": {
+        "$decimal": "150000"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-659b4d54"
+  },
+  "m2-apply_raise-valid-6de7fc9a": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "170001"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "170001"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "karan@pv.test",
+        "emp_id": {
+         "$decimal": "104"
+        },
+        "full_name": "Karan Singh",
+        "hire_date": {
+         "$datetime": "2021-07-19T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "102"
+        },
+        "perf_rating": "B",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "85000.5"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "karan@pv.test",
+        "emp_id": {
+         "$decimal": "104"
+        },
+        "full_name": "Karan Singh",
+        "hire_date": {
+         "$datetime": "2021-07-19T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "102"
+        },
+        "perf_rating": "B",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "104"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "89"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "new_salary": {
+        "$decimal": "170001"
+       },
+       "old_salary": {
+        "$decimal": "85000.5"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-6de7fc9a"
+  },
+  "m2-apply_raise-valid-76e6b56b": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "144000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "144000"
+        },
+        "dept_id": {
+         "$decimal": "30"
+        },
+        "email": "sana@pv.test",
+        "emp_id": {
+         "$decimal": "107"
+        },
+        "full_name": "Sana Khan",
+        "hire_date": {
+         "$datetime": "2024-02-29T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "103"
+        },
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "72000"
+        },
+        "dept_id": {
+         "$decimal": "30"
+        },
+        "email": "sana@pv.test",
+        "emp_id": {
+         "$decimal": "107"
+        },
+        "full_name": "Sana Khan",
+        "hire_date": {
+         "$datetime": "2024-02-29T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "103"
+        },
+        "perf_rating": "A",
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "107"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "91"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "new_salary": {
+        "$decimal": "144000"
+       },
+       "old_salary": {
+        "$decimal": "72000"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-76e6b56b"
+  },
+  "m2-apply_raise-valid-9a995a2c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_new_salary": {
+     "$decimal": "112000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [],
+     "table": "employees",
+     "updated": [
+      {
+       "after": {
+        "base_salary": {
+         "$decimal": "112000"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "arjun@pv.test",
+        "emp_id": {
+         "$decimal": "108"
+        },
+        "full_name": "Arjun Das",
+        "hire_date": {
+         "$datetime": "2026-03-31T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "104"
+        },
+        "perf_rating": null,
+        "status": "ACTIVE"
+       },
+       "before": {
+        "base_salary": {
+         "$decimal": "56000"
+        },
+        "dept_id": {
+         "$decimal": "20"
+        },
+        "email": "arjun@pv.test",
+        "emp_id": {
+         "$decimal": "108"
+        },
+        "full_name": "Arjun Das",
+        "hire_date": {
+         "$datetime": "2026-03-31T00:00:00"
+        },
+        "manager_id": {
+         "$decimal": "104"
+        },
+        "perf_rating": null,
+        "status": "ACTIVE"
+       },
+       "key": {
+        "emp_id": {
+         "$decimal": "108"
+        }
+       }
+      }
+     ]
+    },
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "audit_id": {
+        "$decimal": "92"
+       },
+       "change_type": "RAISE",
+       "changed_on": {
+        "$datetime": "2026-11-23T00:00:00"
+       },
+       "emp_id": {
+        "$decimal": "108"
+       },
+       "new_salary": {
+        "$decimal": "112000"
+       },
+       "old_salary": {
+        "$decimal": "56000"
+       }
+      }
+     ],
+     "table": "salary_audit",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-apply_raise-valid-9a995a2c"
+  },
+  "m2-calc_bonus-boundary-720cb11e": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-06502",
+    "context": "ORA-06512: at \"LEGACY.CALC_BONUS\", line 15\nORA-06512: at line 1",
+    "message": "ORA-06502: PL/SQL: value or conversion error: character string buffer too small"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-boundary-720cb11e"
+  },
+  "m2-calc_bonus-boundary-8ff929be": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-06502",
+    "context": "ORA-06512: at \"LEGACY.CALC_BONUS\", line 15\nORA-06512: at line 1",
+    "message": "ORA-06502: PL/SQL: value or conversion error: character string buffer too small"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-boundary-8ff929be"
+  },
+  "m2-calc_bonus-boundary-f69b8a2d": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-06502",
+    "context": "ORA-06512: at \"LEGACY.CALC_BONUS\", line 15\nORA-06512: at line 1",
+    "message": "ORA-06502: PL/SQL: value or conversion error: character string buffer too small"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-boundary-f69b8a2d"
+  },
+  "m2-calc_bonus-combination-c9b6bc93": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "24000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-combination-c9b6bc93"
+  },
+  "m2-calc_bonus-combination-d5fb5d8d": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "14400"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-combination-d5fb5d8d"
+  },
+  "m2-calc_bonus-combination-f2643ad5": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-06502",
+    "context": "ORA-06512: at \"LEGACY.CALC_BONUS\", line 15\nORA-06512: at line 1",
+    "message": "ORA-06502: PL/SQL: value or conversion error: character string buffer too small"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-combination-f2643ad5"
+  },
+  "m2-calc_bonus-empty_string-5112dd99": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "48000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-empty_string-5112dd99"
+  },
+  "m2-calc_bonus-missing_key-689cc1f5": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-01403",
+    "context": "ORA-06512: at \"LEGACY.CALC_BONUS\", line 9\nORA-06512: at line 1",
+    "message": "ORA-01403: no data found"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-missing_key-689cc1f5"
+  },
+  "m2-calc_bonus-null-3f0226c1": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "48000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-null-3f0226c1"
+  },
+  "m2-calc_bonus-null-696422d0": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-01403",
+    "context": "ORA-06512: at \"LEGACY.CALC_BONUS\", line 9\nORA-06512: at line 1",
+    "message": "ORA-01403: no data found"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-null-696422d0"
+  },
+  "m2-calc_bonus-valid-0fc6b672": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "20200.15"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-0fc6b672"
+  },
+  "m2-calc_bonus-valid-13e9aa4f": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "12000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-13e9aa4f"
+  },
+  "m2-calc_bonus-valid-463ff0d1": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "24000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-463ff0d1"
+  },
+  "m2-calc_bonus-valid-5b413c66": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "48000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-5b413c66"
+  },
+  "m2-calc_bonus-valid-74bd15dc": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "17000.1"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-74bd15dc"
+  },
+  "m2-calc_bonus-valid-778e0d3a": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "11200"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-778e0d3a"
+  },
+  "m2-calc_bonus-valid-9ba1ac44": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "17000.1"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-9ba1ac44"
+  },
+  "m2-calc_bonus-valid-b48a20cd": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "30000"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-b48a20cd"
+  },
+  "m2-calc_bonus-valid-fdddefe7": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_bonus": {
+     "$decimal": "14400"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-calc_bonus-valid-fdddefe7"
+  },
+  "m2-close_month-boundary-4280325f": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-4280325f"
+  },
+  "m2-close_month-boundary-6d8723ab": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-6d8723ab"
+  },
+  "m2-close_month-boundary-6fefe5c3": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-6fefe5c3"
+  },
+  "m2-close_month-boundary-7c9a1097": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-7c9a1097"
+  },
+  "m2-close_month-boundary-7ca9119a": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-7ca9119a"
+  },
+  "m2-close_month-boundary-ab0422d5": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-ab0422d5"
+  },
+  "m2-close_month-boundary-b23977bf": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-b23977bf"
+  },
+  "m2-close_month-boundary-c05c2c8c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-boundary-c05c2c8c"
+  },
+  "m2-close_month-null-90fa2061": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-null-90fa2061"
+  },
+  "m2-close_month-valid-e17dc67c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_total": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-close_month-valid-e17dc67c"
+  },
+  "m2-get_emp_grade-missing_key-6f6c6fb5": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-missing_key-6f6c6fb5"
+  },
+  "m2-get_emp_grade-null-ab32b03d": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-null-ab32b03d"
+  },
+  "m2-get_emp_grade-valid-18a4b06c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "G1-STANDARD",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-18a4b06c"
+  },
+  "m2-get_emp_grade-valid-6e16cb88": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "G2-STANDARD",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-6e16cb88"
+  },
+  "m2-get_emp_grade-valid-7c800407": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "UNRATED-STANDARD",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-7c800407"
+  },
+  "m2-get_emp_grade-valid-b6d6e3c6": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "G2-SENIOR",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-b6d6e3c6"
+  },
+  "m2-get_emp_grade-valid-c67f5cf3": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "G3-SENIOR",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-c67f5cf3"
+  },
+  "m2-get_emp_grade-valid-c9dbdcc3": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "G1-SENIOR",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-c9dbdcc3"
+  },
+  "m2-get_emp_grade-valid-cfe22f4d": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "G1-SENIOR",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-cfe22f4d"
+  },
+  "m2-get_emp_grade-valid-d2be3d90": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "G3-STANDARD",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-get_emp_grade-valid-d2be3d90"
+  },
+  "m2-monthly_payroll-boundary-0d8a69ce": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2161"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2163"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2168"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2164"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2165"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "1"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "206.9"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2167"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2166"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2162"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-0d8a69ce"
+  },
+  "m2-monthly_payroll-boundary-19bdb213": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2178"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2177"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "6000"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2182"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2183"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2179"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2180"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2181"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2176"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-19bdb213"
+  },
+  "m2-monthly_payroll-boundary-19f1ce31": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "3"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2019-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2019-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2220"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2019-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2019-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2222"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2019-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2019-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2221"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-19f1ce31"
+  },
+  "m2-monthly_payroll-boundary-46be05fa": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "1"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2015-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2015-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2216"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-46be05fa"
+  },
+  "m2-monthly_payroll-boundary-4a24caab": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2205"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2203"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2202"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2204"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2206"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2200"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2201"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2207"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-4a24caab"
+  },
+  "m2-monthly_payroll-boundary-50d3e680": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2192"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2198"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2199"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2193"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2195"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2194"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2196"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2197"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-50d3e680"
+  },
+  "m2-monthly_payroll-boundary-5de92acd": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "7"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2023-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2023-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2171"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2023-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2172"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "7083.38"
+       },
+       "pay_month": {
+        "$datetime": "2023-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2173"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2023-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2175"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "5333.33"
+       },
+       "pay_month": {
+        "$datetime": "2023-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2174"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2023-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2169"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2023-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2170"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-5de92acd"
+  },
+  "m2-monthly_payroll-boundary-7bdb8142": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "2"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2018-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2018-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2219"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2018-12-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2018-12-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2218"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-7bdb8142"
+  },
+  "m2-monthly_payroll-boundary-7c4219d7": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "4"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2021-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2021-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2224"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2021-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2021-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2225"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2021-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2021-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2226"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2021-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2021-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2223"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-7c4219d7"
+  },
+  "m2-monthly_payroll-boundary-832e6a95": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "7"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2023-05-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2023-05-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2233"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-05-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2023-05-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2235"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-05-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2023-05-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2238"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-05-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "5333.33"
+       },
+       "pay_month": {
+        "$datetime": "2023-05-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2237"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-05-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2023-05-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2236"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-05-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2023-05-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2234"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-05-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2023-05-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2232"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-832e6a95"
+  },
+  "m2-monthly_payroll-boundary-8c0dd998": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "7"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2159"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2155"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2156"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2157"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2158"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2160"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2154"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-8c0dd998"
+  },
+  "m2-monthly_payroll-boundary-90a98f00": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "10"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2270"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2265"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2266"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2273"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2264"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2268"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "108"
+       },
+       "gross_pay": {
+        "$decimal": "7166.67"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2271"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "109"
+       },
+       "gross_pay": {
+        "$decimal": "6666.67"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2272"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2269"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2027-03-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2027-03-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2267"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-90a98f00"
+  },
+  "m2-monthly_payroll-boundary-950c37af": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "5"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2022-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2022-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2230"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2022-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2022-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2229"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2022-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2022-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2227"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2022-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2022-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2231"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2022-01-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2022-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2228"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-950c37af"
+  },
+  "m2-monthly_payroll-boundary-bc8595cd": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2248"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2252"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2246"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2249"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2250"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2251"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2247"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-08-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-08-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2253"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-bc8595cd"
+  },
+  "m2-monthly_payroll-boundary-dfa41db3": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "7"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2023-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2023-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2239"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2023-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2244"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2023-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2241"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2023-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2242"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2023-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2240"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2023-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2245"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2023-07-31T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2023-07-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2243"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-dfa41db3"
+  },
+  "m2-monthly_payroll-boundary-e2f81032": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2184"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2186"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2185"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2187"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2188"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2191"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "6000"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2190"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2189"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-e2f81032"
+  },
+  "m2-monthly_payroll-boundary-e996f830": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2209"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2214"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2210"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2212"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2215"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2208"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2213"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "31"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2025-01-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2211"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-e996f830"
+  },
+  "m2-monthly_payroll-boundary-ec1c730b": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "1"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2018-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2018-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2217"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-ec1c730b"
+  },
+  "m2-monthly_payroll-boundary-f3f661e7": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "10"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "14"
+       },
+       "emp_id": {
+        "$decimal": "109"
+       },
+       "gross_pay": {
+        "$decimal": "1944.44"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2262"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "108"
+       },
+       "gross_pay": {
+        "$decimal": "7166.67"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2261"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2255"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2254"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2259"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2260"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2263"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2258"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2256"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2257"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-boundary-f3f661e7"
+  },
+  "m2-monthly_payroll-month_end-6b85a8f7": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "9"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "2111"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2282"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2277"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2274"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2279"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2275"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2280"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2276"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2278"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-02-28T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "28"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2026-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2281"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-month_end-6b85a8f7"
+  },
+  "m2-monthly_payroll-month_end-6cc1c10c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "11"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "2114"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2314"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2307"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2304"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2305"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2309"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2310"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "14"
+       },
+       "emp_id": {
+        "$decimal": "109"
+       },
+       "gross_pay": {
+        "$decimal": "1944.44"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2312"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2308"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "108"
+       },
+       "gross_pay": {
+        "$decimal": "7166.67"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2311"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2313"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-09-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2026-09-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2306"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-month_end-6cc1c10c"
+  },
+  "m2-monthly_payroll-month_end-b37132ff": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "10"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "2113"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2303"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2294"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2299"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2296"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2298"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2295"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "108"
+       },
+       "gross_pay": {
+        "$decimal": "4666.67"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2301"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2297"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2300"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2026-04-30T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2026-04-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2302"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-month_end-b37132ff"
+  },
+  "m2-monthly_payroll-month_end-b432b6b3": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "11"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2286"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2287"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "109"
+       },
+       "gross_pay": {
+        "$decimal": "6666.67"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2291"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2292"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "108"
+       },
+       "gross_pay": {
+        "$decimal": "7166.67"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2290"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2285"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2283"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "2112"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2293"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2284"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "8500"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2289"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2028-02-29T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "29"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2028-02-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2288"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-month_end-b432b6b3"
+  },
+  "m2-monthly_payroll-null-f828bd39": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "0"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-monthly_payroll-null-f828bd39"
+  },
+  "m2-monthly_payroll-valid-164a5792": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {
+    "p_rows_out": {
+     "$decimal": "8"
+    }
+   },
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [
+    {
+     "deleted": [],
+     "inserted": [
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "101"
+       },
+       "gross_pay": {
+        "$decimal": "22500"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2146"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "102"
+       },
+       "gross_pay": {
+        "$decimal": "12500"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2147"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "104"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2149"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "111"
+       },
+       "gross_pay": {
+        "$decimal": "10916.73"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2153"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "103"
+       },
+       "gross_pay": {
+        "$decimal": "10666.67"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2148"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "107"
+       },
+       "gross_pay": {
+        "$decimal": "6000"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2152"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "105"
+       },
+       "gross_pay": {
+        "$decimal": "9583.38"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2150"
+       }
+      },
+      {
+       "created_at": {
+        "$datetime": "2024-06-15T00:00:00"
+       },
+       "days_worked": {
+        "$decimal": "30"
+       },
+       "emp_id": {
+        "$decimal": "106"
+       },
+       "gross_pay": {
+        "$decimal": "7833.33"
+       },
+       "pay_month": {
+        "$datetime": "2024-06-01T00:00:00"
+       },
+       "run_id": {
+        "$decimal": "2151"
+       }
+      }
+     ],
+     "table": "payroll_runs",
+     "updated": []
+    }
+   ],
+   "test_id": "m2-monthly_payroll-valid-164a5792"
+  },
+  "m2-net_pay-boundary-0054edf9": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "-0.9"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-0054edf9"
+  },
+  "m2-net_pay-boundary-155517d8": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "0.45"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-155517d8"
+  },
+  "m2-net_pay-boundary-1d5bda36": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "2.03"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-1d5bda36"
+  },
+  "m2-net_pay-boundary-216278fd": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "900000"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-216278fd"
+  },
+  "m2-net_pay-boundary-30a43350": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "0"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-30a43350"
+  },
+  "m2-net_pay-boundary-6efeb11f": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "0.11"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-6efeb11f"
+  },
+  "m2-net_pay-boundary-985fe883": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "0.9"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-985fe883"
+  },
+  "m2-net_pay-boundary-9ffedcda": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "89999999999999999999.1"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-9ffedcda"
+  },
+  "m2-net_pay-boundary-a6f00cbc": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "-0.23"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-a6f00cbc"
+  },
+  "m2-net_pay-boundary-bb9384ea": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "0.23"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-bb9384ea"
+  },
+  "m2-net_pay-boundary-e24dee79": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "11111.11"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-e24dee79"
+  },
+  "m2-net_pay-boundary-f8405233": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "2.25"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-boundary-f8405233"
+  },
+  "m2-net_pay-null-bc4df13c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "0"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-null-bc4df13c"
+  },
+  "m2-net_pay-valid-62f6a428": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": {
+    "$decimal": "90"
+   },
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-net_pay-valid-62f6a428"
+  },
+  "m2-org_chart-boundary-6e36c136": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": [
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "101"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "102"
+     },
+     "full_name": "Rohan Mehta",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "104"
+     },
+     "full_name": "Karan Singh",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "108"
+     },
+     "full_name": "Arjun Das",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Arjun Das"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "109"
+     },
+     "full_name": "Meera Iyer",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Meera Iyer"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "105"
+     },
+     "full_name": "Neha Gupta",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Neha Gupta"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "103"
+     },
+     "full_name": "Priya Nair",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "106"
+     },
+     "full_name": "Vikram Rao",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Vikram Rao"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "107"
+     },
+     "full_name": "Sana Khan",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Sana Khan"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "111"
+     },
+     "full_name": "Ira Kapoor",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Ira Kapoor"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "110"
+     },
+     "full_name": "Dev Malhotra",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Dev Malhotra"
+    },
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "2116"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    }
+   ],
+   "table_diffs": [],
+   "test_id": "m2-org_chart-boundary-6e36c136"
+  },
+  "m2-org_chart-boundary-c54c6cc3": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": [
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "101"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "102"
+     },
+     "full_name": "Rohan Mehta",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "104"
+     },
+     "full_name": "Karan Singh",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "108"
+     },
+     "full_name": "Arjun Das",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Arjun Das"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "109"
+     },
+     "full_name": "Meera Iyer",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Meera Iyer"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "105"
+     },
+     "full_name": "Neha Gupta",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Neha Gupta"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "103"
+     },
+     "full_name": "Priya Nair",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "106"
+     },
+     "full_name": "Vikram Rao",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Vikram Rao"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "107"
+     },
+     "full_name": "Sana Khan",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Sana Khan"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "111"
+     },
+     "full_name": "Ira Kapoor",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Ira Kapoor"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "110"
+     },
+     "full_name": "Dev Malhotra",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Dev Malhotra"
+    },
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "2115"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    }
+   ],
+   "table_diffs": [],
+   "test_id": "m2-org_chart-boundary-c54c6cc3"
+  },
+  "m2-org_chart-boundary-f20d2392": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": [
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "101"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "102"
+     },
+     "full_name": "Rohan Mehta",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "104"
+     },
+     "full_name": "Karan Singh",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "108"
+     },
+     "full_name": "Arjun Das",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Arjun Das"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "109"
+     },
+     "full_name": "Meera Iyer",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Meera Iyer"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "105"
+     },
+     "full_name": "Neha Gupta",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Neha Gupta"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "103"
+     },
+     "full_name": "Priya Nair",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "106"
+     },
+     "full_name": "Vikram Rao",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Vikram Rao"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "107"
+     },
+     "full_name": "Sana Khan",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Sana Khan"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "111"
+     },
+     "full_name": "Ira Kapoor",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Ira Kapoor"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "110"
+     },
+     "full_name": "Dev Malhotra",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Dev Malhotra"
+    },
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "2114"
+     },
+     "full_name": "O'Brien",
+     "manager_id": null,
+     "reporting_line": " > O'Brien"
+    }
+   ],
+   "table_diffs": [],
+   "test_id": "m2-org_chart-boundary-f20d2392"
+  },
+  "m2-org_chart-null-0ef9cc2c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": [
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "101"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "102"
+     },
+     "full_name": "Rohan Mehta",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "104"
+     },
+     "full_name": "Karan Singh",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "108"
+     },
+     "full_name": "Arjun Das",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Arjun Das"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "109"
+     },
+     "full_name": "Meera Iyer",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Meera Iyer"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "105"
+     },
+     "full_name": "Neha Gupta",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Neha Gupta"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "103"
+     },
+     "full_name": "Priya Nair",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "106"
+     },
+     "full_name": "Vikram Rao",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Vikram Rao"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "107"
+     },
+     "full_name": "Sana Khan",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Sana Khan"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "111"
+     },
+     "full_name": "Ira Kapoor",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Ira Kapoor"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "110"
+     },
+     "full_name": "Dev Malhotra",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Dev Malhotra"
+    },
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "2113"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    }
+   ],
+   "table_diffs": [],
+   "test_id": "m2-org_chart-null-0ef9cc2c"
+  },
+  "m2-org_chart-null-700e5689": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": [
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "101"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "102"
+     },
+     "full_name": "Rohan Mehta",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "104"
+     },
+     "full_name": "Karan Singh",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "108"
+     },
+     "full_name": "Arjun Das",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Arjun Das"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "109"
+     },
+     "full_name": "Meera Iyer",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Meera Iyer"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "105"
+     },
+     "full_name": "Neha Gupta",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Neha Gupta"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "103"
+     },
+     "full_name": "Priya Nair",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "106"
+     },
+     "full_name": "Vikram Rao",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Vikram Rao"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "107"
+     },
+     "full_name": "Sana Khan",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Sana Khan"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "111"
+     },
+     "full_name": "Ira Kapoor",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Ira Kapoor"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "110"
+     },
+     "full_name": "Dev Malhotra",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Dev Malhotra"
+    },
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "2112"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    }
+   ],
+   "table_diffs": [],
+   "test_id": "m2-org_chart-null-700e5689"
+  },
+  "m2-org_chart-null-d3e9ebd9": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": [
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "101"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "102"
+     },
+     "full_name": "Rohan Mehta",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "104"
+     },
+     "full_name": "Karan Singh",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "108"
+     },
+     "full_name": "Arjun Das",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Arjun Das"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "109"
+     },
+     "full_name": "Meera Iyer",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Meera Iyer"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "105"
+     },
+     "full_name": "Neha Gupta",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Neha Gupta"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "103"
+     },
+     "full_name": "Priya Nair",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "106"
+     },
+     "full_name": "Vikram Rao",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Vikram Rao"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "107"
+     },
+     "full_name": "Sana Khan",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Sana Khan"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "111"
+     },
+     "full_name": "Ira Kapoor",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Ira Kapoor"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "110"
+     },
+     "full_name": "Dev Malhotra",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Dev Malhotra"
+    },
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "2111"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    }
+   ],
+   "table_diffs": [],
+   "test_id": "m2-org_chart-null-d3e9ebd9"
+  },
+  "m2-org_chart-separator-265bcb43": {
+   "engine": "oracle",
+   "error": {
+    "code": "ORA-30004",
+    "context": null,
+    "message": "ORA-30004: when using SYS_CONNECT_BY_PATH function, cannot have separator as part of column value"
+   },
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-org_chart-separator-265bcb43"
+  },
+  "m2-org_chart-valid-264566d0": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": [
+    {
+     "depth": {
+      "$decimal": "1"
+     },
+     "emp_id": {
+      "$decimal": "101"
+     },
+     "full_name": "Asha Verma",
+     "manager_id": null,
+     "reporting_line": " > Asha Verma"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "102"
+     },
+     "full_name": "Rohan Mehta",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "104"
+     },
+     "full_name": "Karan Singh",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "108"
+     },
+     "full_name": "Arjun Das",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Arjun Das"
+    },
+    {
+     "depth": {
+      "$decimal": "4"
+     },
+     "emp_id": {
+      "$decimal": "109"
+     },
+     "full_name": "Meera Iyer",
+     "manager_id": {
+      "$decimal": "104"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Karan Singh > Meera Iyer"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "105"
+     },
+     "full_name": "Neha Gupta",
+     "manager_id": {
+      "$decimal": "102"
+     },
+     "reporting_line": " > Asha Verma > Rohan Mehta > Neha Gupta"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "103"
+     },
+     "full_name": "Priya Nair",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "106"
+     },
+     "full_name": "Vikram Rao",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Vikram Rao"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "107"
+     },
+     "full_name": "Sana Khan",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Sana Khan"
+    },
+    {
+     "depth": {
+      "$decimal": "3"
+     },
+     "emp_id": {
+      "$decimal": "111"
+     },
+     "full_name": "Ira Kapoor",
+     "manager_id": {
+      "$decimal": "103"
+     },
+     "reporting_line": " > Asha Verma > Priya Nair > Ira Kapoor"
+    },
+    {
+     "depth": {
+      "$decimal": "2"
+     },
+     "emp_id": {
+      "$decimal": "110"
+     },
+     "full_name": "Dev Malhotra",
+     "manager_id": {
+      "$decimal": "101"
+     },
+     "reporting_line": " > Asha Verma > Dev Malhotra"
+    }
+   ],
+   "table_diffs": [],
+   "test_id": "m2-org_chart-valid-264566d0"
+  },
+  "m2-top_earners-boundary-0a789e92": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-0a789e92"
+  },
+  "m2-top_earners-boundary-1ca6e709": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-1ca6e709"
+  },
+  "m2-top_earners-boundary-32e7c5b2": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-32e7c5b2"
+  },
+  "m2-top_earners-boundary-3656f119": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Asha Verma",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-3656f119"
+  },
+  "m2-top_earners-boundary-48b530ec": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-48b530ec"
+  },
+  "m2-top_earners-boundary-680f1243": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Asha Verma",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-680f1243"
+  },
+  "m2-top_earners-boundary-79bfd3c2": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Asha Verma",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-79bfd3c2"
+  },
+  "m2-top_earners-boundary-7e0a35ea": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Asha Verma",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-7e0a35ea"
+  },
+  "m2-top_earners-boundary-c1fcaa71": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-c1fcaa71"
+  },
+  "m2-top_earners-boundary-d441af4c": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Asha Verma",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-d441af4c"
+  },
+  "m2-top_earners-boundary-e3b9778b": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-e3b9778b"
+  },
+  "m2-top_earners-boundary-f33da4c3": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Asha Verma",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-boundary-f33da4c3"
+  },
+  "m2-top_earners-combination-3e05e55f": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-combination-3e05e55f"
+  },
+  "m2-top_earners-combination-69c259db": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-combination-69c259db"
+  },
+  "m2-top_earners-combination-799c0092": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Rohan Mehta, Karan Singh, Neha Gupta, Arjun Das, Meera Iyer",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-combination-799c0092"
+  },
+  "m2-top_earners-missing_key-39dbc2e8": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-missing_key-39dbc2e8"
+  },
+  "m2-top_earners-null-ebe8c7e7": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-null-ebe8c7e7"
+  },
+  "m2-top_earners-null-fadf5e50": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": null,
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-null-fadf5e50"
+  },
+  "m2-top_earners-valid-2e171382": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Ira Kapoor, Priya Nair, Sana Khan, Vikram Rao",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-valid-2e171382"
+  },
+  "m2-top_earners-valid-5afe03eb": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Asha Verma",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-valid-5afe03eb"
+  },
+  "m2-top_earners-valid-8f4f81d5": {
+   "engine": "oracle",
+   "error": null,
+   "out_params": {},
+   "return_value": "Rohan Mehta, Karan Singh, Neha Gupta, Arjun Das, Meera Iyer",
+   "rows": null,
+   "table_diffs": [],
+   "test_id": "m2-top_earners-valid-8f4f81d5"
+  }
+ }
+}
