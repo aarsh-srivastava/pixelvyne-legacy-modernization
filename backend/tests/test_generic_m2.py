@@ -47,13 +47,14 @@ GET_EMP_GRADE, TOP_EARNERS, NET_PAY = ("function:legacy.get_emp_grade", "functio
 CALC_BONUS, APPLY_RAISE, MONTHLY_PAYROLL = ("procedure:legacy.calc_bonus", "procedure:legacy.apply_raise",
                                             "procedure:legacy.monthly_payroll")
 CLOSE_MONTH = "procedure:legacy.payroll_pkg.close_month"
+ORG_CHART = "view:legacy.org_chart"
 
 
 # --- 1. generation, no database ------------------------------------------------------------------
 
-def test_every_function_and_procedure_gets_at_least_ten_cases_and_nothing_else_gets_any():
-    assert sorted(GENERATED) == ROUTINES
-    counts = {k: len(v) for k, v in GENERATED.items()}
+def test_every_function_and_procedure_gets_at_least_ten_cases_views_get_theirs_and_nothing_else_any():
+    assert sorted(GENERATED) == sorted([*ROUTINES, ORG_CHART])   # no trigger, table or package
+    counts = {k: len(v) for k, v in GENERATED.items() if k in ROUTINES}
     assert min(counts.values()) >= 10, counts
 
 
@@ -100,7 +101,7 @@ def test_ids_are_unique_stable_and_say_what_the_case_is():
 def test_every_case_is_a_rule_case_with_its_generation_recorded():
     for case in CASES:
         assert case.origin == "rule" and not case.setup_calls and case.action is None
-        assert not case.fixture_rows or case.generation.category == "month_end"
+        assert not case.fixture_rows or case.generation.category == "month_end" or case.object_id == ORG_CHART
         g = case.generation
         assert (g.generator_version, g.seed) == (generic.GENERATOR_VERSION, generic.DEFAULT_SEED)
         assert set(case.inputs) == {p.name for p in BY_ID[case.object_id].params if p.mode is not ParamMode.OUT}
@@ -200,6 +201,65 @@ def test_a_fixture_row_is_the_template_row_with_a_new_key_and_the_boundary_date(
         assert case.generation.in_contract and case.origin == "rule" and case.frozen_now
 
 
+# --- 1c. views (step B2) and noise columns (step B3) ------------------------------------------------
+
+def test_a_view_is_run_as_it_stands_then_with_one_added_row_per_data_edge():
+    cases = GENERATED[ORG_CHART]
+    assert cases[0].generation.category == "valid" and not cases[0].fixture_rows and not cases[0].order_by
+    template = SEED_SAMPLE.rows["employees"]
+    changed = []
+    for case in cases[1:]:
+        (row,) = case.fixture_rows["employees"]
+        assert row["emp_id"] >= 2111 and list(row) == list(template)
+        changed.append((case.generation.category,
+                        {k: v for k, v in row.items() if k != "emp_id" and v != template[k] or (k != "emp_id" and v is None and template[k] is not None)}))
+    assert changed == [
+        ("null", {"email": None}), ("null", {"dept_id": None}), ("null", {"perf_rating": None}),   # manager_id: NULL already
+        ("boundary", {"full_name": "O'Brien"}), ("boundary", {"email": "O'Brien"}), ("boundary", {"status": "O'Brien"}),
+        ("separator", {"full_name": "Fixture > Name"})]      # perf_rating VARCHAR2(1): no quote, it would not fit
+    assert [c.generation.rule for c in cases if c.generation.category == "separator"] == ["SYS_CONNECT_BY_PATH"]
+    assert all(not c.inputs and not c.frozen_now for c in cases)
+
+
+def test_a_view_without_a_template_row_is_only_run_as_it_stands():
+    bare = generic.generate(OBJECTS, COLUMNS, generic.DataSample(SEED_SAMPLE.values))[ORG_CHART]
+    assert [c.generation.category for c in bare] == ["valid"]
+
+
+def test_a_view_over_its_own_table_samples_that_tables_key_and_template_row():
+    source = {**SAMPLE, "v.sql": "CREATE OR REPLACE VIEW dept_names AS SELECT dept_id, dept_name FROM departments;\n"}
+    objects = parse_sources(source)
+    assert ("departments", "dept_id") in generic.sample_columns(objects)
+    assert generic.templates_for(objects)["departments"] == (("dept_id",), ["dept_id", "dept_name"])
+
+
+def test_a_view_table_with_other_unique_columns_gets_no_added_rows():
+    keys = {**generic.table_keys(OBJECTS), "employees": (("emp_id",), {("email",)})}
+    cases = generic.view_cases(BY_ID[ORG_CHART], SEED_SAMPLE, seed=1, details=generic.column_details(OBJECTS),
+                               table_keys=keys)
+    assert [c.generation.category for c in cases] == ["valid"]
+
+
+def test_noise_columns_come_from_the_code_and_equal_the_golden_tests_hand_list():
+    from app.validation.golden_tests import MASKED_COLUMNS
+
+    assert generic.noise_columns(OBJECTS) == MASKED_COLUMNS
+
+
+def test_noise_columns_from_update_set_and_from_a_default():
+    source = {**SAMPLE,
+              "t.sql": "CREATE TABLE stamps (id NUMBER PRIMARY KEY, at DATE DEFAULT SYSDATE, n NUMBER);\n",
+              "p.sql": ("CREATE OR REPLACE PROCEDURE touch (p_id NUMBER) IS\nBEGIN\n"
+                        "  UPDATE stamps SET n = stamp_seq.NEXTVAL, id = p_id WHERE id = p_id;\n"
+                        "  INSERT INTO stamps (id, n) VALUES (NVL(p_id, 0), GREATEST(1, 2));\nEND touch;\n/\n")}
+    noise = generic.noise_columns(parse_sources(source))
+    assert noise["stamps"] == {"at", "n"}   # id: a parameter; NVL(...) and GREATEST(...) are not noise
+    nested = {**SAMPLE, "t.sql": "CREATE TABLE logs (id NUMBER PRIMARY KEY, a NUMBER, b NUMBER);\n",
+              "p.sql": ("CREATE OR REPLACE PROCEDURE log_it (p_id NUMBER) IS\nBEGIN\n"
+                        "  INSERT INTO logs (a, b) VALUES (NVL(p_id, 0), log_seq.NEXTVAL);\nEND log_it;\n/\n")}
+    assert generic.noise_columns(parse_sources(nested))["logs"] == {"b"}   # the comma inside NVL(...) is not a column break
+
+
 def test_fixture_rows_pass_the_7c_safety_checks():
     from app.validation.fixtures import checked_fixtures
 
@@ -207,11 +267,12 @@ def test_fixture_rows_pass_the_7c_safety_checks():
     assert cases
     for case in cases:
         ((table, columns, values),) = checked_fixtures(case)
-        assert table == "employees" and len(columns) == len(values) == 9
+        assert table == "employees" and len(columns) == len(values) == 9   # routines and the view
 
 
 def test_only_objects_with_add_months_and_a_date_parameter_get_fixture_rows():
-    assert {c.object_id for c in CASES if c.fixture_rows} == {MONTHLY_PAYROLL}   # close_month: no ADD_MONTHS
+    routines = {c.object_id for c in CASES if c.fixture_rows and c.object_id in ROUTINES}
+    assert routines == {MONTHLY_PAYROLL}   # close_month: no ADD_MONTHS
 
 
 def test_no_template_row_or_a_composite_key_means_no_fixture_rows():
@@ -275,7 +336,7 @@ def test_the_recording_header_pins_generator_sources_and_data():
 psycopg = pytest.importorskip("psycopg")
 from app.validation.postgres_runner import run_postgres  # noqa: E402
 from tests.test_edge_cases_7c import _float_net_pay, _month_end_by_day, _no_floor, _same_postgres_result  # noqa: E402
-from tests.test_validation_7b import WATCH, _careless_payroll  # noqa: E402
+from tests.test_validation_7b import ORG_SQL, WATCH, _careless_payroll  # noqa: E402
 from tests.test_validation_7b import sample as _sample_fixture  # noqa: E402
 from tests.test_validation_7b import target as _target_fixture  # noqa: E402
 
@@ -304,6 +365,7 @@ CARELESS = {
     "get_emp_grade: literal (no STRICT)": (GET_EMP_GRADE, _literal(GET_EMP_GRADE), True),
     "top_earners: literal (NULL || text)": (TOP_EARNERS, _literal(TOP_EARNERS), True),
     "apply_raise: literal (integer division, no STRICT)": (APPLY_RAISE, _literal(APPLY_RAISE), True),
+    "org_chart: LEVEL off by one (7b)": (ORG_CHART, lambda _good: ORG_SQL.replace("1 AS depth", "0 AS depth"), True),
 }
 
 
@@ -414,9 +476,9 @@ def recording():
 
 def _judge(case, oracle, postgres):
     from app.validation.comparator import compare
-    from app.validation.golden_tests import MASKED_COLUMNS
-
-    return compare(case, oracle, postgres, ordered_rows=bool(case.order_by), masked_columns=MASKED_COLUMNS)
+    # B3: the noise columns derived from the code (equal to the golden list on the sample, tested above)
+    return compare(case, oracle, postgres, ordered_rows=bool(case.order_by),
+                   masked_columns=generic.noise_columns(OBJECTS))
 
 
 @needs_recording

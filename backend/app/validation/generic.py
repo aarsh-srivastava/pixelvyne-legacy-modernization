@@ -41,7 +41,7 @@ from app.contracts.models import GenerationInfo, IRObject, ObjectType, ParamMode
 from app.migration.features import mask_oracle
 from app.validation.generators import _canon, canonical_form
 
-GENERATOR_VERSION = "m2.1-draft"
+GENERATOR_VERSION = "m2.2-draft"
 DEFAULT_SEED = 2_000_011
 DEFAULT_PER_OBJECT = 12          # A6 asks for at least 10 (open question 1 in the proposal)
 MIN_PAIRS = 3                    # seeded pairs every object with two or more parameters gets
@@ -54,12 +54,15 @@ FIXTURE_KEY_OFFSET = 2000        # fixture keys start this far above the largest
 FROZEN_NOW = dt.datetime(2024, 6, 14, 10, 30, 0)   # for objects that read SYSDATE and the like
 
 ROUTINES = (ObjectType.FUNCTION, ObjectType.PROCEDURE)
+GENERATED_TYPES = (*ROUTINES, ObjectType.VIEW)   # triggers: their DML actions are allow-listed (D-7c.4)
 _NUMERIC = re.compile(r"^(NUMBER|INTEGER|INT|PLS_INTEGER|BINARY_INTEGER|SMALLINT|DECIMAL|FLOAT|BINARY_DOUBLE|"
                       r"BINARY_FLOAT|NATURAL|POSITIVE)\b", re.I)
 _INTEGRAL = re.compile(r"^(INTEGER|INT|PLS_INTEGER|BINARY_INTEGER|SMALLINT|NATURAL|POSITIVE)\b", re.I)
 _TEXT = re.compile(r"^(VARCHAR2|VARCHAR|NVARCHAR2|CHAR|NCHAR|CLOB)\b", re.I)
 _DATE = re.compile(r"^(DATE|TIMESTAMP)\b", re.I)
 _ADD_MONTHS = re.compile(r"\bADD_MONTHS\s*\([^;]*?,\s*(-?\s*\d+)\s*\)", re.I)
+_CONNECT_BY_PATH = re.compile(r"\bSYS_CONNECT_BY_PATH\s*\(\s*(\w+)\s*,\s*'([^']*)'\s*\)", re.I)
+_LENGTH = re.compile(r"\(\s*(\d+)")
 _CLOCK = re.compile(r"\b(SYSDATE|SYSTIMESTAMP|CURRENT_DATE|CURRENT_TIMESTAMP|LOCALTIMESTAMP)\b", re.I)
 
 
@@ -263,8 +266,11 @@ def cases_for_object(
     seed: int = DEFAULT_SEED,
     per_object: int = DEFAULT_PER_OBJECT,
     table_keys: Mapping[str, tuple[tuple[str, ...], set]] | None = None,
+    details: Mapping[str, Mapping[str, tuple[str, bool]]] | None = None,
 ) -> list[TestCase]:
-    """The generated cases for one function or procedure (empty for any other object)."""
+    """The generated cases for one function, procedure or view (empty for any other object)."""
+    if obj.type == ObjectType.VIEW:
+        return view_cases(obj, data, seed=seed, details=details or {}, table_keys=table_keys or {})
     if obj.type not in ROUTINES:
         return []
     keys = key_columns(obj, columns)
@@ -337,9 +343,71 @@ def generate(
 ) -> dict[str, list[TestCase]]:
     """{object_id: its generated cases}, objects in object_id order."""
     objects = list(objects)
-    keys = table_keys(objects)
-    return {o.object_id: cases_for_object(o, columns, data, seed=seed, per_object=per_object, table_keys=keys)
-            for o in sorted(objects, key=lambda o: o.object_id) if o.type in ROUTINES}
+    keys, details = table_keys(objects), column_details(objects)
+    return {o.object_id: cases_for_object(o, columns, data, seed=seed, per_object=per_object, table_keys=keys,
+                                          details=details)
+            for o in sorted(objects, key=lambda o: o.object_id) if o.type in GENERATED_TYPES}
+
+
+def column_details(objects: Iterable[IRObject]) -> dict[str, dict[str, tuple[str, bool]]]:
+    """{table: {column: (Oracle type, nullable)}}; a primary key column is never nullable."""
+    from app.migration.prepared_target import oracle_tables
+
+    tables = oracle_tables([o.source_code for o in objects if o.type == ObjectType.TABLE])
+    return {name.lower(): {c.name.lower(): (c.oracle_type, not c.not_null and c.name not in t.primary_key)
+                           for c in t.columns.values()}
+            for name, t in sorted(tables.items())}
+
+
+def _fits(value: str, oracle_type: str) -> bool:
+    length = _LENGTH.search(oracle_type)
+    return length is None or len(value) <= int(length.group(1))
+
+
+def view_cases(
+    obj: IRObject, data: DataSample, *, seed: int, details: Mapping[str, Mapping[str, tuple[str, bool]]],
+    table_keys: Mapping[str, tuple[tuple[str, ...], set]],
+) -> list[TestCase]:
+    """A view's cases: the view as it stands, then one added row per data edge (step B2).
+
+    Rows are compared as a set (no ORDER BY: a view has no order). Each added row is a copy of
+    the read table's template row with a new key, and one change: a nullable column NULL, a
+    text column holding a quote, or (``SYS_CONNECT_BY_PATH(col, 'sep')`` in the view) ``col``
+    holding the separator itself. No row makes a cycle, and no value breaks a column's length.
+    """
+    raw = obj.source_code
+    separators = {(c.lower(), sep) for c, sep in _CONNECT_BY_PATH.findall(raw)}
+    variants: list[tuple[str, str | None, dict]] = [("valid", None, {})]
+    for table in sorted({t.split(".")[-1].lower() for t in obj.reads_tables}):
+        template, cols = data.rows.get(table), details.get(table, {})
+        primary, unique = table_keys.get(table, ((), set()))
+        existing = [v for v in data.of(table, primary[0]) if isinstance(v, int)] if len(primary) == 1 else []
+        if not template or not existing or unique:
+            continue
+        (pk,) = primary
+        next_key = max(existing) + FIXTURE_KEY_OFFSET
+        changes: list[tuple[str, str | None, dict]] = []
+        for column, (_kind, nullable) in cols.items():
+            if nullable and template.get(column) is not None:   # already NULL in the template: nothing new
+                changes.append(("null", None, {column: None}))
+        for column, (kind, _nullable) in cols.items():
+            if _TEXT.match(kind.upper()) and column != pk and _fits("O'Brien", kind):
+                changes.append(("boundary", None, {column: "O'Brien"}))
+        for column, sep in sorted(separators):
+            value = f"Fixture{sep}Name"
+            if column in cols and _fits(value, cols[column][0]):
+                changes.append(("separator", "SYS_CONNECT_BY_PATH", {column: value}))
+        for category, rule, change in changes:
+            variants.append((category, rule, {table: [{**template, pk: next_key, **change}]}))
+            next_key += 1
+    cases = []
+    for category, rule, fixtures in variants:
+        cases.append(TestCase(
+            test_id=_case_id(obj, category, {}, fixtures), object_id=obj.object_id,
+            description=f"generated ({category}{', fixture row' if fixtures else ''})", fixture_rows=fixtures,
+            origin="rule", generation=GenerationInfo(generator_version=GENERATOR_VERSION, seed=seed,
+                                                     category=category, rule=rule, in_contract=True)))
+    return cases
 
 
 def table_keys(objects: Iterable[IRObject]) -> dict[str, tuple[tuple[str, ...], set]]:
@@ -386,14 +454,22 @@ def sample_columns(objects: Iterable[IRObject]) -> list[tuple[str, str]]:
             needed |= {*key_columns(o, columns).values(), *date_columns(o, columns)}
             # a fixture row's new key is placed above the largest one: sample the primary key too
             needed |= {(t, keys[t][0][0]) for t, _ in date_columns(o, columns) if len(keys.get(t, ((),))[0]) == 1}
+        elif o.type == ObjectType.VIEW:
+            needed |= {(t, keys[t][0][0]) for t in _view_tables(o) if len(keys.get(t, ((),))[0]) == 1}
     return sorted(needed)
+
+
+def _view_tables(obj: IRObject) -> list[str]:
+    return sorted({t.split(".")[-1].lower() for t in obj.reads_tables})
 
 
 def template_tables(objects: Iterable[IRObject]) -> list[str]:
     """The tables a fixture row copies a template row from: those with a date column on ADD_MONTHS."""
     objects = list(objects)
     columns = columns_of(objects)
-    return sorted({t for o in objects if o.type in ROUTINES for t, _ in date_columns(o, columns)})
+    found = {t for o in objects if o.type in ROUTINES for t, _ in date_columns(o, columns)}
+    found |= {t for o in objects if o.type == ObjectType.VIEW for t in _view_tables(o)}
+    return sorted(found & set(columns))
 
 
 def sample_data(cursor, pairs: Iterable[tuple[str, str]], rows: int = DATA_SAMPLE_ROWS,
@@ -430,6 +506,65 @@ def templates_for(objects: Iterable[IRObject]) -> dict[str, tuple[tuple[str, ...
     return {t: (keys[t][0], list(columns[t])) for t in template_tables(objects) if keys.get(t, ((),))[0]}
 
 
+_INSERT = re.compile(r"\bINSERT\s+INTO\s+(?:\w+\.)?(\w+)\s*\(([^)]*)\)\s*VALUES\s*\(", re.I)
+_UPDATE_SET = re.compile(r"\bUPDATE\s+(?:\w+\.)?(\w+)\s+SET\s+(.*?)(?:\bWHERE\b|;)", re.I | re.S)
+_NOISE = re.compile(r"\.\s*NEXTVAL\b|\bNEXTVAL\s*\(|" + _CLOCK.pattern, re.I)
+
+
+def _split_top(text: str, start: int) -> list[str]:
+    """The comma-separated items of the parenthesised list that opens just before ``start``."""
+    items, depth, current = [], 1, []
+    for ch in text[start:]:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth == 0:
+                break
+        if ch == "," and depth == 1:
+            items.append("".join(current))
+            current = []
+        else:
+            current.append(ch)
+    items.append("".join(current))
+    return items
+
+
+def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
+    """{table: columns whose values differ run to run}, from the upload itself (step B3).
+
+    A column is noise when the code writes it from a sequence (``seq.NEXTVAL``) or from the clock
+    (SYSDATE and the like): in an INSERT ... VALUES or an UPDATE ... SET of any object, or as
+    the column's DEFAULT in its CREATE TABLE. Sequences are not rolled back, and the clock moves;
+    the comparator leaves these columns out, as it does the golden tests' hand-written list.
+    """
+    from app.migration.prepared_target import oracle_tables
+
+    objects = list(objects)
+    found: dict[str, set[str]] = {}
+    for obj in objects:
+        if obj.type == ObjectType.TABLE:
+            continue
+        code = mask_oracle(obj.source_code)
+        for match in _INSERT.finditer(code):
+            columns = [c.strip().lower() for c in match.group(2).split(",")]
+            values = _split_top(code, match.end())
+            for column, value in zip(columns, values, strict=False):
+                if _NOISE.search(value):
+                    found.setdefault(match.group(1).lower(), set()).add(column)
+        for match in _UPDATE_SET.finditer(code):
+            for assignment in _split_top(match.group(2) + ")", 0):
+                column, _, value = assignment.partition("=")
+                if value and _NOISE.search(value):
+                    found.setdefault(match.group(1).lower(), set()).add(column.strip().lower())
+    tables = oracle_tables([o.source_code for o in objects if o.type == ObjectType.TABLE])
+    for name, table in tables.items():
+        for column in table.columns.values():
+            if column.default and _NOISE.search(column.default):
+                found.setdefault(name.lower(), set()).add(column.name.lower())
+    return {t: found[t] for t in sorted(found)}
+
+
 def case_set_hash(cases: Iterable[TestCase]) -> str:
     """One hash for a generated set: ids and canonical forms, in order (as generators.case_set_hash)."""
     form = {"cases": [[c.test_id, canonical_form(c)] for c in cases]}
@@ -438,7 +573,7 @@ def case_set_hash(cases: Iterable[TestCase]) -> str:
 
 # ---------------------------------------------------------------- the Oracle recording
 
-CORPUS_FORMAT = "m2-draft-2"
+CORPUS_FORMAT = "m2-draft-3"
 HEADER_KEYS = ("format", "generator_version", "seed", "per_object", "case_set_hash", "sources", "data_sample")
 
 
