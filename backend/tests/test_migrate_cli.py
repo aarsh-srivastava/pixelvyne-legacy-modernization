@@ -108,6 +108,23 @@ def test_no_secret_in_the_output_the_run_or_the_report(cli, tmp_path, capsys):
     json.loads((tmp_path / "out" / "migration_run.json").read_text(encoding="utf-8"))
 
 
+def test_connections_default_to_localhost_like_run_repair_not_to_the_docker_names_in_env(monkeypatch):
+    # .env holds ORACLE_DSN=oracle:1521/FREEPDB1, which only resolves inside Docker; a laptop run
+    # failed with getaddrinfo when migrate.py took it from settings (Tarun's live run, 23 Nov).
+    module = _load()
+    for name in module.HOST_DEFAULTS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(module.settings, "ORACLE_DSN", "oracle:1521/FREEPDB1")
+    env = module.environment(gemini=False)
+    assert env.oracle_dsn == "localhost:1521/FREEPDB1" and env.oracle_user == "legacy"
+    assert "localhost:5433" in env.deployer_url.get_secret_value() and env.redis_url is None
+    rr = (ROOT / "scripts" / "run_repair.py").read_text(encoding="utf-8")
+    for name, value in module.HOST_DEFAULTS.items():
+        assert f'os.getenv("{name}", "{value}")' in rr     # the same defaults as run_repair.py
+    monkeypatch.setenv("ORACLE_DSN", "dbhost:1521/X")
+    assert module.environment(gemini=False).oracle_dsn == "dbhost:1521/X"
+
+
 def test_a_budget_without_gemini_is_refused_before_anything_runs(cli, tmp_path, capsys):
     # --gemini-budget alone is ignored (Gemini off); --gemini with a zero budget is refused.
     assert cli.main([str(folder(tmp_path, *SAMPLE)), "--gemini", "--gemini-budget", "0",

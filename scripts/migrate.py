@@ -59,16 +59,28 @@ EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF = 0, 1, 2, 
 NOT_SELECTED = "Not converted: not selected for this run (options.objects)."
 
 
+#: Defaults for a run from your laptop, exactly as run_repair.py: the databases on localhost.
+#: Deliberately not from settings, which reads .env, whose host names (oracle:1521,
+#: target-db) only resolve inside the Docker network.
+HOST_DEFAULTS = {
+    "ORACLE_DSN": "localhost:1521/FREEPDB1",
+    "ORACLE_USER": "legacy",
+    "ORACLE_PASSWORD": "legacy",
+    "TARGET_DEPLOYER_URL": "postgresql://pv_deployer:pv_deployer@localhost:5433/target",
+    "TARGET_RUNNER_URL": "postgresql://pv_runner:pv_runner@localhost:5433/target",
+}
+
+
 def environment(gemini: bool) -> TargetEnvironment:
-    """From the environment, with run_repair.py's defaults. Never printed or stored."""
+    """From the shell environment, with run_repair.py's defaults. Never printed or stored."""
+    def get(name: str) -> str:
+        return os.getenv(name, HOST_DEFAULTS[name])
+
     return TargetEnvironment(
-        oracle_dsn=os.getenv("ORACLE_DSN", settings.ORACLE_DSN),
-        oracle_user=os.getenv("ORACLE_USER", settings.ORACLE_USER),
-        oracle_password=os.getenv("ORACLE_PASSWORD", settings.ORACLE_PASSWORD),
-        deployer_url=os.getenv("TARGET_DEPLOYER_URL", "postgresql://pv_deployer:pv_deployer@localhost:5433/target"),
-        runner_url=os.getenv("TARGET_RUNNER_URL", "postgresql://pv_runner:pv_runner@localhost:5433/target"),
-        database_name=settings.TARGET_DATABASE_NAME,
-        redis_url=settings.REDIS_URL if gemini else None,
+        oracle_dsn=get("ORACLE_DSN"), oracle_user=get("ORACLE_USER"), oracle_password=get("ORACLE_PASSWORD"),
+        deployer_url=get("TARGET_DEPLOYER_URL"), runner_url=get("TARGET_RUNNER_URL"),
+        database_name=settings.TARGET_DATABASE_NAME,        # as run_repair.py: configured on its own
+        redis_url=settings.REDIS_URL if gemini else None,   # as run_repair.py --gemini
     )
 
 
