@@ -95,7 +95,8 @@ def main(argv: list[str] | None = None) -> int:
         print(f"Could not connect to Oracle ({type(exc).__name__}). Is the Oracle container running? Nothing was run.")
         return 2
     try:
-        data = generic.sample_data(ora.cursor(), generic.sample_columns(objects))
+        data = generic.sample_data(ora.cursor(), generic.sample_columns(objects),
+                                   templates=generic.templates_for(objects))
         ora.rollback()
         generated = generic.generate(objects, columns, data, seed=args.seed, per_object=args.per_object)
         cases = generic.all_cases(generated)

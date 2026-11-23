@@ -1,7 +1,8 @@
-"""Generic test generation from each object's signature and data (M2 prototype, step A).
+"""Generic test generation from each object's signature and data (M2 prototype, steps A and B1).
 
-DRAFT, written before the M2 proposal is approved: functions and procedures only. Views,
-triggers, package-state reset and the other noise rules are steps B and C. The choices the
+DRAFT, written before the M2 proposal is approved: functions and procedures only, plus (B1)
+fixture rows for month-end date arithmetic. Views, triggers, package-state reset and the
+other noise rules are still to come. The choices the
 proposal leaves open (budget per object, out-of-contract limits) are parameters here.
 
 For every function and procedure the cases come from three things the analysis has:
@@ -11,6 +12,10 @@ For every function and procedure the cases come from three things the analysis h
 * the tables it reads and writes, and the columns of those tables (Oracle DDL);
 * a sample of the source data (``DataSample``): a parameter the object compares to a column
   (``WHERE emp_id = p_emp_id``) gets an existing key, a missing key and NULL.
+
+Fixture rows (B1): an object with ``ADD_MONTHS`` and a DATE parameter also gets cases that add
+one row, a copy of the table's first row, dated where ADD_MONTHS of a 28th/29th/30th lands
+(``date_fixture_cases``). They go through the 7c fixture checks (fixtures.py) like any other.
 
 Combining: a baseline case (existing keys, typical values), then each parameter varied alone
 through its values with the others at the baseline, then seeded pairs: at least ``MIN_PAIRS``,
@@ -36,12 +41,16 @@ from app.contracts.models import GenerationInfo, IRObject, ObjectType, ParamMode
 from app.migration.features import mask_oracle
 from app.validation.generators import _canon, canonical_form
 
-GENERATOR_VERSION = "m2.0-draft"
+GENERATOR_VERSION = "m2.1-draft"
 DEFAULT_SEED = 2_000_011
 DEFAULT_PER_OBJECT = 12          # A6 asks for at least 10 (open question 1 in the proposal)
 MIN_PAIRS = 3                    # seeded pairs every object with two or more parameters gets
 KEY_SPREAD = 8                   # existing keys tried per key parameter, spread over the sorted sample
 DATA_SAMPLE_ROWS = 50            # distinct values sampled per column
+#: run months whose last day is the 28th, 29th or 30th: where ADD_MONTHS (last day to last day)
+#: differs from interval or day-of-month arithmetic (step B, fixture rows)
+BOUNDARY_RUN_MONTHS = ((2026, 2), (2028, 2), (2026, 4), (2026, 9))
+FIXTURE_KEY_OFFSET = 2000        # fixture keys start this far above the largest key (the missing key is +1000)
 FROZEN_NOW = dt.datetime(2024, 6, 14, 10, 30, 0)   # for objects that read SYSDATE and the like
 
 ROUTINES = (ObjectType.FUNCTION, ObjectType.PROCEDURE)
@@ -70,6 +79,9 @@ class DataSample:
     """
 
     values: Mapping[str, tuple[Any, ...]] = field(default_factory=dict)
+    #: {table: its first row by primary key, as {column: value} in DDL order}: the template a
+    #: fixture row copies (step B), so every NOT NULL column and foreign key holds a real value
+    rows: Mapping[str, Mapping[str, Any]] = field(default_factory=dict)
 
     def of(self, table: str, column: str) -> tuple[Any, ...]:
         return tuple(self.values.get(f"{table.lower()}.{column.lower()}", ()))
@@ -185,6 +197,8 @@ def plain(value: Any) -> Any:
     datetime."""
     if isinstance(value, Decimal) and value == value.to_integral_value():
         return int(value)
+    if isinstance(value, Decimal):   # 85000.50 from PostgreSQL, 85000.5 from Oracle: one value
+        return value.normalize()
     if isinstance(value, dt.date) and not isinstance(value, dt.datetime):
         return dt.datetime(value.year, value.month, value.day)
     return value
@@ -194,9 +208,51 @@ def _key(inputs: dict[str, Any]) -> str:
     return json.dumps(_canon(inputs), sort_keys=True)
 
 
-def _case_id(obj: IRObject, category: str, inputs: dict[str, Any]) -> str:
-    digest = hashlib.sha256(json.dumps({"o": obj.object_id, "i": _canon(inputs)}, sort_keys=True).encode())
+def _case_id(obj: IRObject, category: str, inputs: dict[str, Any], fixtures: dict | None = None) -> str:
+    form = {"o": obj.object_id, "i": _canon(inputs)}
+    if fixtures:
+        form["f"] = _canon(fixtures)
+    digest = hashlib.sha256(json.dumps(form, sort_keys=True).encode())
     return f"m2-{obj.name.lower()}-{category}-{digest.hexdigest()[:8]}"
+
+
+def _months_after(day: dt.datetime, months: int) -> dt.datetime:
+    """Oracle's ADD_MONTHS for a last day of a month: the last day of the month ``months`` later."""
+    return _month_end(_months_later(day, months))
+
+
+def date_fixture_cases(
+    obj: IRObject, columns: Mapping[str, Any], keys: Mapping[str, tuple[tuple[str, ...], set]], data: DataSample,
+    offsets: Iterable[int], baseline: dict[str, Any],
+) -> list[tuple[str, dict[str, Any], dict[str, list[dict[str, Any]]]]]:
+    """(category, inputs, fixture rows): a row dated where ADD_MONTHS of a short month's last day lands.
+
+    For each ``ADD_MONTHS(x, k)`` in the object, each date column of a table it reads and each run
+    month in BOUNDARY_RUN_MONTHS: the run date is that month's last day (28th, 29th or 30th), and a
+    copy of the table's template row is dated ADD_MONTHS(that day, k), the 31st or last day Oracle
+    gives. Arithmetic that is not month-end to month-end (an interval, ``day >= 30``) lands a day
+    or more earlier, so a comparison against that date changes. The copy gets a new primary key
+    and keeps every other value of the template (status, foreign keys, NOT NULL columns).
+    """
+    date_params = [p.name for p in obj.params if p.mode is not ParamMode.OUT and _DATE.match(p.oracle_type.strip())]
+    found = []
+    for table, column in date_columns(obj, columns):
+        template = data.rows.get(table)
+        primary, unique = keys.get(table, ((), set()))
+        if not template or len(primary) != 1 or unique or not date_params:
+            continue   # no template, a composite key or other unique columns: not in this draft
+        (pk,) = primary
+        existing = [v for v in data.of(table, pk) if isinstance(v, int)]
+        if not existing:
+            continue
+        next_key = max(existing) + FIXTURE_KEY_OFFSET
+        for k in sorted(set(offsets)):
+            for year, month in BOUNDARY_RUN_MONTHS:
+                run = _month_end(dt.datetime(year, month, 1))
+                row = {**template, pk: next_key, column: _months_after(run, k)}
+                next_key += 1
+                found.append(("month_end", {**baseline, **{p: run for p in date_params}}, {table: [row]}))
+    return found
 
 
 def cases_for_object(
@@ -206,6 +262,7 @@ def cases_for_object(
     *,
     seed: int = DEFAULT_SEED,
     per_object: int = DEFAULT_PER_OBJECT,
+    table_keys: Mapping[str, tuple[tuple[str, ...], set]] | None = None,
 ) -> list[TestCase]:
     """The generated cases for one function or procedure (empty for any other object)."""
     if obj.type not in ROUTINES:
@@ -260,6 +317,13 @@ def cases_for_object(
             description=f"generated ({category})", inputs=inputs, frozen_now=frozen, origin="rule",
             generation=GenerationInfo(generator_version=GENERATOR_VERSION, seed=seed, category=category,
                                       in_contract=in_contract)))
+    for category, inputs, fixtures in date_fixture_cases(obj, columns, table_keys or {}, data, offsets, baseline):
+        cases.append(TestCase(
+            test_id=_case_id(obj, category, inputs, fixtures), object_id=obj.object_id,
+            description=f"generated ({category}, fixture row)", inputs=inputs, fixture_rows=fixtures,
+            frozen_now=frozen, origin="rule",
+            generation=GenerationInfo(generator_version=GENERATOR_VERSION, seed=seed, category=category,
+                                      rule="ADD_MONTHS", in_contract=True)))
     return cases
 
 
@@ -272,8 +336,19 @@ def generate(
     per_object: int = DEFAULT_PER_OBJECT,
 ) -> dict[str, list[TestCase]]:
     """{object_id: its generated cases}, objects in object_id order."""
-    return {o.object_id: cases_for_object(o, columns, data, seed=seed, per_object=per_object)
+    objects = list(objects)
+    keys = table_keys(objects)
+    return {o.object_id: cases_for_object(o, columns, data, seed=seed, per_object=per_object, table_keys=keys)
             for o in sorted(objects, key=lambda o: o.object_id) if o.type in ROUTINES}
+
+
+def table_keys(objects: Iterable[IRObject]) -> dict[str, tuple[tuple[str, ...], set]]:
+    """{table: (primary key columns, unique column sets)} from the upload's CREATE TABLE statements."""
+    from app.migration.prepared_target import oracle_tables
+
+    tables = oracle_tables([o.source_code for o in objects if o.type == ObjectType.TABLE])
+    return {name.lower(): (tuple(c.lower() for c in t.primary_key), {tuple(u) for u in t.unique})
+            for name, t in sorted(tables.items())}
 
 
 def columns_of(objects: Iterable[IRObject]) -> dict[str, dict[str, str]]:
@@ -304,15 +379,29 @@ def sample_columns(objects: Iterable[IRObject]) -> list[tuple[str, str]]:
     """The (table, column) pairs whose data the generator needs: key columns and date columns."""
     objects = list(objects)
     columns = columns_of(objects)
-    needed = {pair for o in objects if o.type in ROUTINES
-              for pair in [*key_columns(o, columns).values(), *date_columns(o, columns)]}
+    keys = table_keys(objects)
+    needed = set()
+    for o in objects:
+        if o.type in ROUTINES:
+            needed |= {*key_columns(o, columns).values(), *date_columns(o, columns)}
+            # a fixture row's new key is placed above the largest one: sample the primary key too
+            needed |= {(t, keys[t][0][0]) for t, _ in date_columns(o, columns) if len(keys.get(t, ((),))[0]) == 1}
     return sorted(needed)
 
 
-def sample_data(cursor, pairs: Iterable[tuple[str, str]], rows: int = DATA_SAMPLE_ROWS) -> DataSample:
+def template_tables(objects: Iterable[IRObject]) -> list[str]:
+    """The tables a fixture row copies a template row from: those with a date column on ADD_MONTHS."""
+    objects = list(objects)
+    columns = columns_of(objects)
+    return sorted({t for o in objects if o.type in ROUTINES for t, _ in date_columns(o, columns)})
+
+
+def sample_data(cursor, pairs: Iterable[tuple[str, str]], rows: int = DATA_SAMPLE_ROWS,
+                templates: Mapping[str, tuple[tuple[str, ...], list[str]]] | None = None) -> DataSample:
     """Read the sample from a DB-API cursor (Oracle when recording; the same SQL runs on PostgreSQL).
 
-    Names come from the parsed DDL and are checked as identifiers before use.
+    ``templates`` = {table: (its primary key, its columns in DDL order)}: the first row by primary
+    key is read for each. Names come from the parsed DDL and are checked as identifiers before use.
     """
     from app.validation.table_diff import check_identifier
 
@@ -322,7 +411,23 @@ def sample_data(cursor, pairs: Iterable[tuple[str, str]], rows: int = DATA_SAMPL
         cursor.execute(f"SELECT DISTINCT {c} FROM {t} WHERE {c} IS NOT NULL ORDER BY {c} "
                        f"FETCH FIRST {int(rows)} ROWS ONLY")
         values[f"{t.lower()}.{c.lower()}"] = tuple(plain(r[0]) for r in cursor.fetchall())
-    return DataSample(values)
+    found = {}
+    for table, (primary, cols) in sorted((templates or {}).items()):
+        names = [check_identifier(c) for c in cols]
+        order = ", ".join(check_identifier(c) for c in primary)
+        cursor.execute(f"SELECT {', '.join(names)} FROM {check_identifier(table)} ORDER BY {order} "
+                       "FETCH FIRST 1 ROWS ONLY")
+        row = cursor.fetchone()
+        if row is not None:
+            found[table.lower()] = {c.lower(): plain(v) for c, v in zip(names, row, strict=True)}
+    return DataSample(values, found)
+
+
+def templates_for(objects: Iterable[IRObject]) -> dict[str, tuple[tuple[str, ...], list[str]]]:
+    """What sample_data needs to read the template rows: {table: (primary key, columns in DDL order)}."""
+    objects = list(objects)
+    columns, keys = columns_of(objects), table_keys(objects)
+    return {t: (keys[t][0], list(columns[t])) for t in template_tables(objects) if keys.get(t, ((),))[0]}
 
 
 def case_set_hash(cases: Iterable[TestCase]) -> str:
@@ -333,7 +438,7 @@ def case_set_hash(cases: Iterable[TestCase]) -> str:
 
 # ---------------------------------------------------------------- the Oracle recording
 
-CORPUS_FORMAT = "m2-draft-1"
+CORPUS_FORMAT = "m2-draft-2"
 HEADER_KEYS = ("format", "generator_version", "seed", "per_object", "case_set_hash", "sources", "data_sample")
 
 
@@ -346,13 +451,15 @@ def source_hashes(sources: Mapping[str, str]) -> dict[str, str]:
 def encode_sample(data: DataSample) -> dict[str, Any]:
     from app.validation.edge_corpus import _encode
 
-    return {k: _encode(list(v)) for k, v in sorted(data.values.items())}
+    return {"values": {k: _encode(list(v)) for k, v in sorted(data.values.items())},
+            "rows": {t: _encode(dict(r)) for t, r in sorted(data.rows.items())}}
 
 
 def decode_sample(encoded: Mapping[str, Any]) -> DataSample:
     from app.validation.edge_corpus import _decode
 
-    return DataSample({k: tuple(_decode(v)) for k, v in encoded.items()})
+    return DataSample({k: tuple(_decode(v)) for k, v in encoded["values"].items()},
+                      {t: _decode(r) for t, r in encoded.get("rows", {}).items()})
 
 
 def expected_header(cases: Iterable[TestCase], *, seed: int, per_object: int, sources: Mapping[str, str],

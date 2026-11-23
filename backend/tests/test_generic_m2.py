@@ -36,7 +36,8 @@ SEED_SAMPLE = generic.DataSample({
     "employees.hire_date": tuple(dt.datetime.fromisoformat(d) for d in (
         "2015-01-12", "2017-08-08", "2018-06-01", "2019-03-15", "2020-10-05", "2021-07-19", "2022-11-30",
         "2023-01-31", "2024-02-29", "2026-03-31", "2026-09-17")),
-})
+}, {"employees": {"emp_id": 101, "full_name": "Asha Verma", "email": "asha@pv.test", "dept_id": 10, "manager_id": None,
+                  "hire_date": dt.datetime(2015, 1, 12), "base_salary": 240000, "perf_rating": "A", "status": "ACTIVE"}})
 GENERATED = generic.generate(OBJECTS, COLUMNS, SEED_SAMPLE)
 CASES = generic.all_cases(GENERATED)
 ROUTINES = sorted(o.object_id for o in OBJECTS if o.type in generic.ROUTINES)
@@ -98,7 +99,8 @@ def test_ids_are_unique_stable_and_say_what_the_case_is():
 
 def test_every_case_is_a_rule_case_with_its_generation_recorded():
     for case in CASES:
-        assert case.origin == "rule" and not case.fixture_rows and not case.setup_calls and case.action is None
+        assert case.origin == "rule" and not case.setup_calls and case.action is None
+        assert not case.fixture_rows or case.generation.category == "month_end"
         g = case.generation
         assert (g.generator_version, g.seed) == (generic.GENERATOR_VERSION, generic.DEFAULT_SEED)
         assert set(case.inputs) == {p.name for p in BY_ID[case.object_id].params if p.mode is not ParamMode.OUT}
@@ -165,6 +167,72 @@ def test_add_months_puts_the_data_dates_on_the_month_arithmetic():
 def test_sampling_asks_only_for_what_the_generator_uses():
     assert generic.sample_columns(OBJECTS) == [("employees", "dept_id"), ("employees", "emp_id"),
                                                ("employees", "hire_date")]
+    assert generic.templates_for(OBJECTS) == {"employees": (("emp_id",), [
+        "emp_id", "full_name", "email", "dept_id", "manager_id", "hire_date", "base_salary", "perf_rating", "status"])}
+
+
+# --- 1b. fixture rows for month-end arithmetic (step B1) -------------------------------------------
+
+def _fixture_cases(object_id):
+    return [c for c in GENERATED[object_id] if c.fixture_rows]
+
+
+def test_add_months_gets_a_fixture_row_where_a_short_months_last_day_lands():
+    """ADD_MONTHS(v_month_end, -6): run on 28 Feb 2026 -> a copy of employee 101 hired 31 Aug 2025."""
+    cases = _fixture_cases(MONTHLY_PAYROLL)
+    got = [(c.inputs["p_run_date"], c.fixture_rows["employees"][0]["emp_id"],
+            c.fixture_rows["employees"][0]["hire_date"]) for c in cases]
+    assert got == [(dt.datetime(2026, 2, 28), 2111, dt.datetime(2025, 8, 31)),
+                   (dt.datetime(2028, 2, 29), 2112, dt.datetime(2027, 8, 31)),
+                   (dt.datetime(2026, 4, 30), 2113, dt.datetime(2025, 10, 31)),
+                   (dt.datetime(2026, 9, 30), 2114, dt.datetime(2026, 3, 31))]
+
+
+def test_a_fixture_row_is_the_template_row_with_a_new_key_and_the_boundary_date():
+    template = SEED_SAMPLE.rows["employees"]
+    for case in _fixture_cases(MONTHLY_PAYROLL):
+        (row,) = case.fixture_rows["employees"]
+        assert list(row) == list(template)                       # every column, in DDL order
+        assert {k: v for k, v in row.items() if k not in ("emp_id", "hire_date")} == \
+            {k: v for k, v in template.items() if k not in ("emp_id", "hire_date")}
+        assert row["emp_id"] not in SEED_SAMPLE.of("employees", "emp_id") and row["emp_id"] != 1111
+        assert case.generation.category == "month_end" and case.generation.rule == "ADD_MONTHS"
+        assert case.generation.in_contract and case.origin == "rule" and case.frozen_now
+
+
+def test_fixture_rows_pass_the_7c_safety_checks():
+    from app.validation.fixtures import checked_fixtures
+
+    cases = [c for c in CASES if c.fixture_rows]
+    assert cases
+    for case in cases:
+        ((table, columns, values),) = checked_fixtures(case)
+        assert table == "employees" and len(columns) == len(values) == 9
+
+
+def test_only_objects_with_add_months_and_a_date_parameter_get_fixture_rows():
+    assert {c.object_id for c in CASES if c.fixture_rows} == {MONTHLY_PAYROLL}   # close_month: no ADD_MONTHS
+
+
+def test_no_template_row_or_a_composite_key_means_no_fixture_rows():
+    bare = generic.DataSample(SEED_SAMPLE.values)
+    assert not [c for c in generic.generate(OBJECTS, COLUMNS, bare)[MONTHLY_PAYROLL] if c.fixture_rows]
+    obj, keys = BY_ID[MONTHLY_PAYROLL], generic.table_keys(OBJECTS)
+    composite = {**keys, "employees": (("emp_id", "dept_id"), set())}
+    unique = {**keys, "employees": (("emp_id",), {("email",)})}
+    for other in (composite, unique):
+        assert generic.date_fixture_cases(obj, COLUMNS, other, SEED_SAMPLE, [-6], {"p_run_date": None}) == []
+
+
+def test_fixture_cases_have_their_own_ids_even_with_the_same_inputs():
+    plain = {c.test_id for c in GENERATED[MONTHLY_PAYROLL] if not c.fixture_rows
+             and c.inputs["p_run_date"] == dt.datetime(2026, 9, 30)}
+    fixture = {c.test_id for c in _fixture_cases(MONTHLY_PAYROLL) if c.inputs["p_run_date"] == dt.datetime(2026, 9, 30)}
+    assert len(plain) == len(fixture) == 1 and plain != fixture
+    case = _fixture_cases(MONTHLY_PAYROLL)[0]
+    obj = BY_ID[MONTHLY_PAYROLL]
+    assert generic._case_id(obj, "month_end", case.inputs, case.fixture_rows) == case.test_id
+    assert generic._case_id(obj, "month_end", case.inputs) != case.test_id   # the row is part of the case
 
 
 def test_sampling_refuses_a_name_that_is_not_a_plain_identifier():
@@ -174,7 +242,8 @@ def test_sampling_refuses_a_name_that_is_not_a_plain_identifier():
 
 def test_sampled_numbers_and_dates_are_normalised_like_the_golden_tests():
     assert generic.plain(Decimal("101")) == 101 and isinstance(generic.plain(Decimal("101")), int)
-    assert generic.plain(Decimal("85000.50")) == Decimal("85000.50")
+    # the same text either way, so the recording header is the same whichever engine was sampled
+    assert str(generic.plain(Decimal("85000.50"))) == str(generic.plain(Decimal("85000.5"))) == "85000.5"
     assert generic.plain(dt.date(2026, 3, 31)) == dt.datetime(2026, 3, 31)
 
 
@@ -191,7 +260,8 @@ def test_the_recording_header_pins_generator_sources_and_data():
     crlf = {k: v.replace("\n", "\r\n") for k, v in SAMPLE.items()}
     assert generic.source_hashes(crlf) == header["sources"]
     for change in ({"seed": 1}, {"generator_version": "x"}, {"per_object": 99},
-                   {"data_sample": {**header["data_sample"], "employees.emp_id": [101]}},
+                   {"data_sample": {**header["data_sample"], "values": {"employees.emp_id": [101]}}},
+                   {"data_sample": {**header["data_sample"], "rows": {}}},
                    {"sources": {**header["sources"], "05_procedures.sql": "0" * 64}}):
         key = next(iter(change))
         assert key in generic.stale_reason(header, results, {**header, **change})
@@ -228,8 +298,8 @@ CARELESS = {
     "top_earners: ROWNUM without FLOOR (7c)": (TOP_EARNERS, _no_floor, True),
     "net_pay: double precision rounding (7c)": (NET_PAY, _float_net_pay, True),
     "monthly_payroll: ADD_MONTHS as an interval (7b)": (MONTHLY_PAYROLL, _careless_payroll, True),
-    # needs a hire on 29-31 Aug and a February run; the seed has none: fixture rows are M2 step B
-    "monthly_payroll: month end by day >= 30 (7c)": (MONTHLY_PAYROLL, _month_end_by_day, False),
+    # needs a hire on 29-31 Aug and a February run: the seed has none, the B1 fixture rows add one
+    "monthly_payroll: month end by day >= 30 (7c)": (MONTHLY_PAYROLL, _month_end_by_day, True),
     "calc_bonus: literal ('' vs NULL, no STRICT)": (CALC_BONUS, _literal(CALC_BONUS), True),
     "get_emp_grade: literal (no STRICT)": (GET_EMP_GRADE, _literal(GET_EMP_GRADE), True),
     "top_earners: literal (NULL || text)": (TOP_EARNERS, _literal(TOP_EARNERS), True),
@@ -241,7 +311,8 @@ CARELESS = {
 def live(target, sample):
     """The cases generated from the data sampled from the target (seeded like Oracle), and their
     results on the real conversion."""
-    data = generic.sample_data(target["runner"].cursor(), generic.sample_columns(OBJECTS))
+    data = generic.sample_data(target["runner"].cursor(), generic.sample_columns(OBJECTS),
+                               templates=generic.templates_for(OBJECTS))
     target["runner"].rollback()
     generated = generic.generate(OBJECTS, COLUMNS, data)
     cases = generic.all_cases(generated)
