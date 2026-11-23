@@ -3354,6 +3354,7 @@
       },
       "impact": {
         "references": [],
+        "fired_by": [],
         "dependents": [],
         "impact_complete": true,
         "incomplete_reasons": []

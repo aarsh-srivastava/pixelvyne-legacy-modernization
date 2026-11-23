@@ -349,6 +349,29 @@ def test_a_tickets_impact_names_discovered_objects_with_their_status():
     refused(data, "cause table:legacy.ghost was not discovered")
 
 
+def test_only_a_trigger_ticket_lists_the_lines_that_fire_it_and_they_name_discovered_objects():
+    data = sample()
+    data["tickets"][0]["impact"]["fired_by"] = [{"object_id": APPLY_RAISE, "line": 16, "file_line": 52,
+                                                 "text": "UPDATE employees SET base_salary = 1"}]
+    refused(data, f"ticket {ORG_CHART}: only a trigger's ticket lists the lines that fire it")
+    data = sample()
+    trigger = "trigger:legacy.emp_salary_audit_trg"
+    outcome = next(o for o in data["objects"] if o["object_id"] == trigger)
+    org_chart = next(o for o in data["objects"] if o["object_id"] == ORG_CHART)
+    outcome.update(status="needs_human", reason=org_chart["reason"], category=org_chart["category"],
+                   repair={**org_chart["repair"], "object_id": trigger}, route="rules")
+    ticket = json.loads(json.dumps(data["tickets"][0]))
+    ticket.update(object_id=trigger, ticket_id=f"{data['run_id']}/{trigger}")
+    ticket["location"]["source_file"] = outcome["source_file"]
+    ticket["route_reason"]["route"] = "rules"
+    ticket["impact"]["fired_by"] = [{"object_id": APPLY_RAISE, "line": 16, "file_line": 52, "text": "UPDATE ..."}]
+    data["tickets"].append(ticket)
+    data["metrics"] = _metrics(data)
+    MigrationRun.model_validate(data)
+    ticket["impact"]["fired_by"][0]["object_id"] = "procedure:legacy.ghost"
+    refused(data, f"ticket {trigger}: fired by procedure:legacy.ghost, which was not discovered")
+
+
 def test_impact_is_complete_exactly_without_reasons():
     with pytest.raises(ValidationError, match="impact is complete exactly when there is no reason"):
         TicketImpact(impact_complete=False)

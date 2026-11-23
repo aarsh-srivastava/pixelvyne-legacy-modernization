@@ -305,6 +305,19 @@ class ImpactReference(BaseModel):
     _target = field_validator("target")(lambda value: _object_or_unresolved([value])[0])
 
 
+class FiringLine(BaseModel):
+    """A trigger link: a line in another object whose write fires this trigger."""
+
+    model_config = _STRICT
+
+    object_id: str                                 # the object that writes the trigger's table
+    line: int = Field(ge=1)                        # in that object's source
+    file_line: int | None = Field(default=None, ge=1)
+    text: str                                      # that line, whitespace-normalised
+
+    _object_id = field_validator("object_id")(_source_object)
+
+
 class Dependent(BaseModel):
     model_config = _STRICT
 
@@ -318,6 +331,7 @@ class TicketImpact(BaseModel):
     model_config = _STRICT
 
     references: list[ImpactReference] = Field(default_factory=list)   # on the failing line, triggers included
+    fired_by: list[FiringLine] = Field(default_factory=list)   # a trigger's ticket: the lines that fire it
     dependents: list[Dependent] = Field(default_factory=list)
     impact_complete: bool
     incomplete_reasons: list[str] = Field(default_factory=list)

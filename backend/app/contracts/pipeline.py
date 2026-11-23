@@ -538,6 +538,11 @@ class MigrationRun(BaseModel):
             for cause in ticket.causes:
                 if parse_object_id(cause.object_id).kind != UNRESOLVED and cause.object_id not in known:
                     raise ValueError(f"{where}: cause {cause.object_id} was not discovered")
+            if ticket.impact.fired_by and outcome.type is not ObjectType.TRIGGER:
+                raise ValueError(f"{where}: only a trigger's ticket lists the lines that fire it")
+            for firing in ticket.impact.fired_by:
+                if firing.object_id not in known:
+                    raise ValueError(f"{where}: fired by {firing.object_id}, which was not discovered")
 
     def _no_secrets(self) -> None:
         text = self.readiness.model_dump_json() + "".join(t.model_dump_json() for t in self.tickets)

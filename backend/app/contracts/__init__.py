@@ -74,6 +74,7 @@ from app.contracts.readiness import (
     CauseLabel,
     Dependent,
     FindingCode,
+    FiringLine,
     Hint,
     ImpactReference,
     LocationBasis,
@@ -121,7 +122,7 @@ __all__ = [
     "ColumnDef", "ForeignKeyDef", "ParityCheck", "SchemaMigrationResult", "SchemaObjectOutcome",
     "SchemaObjectStatus", "SequenceDef", "TableDef",
     # readiness report and repair tickets (contract 0.8)
-    "SEVERITY_OF", "Cause", "CauseLabel", "Dependent", "FindingCode", "Hint", "ImpactReference", "LocationBasis",
+    "SEVERITY_OF", "Cause", "CauseLabel", "Dependent", "FindingCode", "FiringLine", "Hint", "ImpactReference", "LocationBasis",
     "ReadinessFinding", "ReadinessObject", "ReadinessReport", "RepairTicket", "Reproduce", "RouteReason",
     "Severity", "TicketEvidence", "TicketImpact", "TicketLocation", "TicketStatus",
 ]

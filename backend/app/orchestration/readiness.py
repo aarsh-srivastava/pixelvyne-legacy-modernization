@@ -22,6 +22,7 @@ from app.contracts import (
     CauseLabel,
     Dependent,
     FindingCode,
+    FiringLine,
     Hint,
     ImpactReference,
     IRObject,
@@ -211,6 +212,18 @@ def reproduce_calls(obj: IRObject, tests) -> Reproduce:
     return Reproduce(oracle_sql=oracle, postgres_sql=postgres)
 
 
+def _firing_lines(trigger_id: str, references, by_id) -> list[FiringLine]:
+    """The lines in other objects whose writes fire this trigger (references.py's fires links)."""
+    lines = []
+    for owner, refs in sorted(references.items()):
+        for ref in refs.references:
+            if ref.kind == "fires" and ref.target == trigger_id and owner != trigger_id:
+                source = by_id[owner].source_code.splitlines()
+                text = " ".join(source[ref.line - 1].split()) if ref.line <= len(source) else ref.text
+                lines.append(FiringLine(object_id=owner, line=ref.line, file_line=ref.file_line, text=text))
+    return lines
+
+
 def _signature(obj: IRObject | None) -> str | None:
     if obj is None or obj.type not in (ObjectType.FUNCTION, ObjectType.PROCEDURE):
         return None
@@ -289,6 +302,7 @@ def build_tickets(
                     line=r.line, file_line=r.file_line, target=r.target, kind=r.kind, text=r.text,
                     target_status=statuses.get(r.target), target_signature=_signature(by_id.get(r.target)))
                     for r in on_line],
+                fired_by=_firing_lines(outcome.object_id, references, by_id),
                 dependents=[Dependent(object_id=d, distance=n)
                             for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
                 impact_complete=refs.impact_complete if refs else True,
