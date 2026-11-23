@@ -2062,7 +2062,8 @@
           "compile_error": null,
           "warnings": [
             "PostgreSQL needs every input parameter after a default to have one too, and allows no OUT parameter after a default; dropped the default of p_run_date. Callers must pass it.",
-            "Needs review: parameter default dropped (p_run_date)"
+            "Needs review: parameter default dropped (p_run_date)",
+            "Needs review: semantic risk in procedure:legacy.monthly_payroll at line 18: GREATEST. Oracle returns NULL when any argument is NULL; PostgreSQL ignores NULL arguments. Semantic equivalence is not verified. Action: human review, or explicit acceptance of this known limitation, before deployment. Line: v_days := v_month_end - GREATEST(TRUNC(e.hire_date), v_month_start) + 1;"
           ],
           "needs_review": true,
           "model": null,

@@ -282,6 +282,23 @@ def test_db_the_fixture_script_reproduces_the_committed_statuses(monkeypatch):
 
     assert tickets(fresh) == tickets(committed)
 
+    # M1: the converted code, its warnings and every test verdict too, so a stale fixture is caught
+    # (the 17 Nov fixture lacked monthly_payroll's GREATEST warning). Not compared: times, ids, and
+    # captured rows (today's date in the audit row; PostgreSQL's row order, which the harness keeps).
+    def conversions(run):
+        out = {}
+        for o in run["objects"]:
+            repair = o["repair"]
+            if repair:
+                conversion = {k: v for k, v in (repair["final_conversion"] or {}).items() if k != "produced_at"}
+                tested = repair["final_validation"]
+                verdicts = tested and [(t["test_id"], t["status"]) for t in tested["tests"]]
+                out[o["object_id"]] = (conversion, verdicts, [a | {"failing_tests": a["failing_tests"]}
+                                                              for a in repair["attempts"]])
+        return out
+
+    assert conversions(fresh) == conversions(committed)
+
 
 def test_db_a_table_with_no_create_table_in_the_sources_is_a_mismatch(target):
     without_ddl = [s for s in SOURCES if s.name != "01_schema.sql"]
