@@ -20,7 +20,7 @@ from pathlib import Path
 
 import pytest
 
-from app.contracts.models import ParamMode, TestStatus
+from app.contracts.models import ParamMode
 from app.parsers.oracle_parser import parse_sources
 from app.validation import generic
 from tests.test_pipeline_engine import SAMPLE
@@ -136,8 +136,8 @@ def test_every_parameter_is_tried_with_null_and_text_with_the_empty_string():
 
 
 def test_fractional_numbers_go_only_to_non_integer_parameters():
-    raise_pcts = {c.inputs["p_pct"] for c in GENERATED[APPLY_RAISE]}             # INTEGER
-    assert all(v is None or v == v.to_integral_value() for v in raise_pcts)
+    raise_pcts = {c.inputs["p_pct"] for c in GENERATED[APPLY_RAISE]}             # INTEGER: ints, never Decimal
+    assert all(v is None or type(v) is int for v in raise_pcts) and 1000000 in raise_pcts
     assert Decimal("2.5") in {c.inputs["p_n"] for c in GENERATED[TOP_EARNERS]}    # NUMBER
 
 
@@ -271,13 +271,38 @@ def careless(target, sample, live):
         deploy_target, _ = target["converter"]._target_for(sample[object_id])
         good = target["first"][object_id].target_code
         assert make(good) != good
+        _drop(target, sample[object_id])   # a literal version may have another signature: no overload
         assert target["deployer"].deploy(make(good), deploy_target).ok
         try:
             found[control] = {c.test_id: run_postgres(target["runner"], sample[object_id], c, WATCH, sample)
                               for c in generated[object_id]}
         finally:
+            _drop(target, sample[object_id])
             assert target["deployer"].deploy(good, deploy_target).ok
     return found
+
+
+def _drop(target, obj) -> None:
+    """Drop every routine with the object's name, whatever its signature (as the test admin)."""
+    from tests.target_pg import _admin_connect
+
+    schema = (obj.package or "public").lower()
+    with _admin_connect(target["name"]) as admin:
+        rows = admin.execute("SELECT pg_get_function_identity_arguments(p.oid) FROM pg_proc p JOIN pg_namespace n "
+                             "ON n.oid = p.pronamespace WHERE n.nspname = %s AND p.proname = %s",
+                             (schema, obj.name.lower())).fetchall()
+        for (arguments,) in rows:
+            admin.execute(f"DROP ROUTINE {schema}.{obj.name.lower()}({arguments})")
+
+
+def test_db_every_careless_version_really_ran(careless, live):
+    """A careless version that is not called (another signature: 42883 or 42725) proves nothing.
+    Out of contract, the literal apply_raise (p_pct integer) can't take 1e20: that is not called, rightly."""
+    _, _, cases, _ = live
+    in_contract = {c.test_id for c in cases if c.generation.in_contract}
+    not_called = {k: r.error.code for results in careless.values() for k, r in results.items()
+                  if r.error and r.error.code in ("42883", "42725")}
+    assert not_called and set(not_called).isdisjoint(in_contract), not_called
 
 
 @pytest.mark.parametrize("control", list(CARELESS))
@@ -296,7 +321,17 @@ CORPUS_PATH = Path(os.getenv("PV_GENERIC_CORPUS", ROOT / "backend" / "app" / "va
 needs_recording = pytest.mark.skipif(not CORPUS_PATH.exists(), reason="no Oracle recording of the generated cases yet")
 #: generated cases where the real conversion is known to differ from Oracle: {test_id: why}. Empty
 #: until the first recording is reviewed; every entry needs a reason (and an owner) before merge.
-KNOWN_DIFFERENCES: dict[str, str] = {}
+KNOWN_DIFFERENCES: dict[str, tuple[str, str]] = {
+    # p_override longer than one character: Oracle ORA-06502 at CALC_BONUS line 15, PostgreSQL 22001 at
+    # the same assignment. The same root cause as 7c's gen-cb-text_domain-d9209f20 (D-7c.5, Aarsh's call).
+    **{test_id: ("error_map_gap", "candidate equivalence value_error/value_too_long; D-7c.5")
+       for test_id in ("m2-calc_bonus-boundary-f69b8a2d", "m2-calc_bonus-boundary-720cb11e",
+                       "m2-calc_bonus-boundary-8ff929be", "m2-calc_bonus-combination-f2643ad5")},
+    # p_n = 1e20 (beyond BIGINT, out of contract): Oracle's ROWNUM <= p_n returns every row, the
+    # conversion's CAST(FLOOR(p_n) AS BIGINT) overflows (22003). New in M2; reported, not fixed here.
+    **{test_id: ("translation_defect", "M2 finding: top_earners p_n beyond BIGINT overflows")
+       for test_id in ("m2-top_earners-boundary-d441af4c", "m2-top_earners-combination-799c0092")},
+}
 
 
 @pytest.fixture(scope="module")
@@ -325,20 +360,34 @@ def test_db_the_recording_matches_the_generator_the_sources_and_the_data(live, r
 
 @needs_recording
 def test_db_m2_3_the_real_conversion_passes_every_generated_case(live, recording):
+    from app.validation import triage
+
     _, _, cases, results = live
-    failed = {}
+    routing = triage.routing_reasons(BY_ID.values())
+    found = {}
     for case in cases:
         outcome = _judge(case, recording.results[case.test_id], results[case.test_id])
-        if outcome.status is not TestStatus.PASSED:
-            failed[case.test_id] = [(d.path, d.source_value, d.target_value) for d in outcome.diffs][:3]
-    assert sorted(failed) == sorted(KNOWN_DIFFERENCES), failed
+        result = triage.classify(case, outcome, object_name=BY_ID[case.object_id].name, routing=routing)
+        if result is not None:
+            found[case.test_id] = (result.failure_class.value, result.reason)
+    assert {k: v[0] for k, v in found.items()} == {k: v[0] for k, v in KNOWN_DIFFERENCES.items()}, found
+    out_of_contract = {c.test_id for c in cases if not c.generation.in_contract}
+    assert {k for k, v in KNOWN_DIFFERENCES.items() if v[0] == "translation_defect"} <= out_of_contract
 
 
 @needs_recording
 @pytest.mark.parametrize("control", [k for k, v in CARELESS.items() if v[2]])
 def test_db_m2_2_each_careless_conversion_fails_a_generated_case_against_oracle(live, careless, recording, control):
+    from app.validation import triage
+
     _, generated, _, _ = live
-    by_id = {c.test_id: c for c in generated[CARELESS[control][0]]}
-    failed = [k for k, r in careless[control].items()
-              if k not in KNOWN_DIFFERENCES and _judge(by_id[k], recording.results[k], r).status is TestStatus.FAILED]
-    assert failed, control
+    object_id = CARELESS[control][0]
+    by_id = {c.test_id: c for c in generated[object_id]}
+    caught = []
+    for k, r in careless[control].items():
+        result = triage.classify(by_id[k], _judge(by_id[k], recording.results[k], r),
+                                 object_name=BY_ID[object_id].name, routing=triage.routing_reasons(BY_ID.values()))
+        if k not in KNOWN_DIFFERENCES and result and result.in_contract \
+                and result.failure_class.value == "translation_defect":
+            caught.append(k)
+    assert caught, control   # an in-contract case Oracle disagrees with, classed as a translation defect

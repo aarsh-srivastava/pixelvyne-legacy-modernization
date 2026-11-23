@@ -90,6 +90,9 @@ def type_values(oracle_type: str, seen: tuple[Any, ...] = ()) -> list[Value]:
             values += [Value("boundary", Decimal(x)) for x in ("0.5", "2.5", "0.25", "2.25", "0.125", "-0.25",
                                                                 "12345.675")]
         values.append(Value("boundary", Decimal("99999999999999999999"), in_contract=False))   # the limit
+        if integral:   # whole-number types get Python ints, as the golden tests pass them: bound as
+            # integer, so a conversion declaring the parameter integer is called (numeric would not be)
+            values = [Value(v.category, None if v.value is None else int(v.value), v.in_contract) for v in values]
         return values
     if _TEXT.match(kind):
         return [Value("valid", "A"), *typical, Value("null", None), Value("empty_string", ""),
