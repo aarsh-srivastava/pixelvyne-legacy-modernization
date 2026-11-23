@@ -66,7 +66,6 @@ def test_the_calls_report_sits_next_to_the_json_report():
 # --- PostgreSQL ----------------------------------------------------------------------------------
 
 psycopg = pytest.importorskip("psycopg")
-from psycopg.conninfo import make_conninfo  # noqa: E402
 
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE, ensure_roles  # noqa: E402
 from tests.target_pg import ADMIN_URL, DEPLOYER_PASSWORD, RUNNER_PASSWORD, _admin_connect  # noqa: E402
@@ -84,8 +83,14 @@ def _roles(name: str) -> None:
 
 
 def _url(name: str, role: str) -> str:
+    """A postgresql:// URL, as TARGET_DEPLOYER_URL and TARGET_RUNNER_URL are (the M1 engine's
+    TargetEnvironment takes URLs only)."""
+    from urllib.parse import quote, urlsplit, urlunsplit
+
     password = {DEPLOYER_ROLE: DEPLOYER_PASSWORD, RUNNER_ROLE: RUNNER_PASSWORD}[role]
-    return make_conninfo(ADMIN_URL, dbname=name, user=role, password=password)
+    parts = urlsplit(ADMIN_URL)
+    host = parts.netloc.rsplit("@", 1)[-1]
+    return urlunsplit((parts.scheme, f"{quote(role)}:{quote(password)}@{host}", f"/{name}", "", ""))
 
 
 @pytest.fixture
@@ -333,7 +338,10 @@ def test_db_redis_is_not_required_without_gemini(target, gated, monkeypatch, cap
 # --- safeguard B: each object's Gemini calls are reported with that object's run only -----------
 
 def test_db_each_runs_calls_appear_only_in_that_runs_report(target, monkeypatch, tmp_path, capsys):
-    """Two objects, one Gemini call each: each run reports exactly its own call, in print and JSON."""
+    """Two objects, one Gemini call between them: each run reports exactly its own calls, in print and JSON.
+
+    org_chart (gemini route) makes the call; get_emp_grade (rules route) makes none, since the
+    contract (0.7) refuses Gemini calls on any other route. A leaked call would show under it."""
     import json
 
     import app.migration.converter as converter_module
@@ -342,10 +350,16 @@ def test_db_each_runs_calls_appear_only_in_that_runs_report(target, monkeypatch,
     from app.orchestration.repair_loop import AttemptRecord, RepairOutcome, RepairRun
     from app.services import llm_service
 
+    looped = []
+
     def fake_loop(deps, obj, cases):
-        llm_service._record(llm_service.CallRecord("gemini-test", 1, 1500, "ok", 120, 100, 50, "stored"))
-        attempt = AttemptRecord(attempt=1, version=1, tool=ConversionTool.GEMINI, compiled_ok=False,
-                                compile_error="x", failure_code="gemini.api_error")
+        looped.append(obj.object_id)
+        gemini = obj.name.lower() == "org_chart"
+        if gemini:
+            llm_service._record(llm_service.CallRecord("gemini-test", 1, 1500, "ok", 120, 100, 50, "stored"))
+        attempt = AttemptRecord(attempt=1, version=1, tool=ConversionTool.GEMINI if gemini else ConversionTool.MANUAL,
+                                compiled_ok=False, compile_error="x",
+                                failure_code="gemini.api_error" if gemini else "convert.failed")
         return RepairRun(object_id=obj.object_id, outcome=RepairOutcome.NEEDS_HUMAN, reason="fake",
                          attempts=[attempt], run_id=f"run-{obj.name}")
 
@@ -363,11 +377,14 @@ def test_db_each_runs_calls_appear_only_in_that_runs_report(target, monkeypatch,
     code = SCRIPT.run_real(args, OBJECTS, {o.object_id: o for o in OBJECTS}, TABLES, targets, _NoOracle, psycopg)
 
     assert code == SCRIPT.EXIT_NEEDS_HUMAN
+    assert sorted(looped) == sorted(o.object_id for o in targets)   # only the objects asked for
     # The deployer is given the configured database name too, so it re-checks it on every deploy.
     assert [d.database for d in built] == [target]
     calls = json.loads((tmp_path / "repair.calls.json").read_text(encoding="utf-8"))
-    assert [(c["object_id"].split(".")[-1], len(c["calls"])) for c in calls] == [
-        (o.object_id.split(".")[-1], 1) for o in targets]
-    assert all(c["calls"][0]["outcome"] == "ok" and c["calls"][0]["timeout_s"] == 120 for c in calls)
+    assert sorted((c["object_id"].split(".")[-1], len(c["calls"])) for c in calls) == [
+        ("get_emp_grade", 0), ("org_chart", 1)]
+    (gemini,) = [c for c in calls if c["calls"]]
+    assert gemini["calls"][0]["outcome"] == "ok" and gemini["calls"][0]["timeout_s"] == 120
     out = capsys.readouterr().out
-    assert "Gemini calls" in out and out.count("try 1      1.5 s  ok") == 2
+    assert "Gemini calls" in out and out.count("try 1      1.5 s  ok") == 1
+    assert "legacy.get_emp_grade" in out and "no Gemini call" in out

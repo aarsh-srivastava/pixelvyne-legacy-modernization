@@ -1,0 +1,178 @@
+"""Migrate a folder of Oracle .sql files to PostgreSQL in one run (M1).
+
+Reads every .sql file in the folder, prints the readiness report (what can proceed, what
+stops and why, with file and line) before anything is converted, then runs the engine:
+schema check, then convert, deploy, test and repair each object against live Oracle.
+Writes the run as JSON (contract 0.8, every object with its final status) and the HTML
+report next to it.
+
+From the repo root on your laptop, after the same setup as run_repair.py --converter real:
+    python scripts/seed_oracle.py
+    python scripts/seed_target.py --schema-only
+    python scripts/setup_target_roles.py
+    python scripts/migrate.py                       # samples/oracle -> reports/
+    python scripts/migrate.py path/to/sql -o reports/run1
+    python scripts/migrate.py --objects calc_bonus apply_raise
+    python scripts/migrate.py --gemini --gemini-budget 12     # opt-in: paid Gemini calls
+
+Connections come from the environment, as for run_repair.py: ORACLE_DSN, ORACLE_USER,
+ORACLE_PASSWORD, TARGET_DEPLOYER_URL, TARGET_RUNNER_URL, TARGET_DATABASE_NAME and, with
+--gemini, REDIS_URL and GEMINI_API_KEY. None of them is written to the run, the report or
+the output.
+
+Exit codes:
+    0  ALL PASSED      every object passed its tests and nothing awaits sign-off
+    3  NEEDS SIGN-OFF  nothing stopped, but an object awaits review or ran no test
+    1  NEEDS HUMAN     an object needs a human, errored, or was not converted because of
+                       a blocker (packages, which are never deployed on their own, aside)
+    2  NOT RUN         unusable input, or the target is not ready; nothing was converted
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import sys
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+sys.path.insert(0, str(ROOT / "backend"))
+
+from app.config import settings  # noqa: E402
+from app.contracts import (  # noqa: E402
+    MigrationInputError,
+    MigrationOptions,
+    MigrationRun,
+    ObjectStatus,
+    ObjectType,
+    ReadinessReport,
+    RunStatus,
+    SourceFile,
+    Stage,
+    TargetEnvironment,
+)
+from app.migration.prepared_target import PreparedTargetSchema  # noqa: E402
+from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
+from app.orchestration.stages import live_stages  # noqa: E402
+
+EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF = 0, 1, 2, 3
+NOT_SELECTED = "Not converted: not selected for this run (options.objects)."
+
+
+def environment(gemini: bool) -> TargetEnvironment:
+    """From the environment, with run_repair.py's defaults. Never printed or stored."""
+    return TargetEnvironment(
+        oracle_dsn=os.getenv("ORACLE_DSN", settings.ORACLE_DSN),
+        oracle_user=os.getenv("ORACLE_USER", settings.ORACLE_USER),
+        oracle_password=os.getenv("ORACLE_PASSWORD", settings.ORACLE_PASSWORD),
+        deployer_url=os.getenv("TARGET_DEPLOYER_URL", "postgresql://pv_deployer:pv_deployer@localhost:5433/target"),
+        runner_url=os.getenv("TARGET_RUNNER_URL", "postgresql://pv_runner:pv_runner@localhost:5433/target"),
+        database_name=settings.TARGET_DATABASE_NAME,
+        redis_url=settings.REDIS_URL if gemini else None,
+    )
+
+
+def read_folder(folder: Path) -> list[SourceFile]:
+    return [SourceFile.of(p.relative_to(folder).as_posix(), p.read_text(encoding="utf-8"))
+            for p in sorted(folder.rglob("*.sql"))]
+
+
+def print_readiness(report: ReadinessReport) -> None:
+    print(f"Readiness: {len(report.can_proceed)} object(s) can proceed, {len(report.cannot_proceed)} cannot.")
+    for entry in report.objects:
+        if not entry.can_proceed:
+            print(f"  STOPPED  {entry.object_id}  (blocked by {', '.join(entry.blocked_by)})")
+    for f in report.findings:
+        where = f"{f.source_file}:{f.line}" if f.line else (f.source_file or "-")
+        print(f"  {f.severity.value:17} {f.code.value:22} {where:24} {f.object_id}")
+        print(f"      {f.detail[:200]}")
+    print()
+
+
+class PrintProgress:
+    def update(self, stage: Stage, object_id: str | None, done: int, total: int) -> None:
+        if stage is Stage.OBJECTS and object_id:
+            print(f"  [{done + 1}/{total}] {object_id}", flush=True)
+        elif stage is Stage.SCHEMA:
+            print("Checking the target schema ...", flush=True)
+
+
+def exit_status(run: MigrationRun) -> tuple[int, str]:
+    if run.status is RunStatus.NOT_RUN:
+        return EXIT_NOT_RUN, "Exit 2 (NOT RUN): the target is not ready; nothing was converted."
+    stopped = [o.object_id for o in run.objects
+               if o.status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR)
+               or (o.status is ObjectStatus.NOT_CONVERTED and o.type is not ObjectType.PACKAGE
+                   and o.reason != NOT_SELECTED)]
+    if stopped:
+        return EXIT_NEEDS_HUMAN, f"Exit 1 (NEEDS HUMAN): {len(stopped)} object(s) stopped: {', '.join(stopped)}."
+    review = [o.object_id for o in run.objects if o.status is ObjectStatus.PASSED_NEEDS_REVIEW]
+    if review:
+        return EXIT_NEEDS_SIGN_OFF, (f"Exit 3 (NEEDS SIGN-OFF): nothing stopped, but {len(review)} object(s) await "
+                                     f"review or testing: {', '.join(review)}.")
+    return EXIT_ALL_PASSED, "Exit 0 (ALL PASSED): every object passed, nothing outstanding."
+
+
+def write_outputs(run: MigrationRun, out_dir: Path) -> list[Path]:
+    from app.reporting.migration_report import render_report
+    from app.validation.golden_tests import GOLDEN_TESTS
+
+    out_dir.mkdir(parents=True, exist_ok=True)
+    written = [out_dir / "migration_run.json"]
+    written[0].write_text(run.model_dump_json(indent=2) + "\n", encoding="utf-8")
+    repairs = [o.repair for o in run.objects if o.repair]
+    if repairs:   # the report renders repair runs (migration_report.py is Aarsh's; 0.8 sections come with M3)
+        descriptions = {c.test_id: c.description for cases in GOLDEN_TESTS.values() for c in cases}
+        written.append(out_dir / "migration_report.html")
+        written[1].write_text(render_report(repairs, descriptions=descriptions), encoding="utf-8")
+    return written
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("folder", nargs="?", type=Path, default=ROOT / "samples" / "oracle",
+                        help="folder of Oracle .sql files (default: samples/oracle)")
+    parser.add_argument("-o", "--out", type=Path, default=ROOT / "reports", help="where to write the run and report")
+    parser.add_argument("--objects", nargs="+", help="only these objects (names, package names or object_ids)")
+    parser.add_argument("--gemini", action="store_true", help="allow paid Gemini calls (needs GEMINI_API_KEY)")
+    parser.add_argument("--gemini-budget", type=int, default=3 * GEMINI_MAX_TRIES,
+                        help=f"most Gemini requests in the run (default {3 * GEMINI_MAX_TRIES}: one object's worst case)")
+    parser.add_argument("--with-edge-cases", action="store_true", help="also run each object's generated cases")
+    args = parser.parse_args(argv)
+
+    if not args.folder.is_dir():
+        print(f"{args.folder} is not a folder. Nothing was run.")
+        return EXIT_NOT_RUN
+    sources = read_folder(args.folder)
+    try:
+        options = MigrationOptions(objects=args.objects, gemini=args.gemini,
+                                   gemini_request_budget=args.gemini_budget if args.gemini else 0,
+                                   with_edge_cases=args.with_edge_cases)
+        print(f"Sources: {len(sources)} file(s) from {args.folder}")
+        print_readiness(analyse(sources).readiness)
+        run = PipelineEngine(live_stages).run_migration(sources, options, environment(args.gemini),
+                                                         schema=PreparedTargetSchema(), progress=PrintProgress())
+    except MigrationInputError as exc:
+        print(f"The input cannot be migrated:\n{exc}\nNothing was run.")
+        return EXIT_NOT_RUN
+    except ValueError as exc:   # bad options (e.g. a budget with Gemini off)
+        print(f"{exc}\nNothing was run.")
+        return EXIT_NOT_RUN
+
+    if run.problems:
+        print("\nThe target is not ready. Nothing was converted and Gemini was not called:")
+        for problem in run.problems:
+            print(f"  - {problem}")
+    counts = run.metrics.objects
+    print(f"\n{run.status.value}: {counts.total} objects: {counts.passed} passed, {counts.passed_needs_review} need "
+          f"sign-off, {counts.needs_human} need a human, {counts.not_converted} not converted, {counts.error} errors; "
+          f"{len(run.tickets)} repair ticket(s).")
+    for path in write_outputs(run, args.out):
+        print(f"Wrote {path}")
+    code, why = exit_status(run)
+    print(why)
+    return code
+
+
+if __name__ == "__main__":
+    sys.exit(main())

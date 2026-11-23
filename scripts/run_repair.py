@@ -9,7 +9,9 @@ on the four objects it has prepared repairs for. From the repo root on your lapt
     python scripts/run_repair.py all --json repair_runs.json
 
 --converter real (step 7b): the real OracleToPostgresConverter on all 8 sample objects,
-deploying as pv_deployer and validating as pv_runner against live Oracle:
+deploying as pv_deployer and validating as pv_runner against live Oracle. Since M1 this
+runs through the engine (app.orchestration.pipeline, as scripts/migrate.py does), with the
+same flags and output; --gemini-budget (default 12) caps the run's Gemini requests:
     python scripts/seed_oracle.py
     python scripts/seed_target.py --schema-only    # tables, sequences, data; no stand-ins
     python scripts/setup_target_roles.py
@@ -76,6 +78,7 @@ from app.migration.prepared_target import (  # noqa: E402, F401 - the F1 pre-fli
     ROLES_HINT,
     RUNNER_SEQUENCE_PRIVILEGES,
     RUNNER_TABLE_PRIVILEGES,
+    PreparedTargetSchema,
     foreign_routines,
     preflight,
 )
@@ -182,7 +185,10 @@ def show_calls(per_run: list[tuple]) -> None:
 
 
 def calls_json(per_run: list[tuple]) -> list[dict]:
-    return [{"object_id": run.object_id, "run_id": run.run_id, "calls": [asdict(c) for c in calls]}
+    def plain(call) -> dict:   # contract GeminiCall (engine) or llm_service.CallRecord
+        return call.model_dump(mode="json") if hasattr(call, "model_dump") else asdict(call)
+
+    return [{"object_id": run.object_id, "run_id": run.run_id, "calls": [plain(c) for c in calls]}
             for run, calls in per_run]
 
 
@@ -228,6 +234,9 @@ def main() -> int:
                         help="with --converter real: allow paid Gemini calls (needs GEMINI_API_KEY)")
     parser.add_argument("--with-edge-cases", action="store_true",
                         help="with --converter real: also run the object's generated cases (step 7d)")
+    parser.add_argument("--gemini-budget", type=int, default=12,
+                        help="with --gemini: most Gemini requests in the run (default 12: one object's worst "
+                             "case, 3 attempts of up to 4 tries)")
     args = parser.parse_args()
     if args.with_edge_cases and args.converter != "real":
         print("--with-edge-cases only applies to --converter real.")
@@ -291,65 +300,76 @@ def main() -> int:
 
 
 def run_real(args, objects, by_id, tables, targets, oracledb, psycopg) -> int:
-    from app.migration.converter import OracleToPostgresConverter
-    from app.migration.llm_fallback import GeminiFallback
-    from app.migration.postgres_deployer import PostgresDeployer
+    """--converter real, run by the M1 engine (app.orchestration.pipeline): the same pre-flight
+    (PreparedTargetSchema), converter, repair loop and output as before."""
+    from app.contracts import MigrationOptions, RunStatus, SourceFile, Stage, TargetEnvironment
+    from app.orchestration.pipeline import PipelineEngine
+    from app.orchestration.stages import live_stages_with
 
-    runs, per_run = [], []
     # Configured on its own (TARGET_DATABASE_NAME), never derived from the URLs being checked (Aarsh, 17 Nov).
     expected_db = settings.TARGET_DATABASE_NAME
-    with oracledb.connect(user=ORACLE_USER, password=ORACLE_PASSWORD, dsn=ORACLE_DSN) as ora, \
-            psycopg.connect(TARGET_DEPLOYER_URL) as deployer_conn, psycopg.connect(TARGET_RUNNER_URL) as runner:
-        # F1 pre-flight: before the converter (and so Gemini) exists. Any problem stops the run here.
-        sequences = sorted(o.name.lower() for o in objects if o.type == ObjectType.SEQUENCE)
-        problems = preflight(deployer_conn, runner, database=expected_db, tables=tables, sequences=sequences)
-        if args.gemini:
-            problem = redis_problem(settings.REDIS_URL)
-            if problem:
-                problems.append(problem)
-        if problems:
-            print("Pre-flight: the target is not ready for the real converter. Nothing was converted and Gemini "
-                  "was not called.")
-            for problem in problems:
-                print(f"  - {problem}")
-            return EXIT_NOT_RUN
-        print(f"Pre-flight: OK (database {expected_db}, {len(tables)} tables, {len(sequences)} sequences, "
-              f"roles, {COMPAT_SCHEMA} helper" + (", Redis)" if args.gemini else ")"))
+    sources = [SourceFile.of(p.name, p.read_text(encoding="utf-8"))
+               for p in sorted((ROOT / "samples" / "oracle").glob("*.sql"))]
+    budget = getattr(args, "gemini_budget", 12)   # the flag's default, for callers that build args by hand
+    options = MigrationOptions(objects=[t.object_id for t in targets], gemini=args.gemini,
+                               gemini_request_budget=budget if args.gemini else 0,
+                               with_edge_cases=args.with_edge_cases)
+    try:
+        env = TargetEnvironment(oracle_dsn=ORACLE_DSN, oracle_user=ORACLE_USER, oracle_password=ORACLE_PASSWORD,
+                                deployer_url=TARGET_DEPLOYER_URL, runner_url=TARGET_RUNNER_URL,
+                                database_name=expected_db, redis_url=settings.REDIS_URL if args.gemini else None)
+    except ValueError as exc:   # the values are never echoed (TargetEnvironment hides its input)
+        fields = sorted({str(e["loc"][0]) for e in getattr(exc, "errors", lambda: [])()})
+        print(f"The connection settings are not usable ({', '.join(fields) or 'see above'}): TARGET_DEPLOYER_URL "
+              "and TARGET_RUNNER_URL must be postgresql:// URLs. Nothing was run.")
+        return EXIT_NOT_RUN
+    sequences = [o for o in objects if o.type == ObjectType.SEQUENCE]
 
-        foreign = foreign_routines(deployer_conn)
-        deployer_conn.rollback()
-        if foreign:
-            print("The target holds objects pv_deployer does not own, so the real converter cannot replace them:")
-            print("   " + ", ".join(foreign))
-            print("Reset it first: python scripts/seed_target.py --schema-only, then scripts/setup_target_roles.py")
-            return EXIT_NOT_RUN
+    class Started:
+        """Prints the pre-flight result and the converter once the target is ready, before conversion."""
 
-        def validate(obj, cases, version):
-            return validate_object(ora, runner, obj, cases, conversion_version=version,
-                                   watch_tables=tables, masked_columns=MASKED_COLUMNS, objects=by_id)
+        def update(self, stage, object_id, done, total):
+            if stage is Stage.OBJECTS and object_id is None and done == 0:
+                print(f"Pre-flight: OK (database {expected_db}, {len(tables)} tables, {len(sequences)} sequences, "
+                      f"roles, {COMPAT_SCHEMA} helper" + (", Redis)" if args.gemini else ")"))
+                print("Converter: REAL (OracleToPostgresConverter). "
+                      + (f"Gemini: ON, live calls (model {settings.GEMINI_MODEL}, timeout "
+                         f"{settings.GEMINI_TIMEOUT_SECONDS} s, budget {budget} requests)."
+                         if args.gemini else "Gemini: OFF (no paid calls)."))
+                if args.with_edge_cases:
+                    print("Cases: golden tests plus each object's generated cases (--with-edge-cases).")
 
-        llm = GeminiFallback() if args.gemini else None
-        # The deployer re-checks the connection against the configured name before every deploy.
-        converter = OracleToPostgresConverter(PostgresDeployer(deployer_conn, database=expected_db), objects, llm=llm)
-        print("Converter: REAL (OracleToPostgresConverter). "
-              + (f"Gemini: ON, live calls (model {settings.GEMINI_MODEL}, timeout {settings.GEMINI_TIMEOUT_SECONDS} s)."
-                 if llm else "Gemini: OFF (no paid calls)."))
-        deps = RepairDeps(converter=converter, validate=validate)
-        if args.with_edge_cases:
-            print("Cases: golden tests plus each object's generated cases (--with-edge-cases).")
-        for obj in targets:
-            with _gemini_calls(args.gemini) as calls:   # this object's run only (Aarsh's safeguard B)
-                run = run_repair_loop(deps, obj, cases_for(obj.object_id, args.with_edge_cases))
-            show(run, None)
-            runs.append(run)
-            per_run.append((run, list(calls)))
+    # The engine calls this script's run_repair_loop and redis_problem when the run needs them, and
+    # opens the drivers given here, so tests can stand in for each. main() has checked the Gemini key.
+    engine = PipelineEngine(live_stages_with(oracledb, psycopg),
+                            repair_loop=lambda deps, obj, cases: run_repair_loop(deps, obj, cases),
+                            redis_check=lambda url: redis_problem(url), gemini_configured=lambda: True)
+    run = engine.run_migration(sources, options, env, schema=PreparedTargetSchema(), progress=Started())
+    if run.status is RunStatus.NOT_RUN:
+        # F1 pre-flight (in PreparedTargetSchema): nothing was converted, Gemini was not called.
+        print("Pre-flight: the target is not ready for the real converter. Nothing was converted and Gemini "
+              "was not called.")
+        for problem in run.problems:
+            print(f"  - {problem}")
+        return EXIT_NOT_RUN
+
+    runs, per_run = [], []
+    for obj in targets:
+        outcome = run.outcome(obj.object_id)
+        if outcome is None or outcome.repair is None:   # stopped before conversion (readiness, G2)
+            print(f"\n{obj.object_id}\n  -> NOT CONVERTED: {outcome.reason if outcome else 'not in the run'}")
+            continue
+        show(outcome.repair, None)
+        runs.append(outcome.repair)
+        per_run.append((outcome.repair, outcome.gemini_calls))
 
     print("\nSummary (real converter)")
-    for run in runs:
-        tested = run.last_validation
+    for repair in runs:
+        tested = repair.last_validation
         score = f"{tested.passed}/{len(tested.tests)} tests" if tested else "not tested"
-        note = f"  ({run.attempts[-1].failure_code})" if run.attempts[-1].failure_code else ""
-        print(f"  {run.object_id:40} {len(run.attempts)} attempt(s)  {score:12} {OUTCOME_LABEL[run.outcome]}{note}")
+        note = f"  ({repair.attempts[-1].failure_code})" if repair.attempts[-1].failure_code else ""
+        print(f"  {repair.object_id:40} {len(repair.attempts)} attempt(s)  {score:12} "
+              f"{OUTCOME_LABEL[repair.outcome]}{note}")
     if args.gemini:
         show_calls(per_run)
     print("\nThe target database now holds the real converter's output. "
@@ -360,6 +380,10 @@ def run_real(args, objects, by_id, tables, targets, oracledb, psycopg) -> int:
         if args.gemini:
             calls_path(args.json).write_text(json.dumps(calls_json(per_run), indent=2), encoding="utf-8")
             print(f"Wrote {calls_path(args.json)}")
+    stopped = [o.object_id for o in run.objects if o.repair is None and o.object_id in {t.object_id for t in targets}]
+    if stopped:   # never silently: an object the engine did not convert is not "all passed"
+        print(f"Exit 1 (NEEDS HUMAN): {len(stopped)} object(s) were not converted: {', '.join(stopped)}.")
+        return EXIT_NEEDS_HUMAN
     return finish(runs)
 
 
