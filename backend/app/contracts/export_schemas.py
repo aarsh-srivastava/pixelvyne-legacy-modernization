@@ -9,7 +9,7 @@ import json
 import os
 from pathlib import Path
 
-from app.contracts import models, pipeline, schema_defs
+from app.contracts import models, pipeline, readiness, schema_defs
 
 OUT = Path(os.getenv("CONTRACTS_DIR", Path(__file__).resolve().parents[3] / "contracts"))
 
@@ -19,6 +19,7 @@ EXPORT = [
     models.RepairRun,                                                   # 0.7: moved into contracts
     schema_defs.TableDef, schema_defs.SequenceDef, schema_defs.SchemaMigrationResult,
     pipeline.SourceFile, pipeline.MigrationOptions, pipeline.MigrationRun,
+    readiness.ReadinessReport, readiness.RepairTicket,                  # 0.8
 ]   # TargetEnvironment is left out on purpose: it is never stored or sent to a client
 
 

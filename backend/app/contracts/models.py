@@ -9,7 +9,8 @@ Flow of data:
     validation  -> TestCase, ExecutionResult, TestOutcome, ValidationResult
     repair      -> FailureReport, fed back into convert(obj, feedback=...)
                 -> RepairRun (one per object: every AttemptRecord, the outcome and why)
-    pipeline    -> MigrationRun (pipeline.py): every source object's final status (0.7)
+    pipeline    -> MigrationRun (pipeline.py): every source object's final status (0.7),
+                   with its ReadinessReport and RepairTickets (readiness.py, 0.8)
 """
 
 from __future__ import annotations
@@ -27,7 +28,7 @@ from app.contracts.object_ids import normalize_identifier, parse_object_id
 #      and FailureCategory moved here from orchestration/repair_loop.py (still re-exported there);
 # 0.6: TestCase.generation, ExecutionError.context; 0.5: TestCase.setup/action/order_by;
 # 0.4: RepairContext, failure_code; 0.3: .model
-CONTRACT_VERSION = "0.7"
+CONTRACT_VERSION = "0.8"
 
 
 # ---------------------------------------------------------------- enums
@@ -49,7 +50,7 @@ class ParamMode(str, Enum):
 
 
 class ConversionTool(str, Enum):
-    ORA2PG = "ora2pg"
+    # 0.8: ORA2PG removed; the project builds its own conversion and does not use Ora2Pg (G8).
     SQLGLOT = "sqlglot"
     GEMINI = "gemini"
     MANUAL = "manual"

@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.7",
+  "contract_version": "0.8",
   "run_id": "sample-20261117090326",
   "status": "completed",
   "started_at": "2026-11-17T09:03:26.697048Z",
@@ -3129,5 +3129,255 @@
     "gemini_cache_hits": 0,
     "source_objects": 16,
     "reported_objects": 16
-  }
+  },
+  "readiness": {
+    "objects": [
+      {
+        "object_id": "function:legacy.get_emp_grade",
+        "type": "function",
+        "route": "rules",
+        "source_file": "04_functions.sql",
+        "line": 5,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "function:legacy.payroll_pkg.net_pay",
+        "type": "function",
+        "route": "rules",
+        "source_file": "03_payroll_pkg.sql",
+        "line": 17,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "function:legacy.top_earners",
+        "type": "function",
+        "route": "rules",
+        "source_file": "04_functions.sql",
+        "line": 33,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "package:legacy.payroll_pkg",
+        "type": "package",
+        "route": "none",
+        "source_file": "03_payroll_pkg.sql",
+        "line": 5,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "procedure:legacy.apply_raise",
+        "type": "procedure",
+        "route": "rules",
+        "source_file": "05_procedures.sql",
+        "line": 37,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "procedure:legacy.calc_bonus",
+        "type": "procedure",
+        "route": "rules",
+        "source_file": "05_procedures.sql",
+        "line": 5,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "procedure:legacy.monthly_payroll",
+        "type": "procedure",
+        "route": "rules",
+        "source_file": "05_procedures.sql",
+        "line": 64,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "procedure:legacy.payroll_pkg.close_month",
+        "type": "procedure",
+        "route": "rules",
+        "source_file": "03_payroll_pkg.sql",
+        "line": 22,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "sequence:legacy.payroll_run_seq",
+        "type": "sequence",
+        "route": "schema",
+        "source_file": "01_schema.sql",
+        "line": 39,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "sequence:legacy.salary_audit_seq",
+        "type": "sequence",
+        "route": "schema",
+        "source_file": "01_schema.sql",
+        "line": 41,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "table:legacy.departments",
+        "type": "table",
+        "route": "schema",
+        "source_file": "01_schema.sql",
+        "line": 4,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "table:legacy.employees",
+        "type": "table",
+        "route": "schema",
+        "source_file": "01_schema.sql",
+        "line": 9,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "table:legacy.payroll_runs",
+        "type": "table",
+        "route": "schema",
+        "source_file": "01_schema.sql",
+        "line": 21,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "table:legacy.salary_audit",
+        "type": "table",
+        "route": "schema",
+        "source_file": "01_schema.sql",
+        "line": 30,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "trigger:legacy.emp_salary_audit_trg",
+        "type": "trigger",
+        "route": "rules",
+        "source_file": "06_triggers.sql",
+        "line": 4,
+        "can_proceed": true,
+        "blocked_by": []
+      },
+      {
+        "object_id": "view:legacy.org_chart",
+        "type": "view",
+        "route": "gemini",
+        "source_file": "07_views.sql",
+        "line": 4,
+        "can_proceed": true,
+        "blocked_by": []
+      }
+    ],
+    "findings": [
+      {
+        "severity": "warning",
+        "code": "SEMANTIC_RISK",
+        "object_id": "procedure:legacy.monthly_payroll",
+        "source_file": "05_procedures.sql",
+        "line": 81,
+        "text": "v_days := v_month_end - GREATEST(TRUNC(e.hire_date), v_month_start) + 1;",
+        "detail": "Needs review: semantic risk in procedure:legacy.monthly_payroll at line 18: GREATEST. Oracle returns NULL when any argument is NULL; PostgreSQL ignores NULL arguments. Semantic equivalence is not verified. Action: human review, or explicit acceptance of this known limitation, before deployment. Line: v_days := v_month_end - GREATEST(TRUNC(e.hire_date), v_month_start) + 1;",
+        "blocks": []
+      },
+      {
+        "severity": "review_required",
+        "code": "UNSUPPORTED_CONSTRUCT",
+        "object_id": "view:legacy.org_chart",
+        "source_file": "07_views.sql",
+        "line": 9,
+        "text": "SYS_CONNECT_BY_PATH",
+        "detail": "CONNECT_BY: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function",
+        "blocks": []
+      }
+    ],
+    "can_proceed": [
+      "function:legacy.get_emp_grade",
+      "function:legacy.payroll_pkg.net_pay",
+      "function:legacy.top_earners",
+      "package:legacy.payroll_pkg",
+      "procedure:legacy.apply_raise",
+      "procedure:legacy.calc_bonus",
+      "procedure:legacy.monthly_payroll",
+      "procedure:legacy.payroll_pkg.close_month",
+      "sequence:legacy.payroll_run_seq",
+      "sequence:legacy.salary_audit_seq",
+      "table:legacy.departments",
+      "table:legacy.employees",
+      "table:legacy.payroll_runs",
+      "table:legacy.salary_audit",
+      "trigger:legacy.emp_salary_audit_trg",
+      "view:legacy.org_chart"
+    ],
+    "cannot_proceed": []
+  },
+  "tickets": [
+    {
+      "ticket_id": "sample-20261117090326/view:legacy.org_chart",
+      "object_id": "view:legacy.org_chart",
+      "status": "open",
+      "location": {
+        "source_file": "07_views.sql",
+        "file_line": 9,
+        "object_line": 6,
+        "text": "SYS_CONNECT_BY_PATH",
+        "basis": "finding"
+      },
+      "route_reason": {
+        "route": "gemini",
+        "reason": "Stopped at attempt 1 (unsupported): No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6).",
+        "finding_lines": [
+          9
+        ]
+      },
+      "evidence": {
+        "attempts": 1,
+        "failing_tests": [],
+        "last_error": "No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6)."
+      },
+      "blocks": [],
+      "reproduce": {
+        "oracle_sql": [
+          "SELECT * FROM org_chart ORDER BY emp_id"
+        ],
+        "postgres_sql": [
+          "SELECT * FROM org_chart ORDER BY emp_id"
+        ]
+      },
+      "impact": {
+        "references": [],
+        "dependents": [],
+        "impact_complete": true,
+        "incomplete_reasons": []
+      },
+      "causes": [
+        {
+          "object_id": "table:legacy.employees",
+          "label": "related"
+        }
+      ],
+      "hints": [
+        {
+          "rule": "GEMINI_OFF",
+          "text": "This object takes the Gemini route and Gemini was off for this run: run it again with Gemini on (within the request budget), or convert it by hand."
+        },
+        {
+          "rule": "CONNECT_BY",
+          "text": "Hierarchical query (CONNECT BY): PostgreSQL needs a WITH RECURSIVE query; LEVEL becomes a depth column and SYS_CONNECT_BY_PATH a concatenated path column."
+        },
+        {
+          "rule": "NO_TEST_RAN",
+          "text": "No test ran on this object, so nothing shows how PostgreSQL behaves: the golden tests in reproduce are the first thing to run after a fix."
+        }
+      ]
+    }
+  ]
 }

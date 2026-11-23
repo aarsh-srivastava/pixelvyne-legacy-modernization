@@ -274,6 +274,13 @@ def test_db_the_fixture_script_reproduces_the_committed_statuses(monkeypatch):
 
     assert statuses(fresh) == statuses(committed)
     assert fresh["metrics"] == committed["metrics"] and fresh["oracle_answers"] == "recorded"
+    # 0.8: the same readiness report and tickets (ticket ids carry each run's own id)
+    assert fresh["readiness"] == committed["readiness"]
+
+    def tickets(run):
+        return [{k: v for k, v in t.items() if k != "ticket_id"} for t in run["tickets"]]
+
+    assert tickets(fresh) == tickets(committed)
 
 
 def test_db_a_table_with_no_create_table_in_the_sources_is_a_mismatch(target):

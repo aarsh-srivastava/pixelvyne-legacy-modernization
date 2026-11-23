@@ -1,10 +1,11 @@
-"""Build the MigrationRun sample fixture (contract 0.7) from a real run of the sample.
+"""Build the MigrationRun sample fixture (contract 0.8) from a real run of the sample.
 
 What runs is real: the parser, PreparedTargetSchema, the converter (Gemini OFF: no calls,
 no key needed), the restricted deployer and the repair loop, on PostgreSQL. Only Oracle's
 side of each test is its recorded answer (ORACLE_EXPECTED, checked against live Oracle 23
 by scripts/run_validation.py), so no Oracle is needed. The run says so: oracle_answers is
-"recorded". A run against live Oracle comes with migrate.py (M1).
+"recorded". A run against live Oracle comes with migrate.py (M1). The readiness report
+and the repair tickets (0.8) come from app.orchestration.readiness, from the same analysis.
 
 Needs only the target-db container: it creates a throwaway database, loads
 samples/postgres/01_schema.sql and 02_seed_data.sql, sets up the roles and the helper
@@ -46,10 +47,13 @@ from app.migration.converter import OracleToPostgresConverter  # noqa: E402
 from app.migration.postgres_deployer import PostgresDeployer  # noqa: E402
 from app.migration.prepared_target import PreparedTargetSchema  # noqa: E402
 from app.migration.target_roles import ensure_roles  # noqa: E402
+from app.orchestration.readiness import build_readiness, build_tickets  # noqa: E402
 from app.orchestration.repair_loop import RepairDeps, run_repair_loop  # noqa: E402
 from app.orchestration.run_order import in_test_order  # noqa: E402
-from app.orchestration.run_result import build_migration_run  # noqa: E402
-from app.parsers.oracle_parser import parse_sources  # noqa: E402
+from app.orchestration.run_result import build_migration_run, routes_for  # noqa: E402
+from app.parsers.dependency_analyzer import analyze_dependencies  # noqa: E402
+from app.parsers.oracle_parser import parse_sources_detailed  # noqa: E402
+from app.parsers.references import references_by_line  # noqa: E402
 from app.validation.answer_key import judge  # noqa: E402
 from app.validation.golden_tests import MASKED_COLUMNS, golden_tests_for  # noqa: E402
 from app.validation.harness import _guarded  # noqa: E402
@@ -92,8 +96,12 @@ def build(admin_url: str) -> dict:
     started = datetime.now(timezone.utc)
     sources = [SourceFile.of(p.name, p.read_text(encoding="utf-8"))
                for p in sorted((ROOT / "samples" / "oracle").glob("*.sql"))]
-    objects = parse_sources({s.name: s.text for s in sources})
+    parsed = parse_sources_detailed({s.name: s.text for s in sources})
+    objects = parsed.objects
     by_id = {o.object_id: o for o in objects}
+    graph = analyze_dependencies(objects)
+    references = references_by_line(objects, graph, parsed.locations, parsed.declared_names)
+    readiness = build_readiness(objects, routes_for(objects), graph, references, parsed.locations)
     tables = sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
     options = MigrationOptions()
 
@@ -129,11 +137,15 @@ def build(admin_url: str) -> dict:
         server.execute(f'DROP DATABASE IF EXISTS "{name}"')
         server.close()
 
+    run_id = f"sample-{started:%Y%m%d%H%M%S}"
     run = build_migration_run(
-        run_id=f"sample-{started:%Y%m%d%H%M%S}", started_at=started, finished_at=datetime.now(timezone.utc),
+        run_id=run_id, started_at=started, finished_at=datetime.now(timezone.utc),
         engine=ENGINE, stand_in=False, oracle_answers="recorded", options=options, sources=sources,
         objects=objects, schema_result=schema, repairs=repairs, problems=list(schema.problems),
-        status=RunStatus.COMPLETED if schema.ok else RunStatus.NOT_RUN)
+        status=RunStatus.COMPLETED if schema.ok else RunStatus.NOT_RUN, readiness=readiness,
+        make_tickets=lambda outcomes: build_tickets(
+            run_id=run_id, outcomes=outcomes, objects=objects, readiness=readiness, graph=graph,
+            references=references, tests_for=golden_tests_for, gemini=options.gemini))
     data = run.model_dump(mode="json")
     data["schema_result"]["database"] = "target"   # the throwaway name is noise in a committed fixture
     return data

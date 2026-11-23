@@ -68,6 +68,27 @@ from app.contracts.pipeline import (
     status_for_repair,
     status_for_schema,
 )
+from app.contracts.readiness import (
+    SEVERITY_OF,
+    Cause,
+    CauseLabel,
+    Dependent,
+    FindingCode,
+    Hint,
+    ImpactReference,
+    LocationBasis,
+    ReadinessFinding,
+    ReadinessObject,
+    ReadinessReport,
+    RepairTicket,
+    Reproduce,
+    RouteReason,
+    Severity,
+    TicketEvidence,
+    TicketImpact,
+    TicketLocation,
+    TicketStatus,
+)
 from app.contracts.schema_defs import (
     ColumnDef,
     ForeignKeyDef,
@@ -99,4 +120,8 @@ __all__ = [
     # schema metadata (contract 0.7)
     "ColumnDef", "ForeignKeyDef", "ParityCheck", "SchemaMigrationResult", "SchemaObjectOutcome",
     "SchemaObjectStatus", "SequenceDef", "TableDef",
+    # readiness report and repair tickets (contract 0.8)
+    "SEVERITY_OF", "Cause", "CauseLabel", "Dependent", "FindingCode", "Hint", "ImpactReference", "LocationBasis",
+    "ReadinessFinding", "ReadinessObject", "ReadinessReport", "RepairTicket", "Reproduce", "RouteReason",
+    "Severity", "TicketEvidence", "TicketImpact", "TicketLocation", "TicketStatus",
 ]

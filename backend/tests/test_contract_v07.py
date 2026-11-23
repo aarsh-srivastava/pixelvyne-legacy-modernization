@@ -99,7 +99,7 @@ def env(**changes) -> TargetEnvironment:
 
 def test_the_fixture_is_a_valid_current_run_that_round_trips():
     run = load_sample_run()
-    assert run.contract_version == CONTRACT_VERSION == "0.7"
+    assert run.contract_version == CONTRACT_VERSION == "0.8"
     assert MigrationRun.model_validate_json(run.model_dump_json()) == run
     assert MigrationRun.model_validate(json.loads(json.dumps(run.model_dump(mode="json")))) == run
 
@@ -642,9 +642,13 @@ def _build(**changes):
     from app.orchestration.run_result import build_migration_run
 
     sources, objects, schema, repairs, fixture = _builder_inputs()
+    # 0.8: the fixture's readiness report, and its tickets under this run's id
     values = {"run_id": "t1", "started_at": fixture.started_at, "finished_at": fixture.finished_at, "engine": "test",
               "stand_in": True, "oracle_answers": "recorded", "options": MigrationOptions(), "sources": sources,
-              "objects": objects, "schema_result": schema, "repairs": repairs}
+              "objects": objects, "schema_result": schema, "repairs": repairs, "readiness": fixture.readiness,
+              "make_tickets": lambda outcomes: [
+                  t.model_copy(update={"ticket_id": f"t1/{t.object_id}"}) for t in fixture.tickets
+                  if any(o.object_id == t.object_id and o.status is ObjectStatus.NEEDS_HUMAN for o in outcomes)]}
     return build_migration_run(**(values | changes))
 
 
@@ -820,17 +824,17 @@ def test_parity_is_verified_only_when_every_table_matches_in_rows_and_checksum()
 # --- Aarsh's v0.7 review, 19 Nov: exact version, and parity needs checksum evidence ------
 
 
-@pytest.mark.parametrize("version", ["0.8", "0.6", "99.99", "1.0"])
+@pytest.mark.parametrize("version", ["0.7", "0.6", "0.9", "99.99", "1.0"])   # 0.7: the version before (0.8)
 def test_a_run_for_another_contract_version_is_refused(version):
     data = sample()
     data["contract_version"] = version
-    with pytest.raises(ValidationError, match=f"this is contract 0.7; a run written for contract {version}"):
+    with pytest.raises(ValidationError, match=f"this is contract 0.8; a run written for contract {version}"):
         MigrationRun.model_validate(data)
 
 
 def test_the_sample_run_carries_exactly_this_version():
-    assert load_sample_run().contract_version == "0.7"
-    assert MigrationRun.model_json_schema()["properties"]["contract_version"]["default"] == "0.7"
+    assert load_sample_run().contract_version == "0.8"
+    assert MigrationRun.model_json_schema()["properties"]["contract_version"]["default"] == "0.8"
 
 
 def test_equal_row_counts_without_checksums_are_not_a_match():

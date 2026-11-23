@@ -1,4 +1,4 @@
-"""The end-to-end pipeline contract (0.7): what goes into a migration run and what comes out.
+"""The end-to-end pipeline contract (0.7, 0.8): what goes into a migration run and what comes out.
 
     sources (SourceFile) + MigrationOptions + TargetEnvironment
         -> MigrationEngine.run_migration(...)          (Workstream B, orchestration/)
@@ -33,8 +33,15 @@ outcome. It returns a run with status ``not_run`` (and ``problems``) when the ta
 ready, and raises ``MigrationInputError`` only for unusable input (no sources, duplicate
 names, a source that does not match its hash). Everything else it raises is a bug.
 
+**Readiness and tickets (0.8).** Every run carries a ``ReadinessReport`` (built before any
+conversion, also in a not_run run) covering exactly the discovered objects, and one
+``RepairTicket`` per needs_human outcome and none for any other object (readiness.py). An
+object the readiness report stops (other than a table or sequence, which the schema
+migrator judges) is not_converted with the same ``blocked_by``.
+
 **Secrets.** ``TargetEnvironment`` holds passwords and URLs as ``SecretStr``; it is passed
-to the engine and never stored: ``MigrationRun`` has no field that can hold it.
+to the engine and never stored: ``MigrationRun`` has no field that can hold it, and the
+validator refuses a URL with credentials or a password in the readiness report or tickets.
 """
 
 from __future__ import annotations
@@ -69,7 +76,9 @@ from app.contracts.object_ids import (
     normalize_identifier,
     parse_object_id,
 )
+from app.contracts.readiness import SECRET, ReadinessReport, RepairTicket, TicketStatus
 from app.contracts.schema_defs import SchemaMigrationResult, SchemaObjectOutcome
+from app.contracts.statuses import ObjectStatus, Route
 
 _STRICT = ConfigDict(extra="forbid", frozen=True)
 _SHA256 = re.compile(r"^[0-9a-f]{64}$")
@@ -196,20 +205,7 @@ class TargetEnvironment(BaseModel):
 
 # ---------------------------------------------------------------- per object
 
-class ObjectStatus(str, Enum):
-    PASSED = "passed"
-    PASSED_NEEDS_REVIEW = "passed_needs_review"
-    NEEDS_HUMAN = "needs_human"
-    NOT_CONVERTED = "not_converted"
-    ERROR = "error"
-
-
-class Route(str, Enum):
-    RULES = "rules"
-    GEMINI = "gemini"
-    REVIEW = "review"
-    SCHEMA = "schema"
-    NONE = "none"
+# ObjectStatus and Route: statuses.py (0.8), imported above and re-exported from here.
 
 
 SCHEMA_TYPES = frozenset({ObjectType.TABLE, ObjectType.SEQUENCE})
@@ -432,6 +428,8 @@ class MigrationRun(BaseModel):
     objects: list[ObjectOutcome]
     problems: list[str] = Field(default_factory=list)   # why the run did not start, or run-wide notes
     metrics: RunMetrics
+    readiness: ReadinessReport                    # 0.8, G9: built before any conversion
+    tickets: list[RepairTicket] = Field(default_factory=list)   # 0.8, G6: one per needs_human outcome
 
     _discovered = field_validator("discovered")(lambda value: [_source_object_id(v) for v in value])
 
@@ -472,7 +470,79 @@ class MigrationRun(BaseModel):
         expected = RunMetrics.of(self.objects, self.schema_result, len(self.discovered))
         if self.metrics != expected:
             raise ValueError("metrics must be RunMetrics.of(objects, schema_result, len(discovered))")
+        self._readiness_agrees()
+        self._one_ticket_per_needs_human()
+        self._no_secrets()
         return self
+
+    def _readiness_agrees(self) -> None:
+        entries = {o.object_id: o for o in self.readiness.objects}
+        if set(entries) != set(self.discovered):
+            raise ValueError("the readiness report must cover exactly the discovered objects: "
+                             f"{', '.join(sorted(set(entries) ^ set(self.discovered)))}")
+        for outcome in self.objects:
+            entry = entries[outcome.object_id]
+            if (entry.type, entry.route, entry.source_file) != (outcome.type, outcome.route, outcome.source_file):
+                raise ValueError(f"{outcome.object_id}: the readiness report and the outcome disagree on "
+                                 "its type, route or source_file")
+            if entry.can_proceed or outcome.route is Route.SCHEMA:
+                continue
+            if outcome.status is not ObjectStatus.NOT_CONVERTED:
+                raise ValueError(f"{outcome.object_id} could not proceed (readiness), yet it ended {outcome.status.value}")
+            if self.status is RunStatus.COMPLETED and outcome.blocked_by != entry.blocked_by:
+                raise ValueError(f"{outcome.object_id}: blocked_by must be the readiness report's "
+                                 f"({', '.join(entry.blocked_by)})")
+
+    def _one_ticket_per_needs_human(self) -> None:
+        needs_human = [o.object_id for o in self.objects if o.status is ObjectStatus.NEEDS_HUMAN]
+        ticketed = [t.object_id for t in self.tickets]
+        if sorted(ticketed) != sorted(needs_human):
+            twice = sorted({i for i in ticketed if ticketed.count(i) > 1})
+            missing, extra = sorted(set(needs_human) - set(ticketed)), sorted(set(ticketed) - set(needs_human))
+            parts = [f"{label}: {', '.join(ids)}" for label, ids in
+                     (("two tickets", twice), ("no ticket", missing), ("not needs_human", extra)) if ids]
+            raise ValueError("exactly one ticket per needs_human object and none for any other; " + "; ".join(parts))
+        known = set(self.discovered)
+        statuses = {o.object_id: o.status for o in self.objects}
+        for ticket in self.tickets:
+            outcome = self.outcome(ticket.object_id)
+            where = f"ticket {ticket.object_id}"
+            if ticket.ticket_id != f"{self.run_id}/{ticket.object_id}":
+                raise ValueError(f"{where}: ticket_id must be {self.run_id}/{ticket.object_id}")
+            if ticket.status is not TicketStatus.OPEN:
+                raise ValueError(f"{where}: a run creates open tickets; later statuses belong to the human-fix loop")
+            if ticket.location.source_file != outcome.source_file:
+                raise ValueError(f"{where}: located in {ticket.location.source_file}, but the object is in "
+                                 f"{outcome.source_file}")
+            if ticket.route_reason.route is not outcome.route:
+                raise ValueError(f"{where}: route_reason is for {ticket.route_reason.route.value}, the outcome's "
+                                 f"route is {outcome.route.value}")
+            attempts = outcome.repair.attempts if outcome.repair else []
+            failing = attempts[-1].failing_tests if attempts else []
+            if (ticket.evidence.attempts, ticket.evidence.failing_tests) != (len(attempts), failing):
+                raise ValueError(f"{where}: evidence must be the repair run's attempt count and the last "
+                                 "attempt's failing tests")
+            blocked = sorted(o.object_id for o in self.objects if ticket.object_id in o.blocked_by)
+            if sorted(ticket.blocks) != blocked:
+                raise ValueError(f"{where}: blocks must be the objects blocked_by it ({', '.join(blocked) or 'none'})")
+            for name in [*ticket.blocks, *(d.object_id for d in ticket.impact.dependents)]:
+                if name not in known:
+                    raise ValueError(f"{where}: {name} was not discovered")
+            for ref in ticket.impact.references:
+                unresolved = parse_object_id(ref.target).kind == UNRESOLVED
+                if not unresolved and ref.target not in known:
+                    raise ValueError(f"{where}: impact names {ref.target}, which was not discovered")
+                if ref.target_status is not (None if unresolved else statuses[ref.target]):
+                    actual = "unresolved" if unresolved else statuses[ref.target].value
+                    raise ValueError(f"{where}: {ref.target} is {actual} in this run, not what the impact says")
+            for cause in ticket.causes:
+                if parse_object_id(cause.object_id).kind != UNRESOLVED and cause.object_id not in known:
+                    raise ValueError(f"{where}: cause {cause.object_id} was not discovered")
+
+    def _no_secrets(self) -> None:
+        text = self.readiness.model_dump_json() + "".join(t.model_dump_json() for t in self.tickets)
+        if SECRET.search(text):
+            raise ValueError("the readiness report or a ticket holds connection details or a password")
 
     def _no_silent_skips(self) -> None:
         discovered, reported = self.discovered, [o.object_id for o in self.objects]

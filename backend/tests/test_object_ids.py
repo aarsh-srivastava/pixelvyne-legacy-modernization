@@ -23,9 +23,10 @@ from app.contracts.object_ids import OBJECT_KINDS
 
 
 def test_contract_version_is_bumped():
+    # 0.8: ReadinessReport and RepairTicket, ConversionTool.ORA2PG removed;
     # 0.7: pipeline contracts, RepairRun moved into contracts; 0.6: TestCase.generation;
     # 0.5: TestCase.setup/action/order_by; 0.4: RepairContext; 0.3: model
-    assert CONTRACT_VERSION == "0.7"
+    assert CONTRACT_VERSION == "0.8"
 
 
 def test_kinds_stay_in_step_with_object_type():

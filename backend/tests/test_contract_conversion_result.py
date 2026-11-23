@@ -93,4 +93,4 @@ def test_the_schema_export_stamps_the_current_version(tmp_path):
                                            "TestOutcome", "FailureReport", "ValidationResult",
                                            "RepairContext", "RepairRun", "TableDef", "SequenceDef",
                                            "SchemaMigrationResult", "SourceFile", "MigrationOptions",
-                                           "MigrationRun")}
+                                           "MigrationRun", "ReadinessReport", "RepairTicket")}

@@ -1,4 +1,4 @@
-"""Assemble a MigrationRun (contract 0.7) from what the engine's stages produced.
+"""Assemble a MigrationRun (contract 0.8) from what the engine's stages produced.
 
 The engine's own side of the contract: it knows each object's route and turns repair runs,
 schema outcomes and Gemini call records into ObjectOutcomes. ``build_migration_run`` gives
@@ -10,7 +10,7 @@ Used by scripts/build_run_fixture.py today, and by run_migration (M1) next.
 
 from __future__ import annotations
 
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import asdict
 from datetime import datetime
 from typing import Literal
@@ -23,7 +23,9 @@ from app.contracts import (
     ObjectOutcome,
     ObjectStatus,
     ObjectType,
+    ReadinessReport,
     RepairRun,
+    RepairTicket,
     Route,
     RunMetrics,
     RunStatus,
@@ -81,12 +83,16 @@ def build_migration_run(
     blocked_by: Mapping[str, list[str]] | None = None,
     problems: list[str] | None = None,
     status: RunStatus = RunStatus.COMPLETED,
+    readiness: ReadinessReport,
+    make_tickets: Callable[[list[ObjectOutcome]], list[RepairTicket]] | None = None,
 ) -> MigrationRun:
     """One outcome per object, then the run (whose validator checks every promise again).
 
     ``not_converted`` gives the reason for each object deliberately left alone (packages need
     none: PACKAGE_REASON). When ``status`` is not_run, every routine and view is
-    not_converted with the run's problems as the reason.
+    not_converted with the run's problems as the reason. ``readiness`` (0.8) is passed through
+    as built; ``make_tickets`` gets the outcomes and returns the tickets (readiness.build_tickets).
+    The run's validator checks both against the outcomes.
     """
     calls, not_converted, blocked_by = calls or {}, dict(not_converted or {}), blocked_by or {}
     routes = routes_for(objects)
@@ -118,4 +124,5 @@ def build_migration_run(
         stand_in=stand_in, oracle_answers=oracle_answers, options=options, sources=[s.ref() for s in sources],
         discovered=[o.object_id for o in objects], schema_result=schema_result, objects=outcomes,
         problems=list(problems or []), metrics=RunMetrics.of(outcomes, schema_result, len(objects)),
+        readiness=readiness, tickets=make_tickets(outcomes) if make_tickets else [],
     )
