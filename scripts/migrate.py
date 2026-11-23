@@ -14,6 +14,7 @@ From the repo root on your laptop, after the same setup as run_repair.py --conve
     python scripts/migrate.py path/to/sql -o reports/run1
     python scripts/migrate.py --objects calc_bonus apply_raise
     python scripts/migrate.py --gemini --gemini-budget 12     # opt-in: paid Gemini calls
+    python scripts/migrate.py --with-generated     # M2 draft: also the generated tests, advisory
 
 Connections, as for run_repair.py. None of them is written to the run, the report or the output.
 * ORACLE_DSN, ORACLE_USER, ORACLE_PASSWORD, TARGET_DEPLOYER_URL, TARGET_RUNNER_URL and, with
@@ -168,6 +169,38 @@ def write_outputs(run: MigrationRun, out_dir: Path) -> list[Path]:
     return written
 
 
+def run_generated_tests(sources: list[SourceFile], run: MigrationRun, env: TargetEnvironment,
+                        out_dir: Path) -> Path:
+    """M2 draft: the generated tests after the run, on live Oracle and the deployed conversion.
+
+    Advisory: no status, exit code or repair changes (app/validation/generic_run.py says why).
+    """
+    import json
+
+    import oracledb
+    import psycopg
+
+    from app.validation.generic_run import run_generated, summary_lines
+
+    def oracle_connect():
+        conn = oracledb.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
+                                dsn=env.oracle_dsn)
+        conn.call_timeout = 30_000
+        return conn
+
+    objects = analyse(sources).objects
+    with psycopg.connect(env.runner_url.get_secret_value()) as runner:
+        report = run_generated(objects, {o.object_id: o.status for o in run.objects},
+                               oracle_connect=oracle_connect, postgres_runner=runner)
+    names = {o.object_id: o.name for o in objects}
+    print()
+    for line in summary_lines(report, names):
+        print(line)
+    path = out_dir / "generated_tests.json"
+    path.write_text(json.dumps(report.as_json(), indent=1, sort_keys=True) + "\n", encoding="utf-8")
+    return path
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("folder", nargs="?", type=Path, default=ROOT / "samples" / "oracle",
@@ -178,6 +211,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--gemini-budget", type=int, default=3 * GEMINI_MAX_TRIES,
                         help=f"most Gemini requests in the run (default {3 * GEMINI_MAX_TRIES}: one object's worst case)")
     parser.add_argument("--with-edge-cases", action="store_true", help="also run each object's generated cases")
+    parser.add_argument("--with-generated", action="store_true",
+                        help="M2 draft: after the run, also the generated tests for any object (advisory)")
     args = parser.parse_args(argv)
 
     if not args.folder.is_dir():
@@ -217,6 +252,11 @@ def main(argv: list[str] | None = None) -> int:
           f"{len(run.tickets)} repair ticket(s).")
     for path in write_outputs(run, args.out):
         print(f"Wrote {path}")
+    if args.with_generated and run.status is not RunStatus.NOT_RUN:
+        try:
+            print(f"Wrote {run_generated_tests(sources, run, environment(args.gemini), args.out)}")
+        except Exception as exc:  # noqa: BLE001 - advisory: never changes the run's outcome
+            print(f"Generated tests not run ({type(exc).__name__}); the run above is unaffected.")
     code, why = exit_status(run)
     print(why)
     return code

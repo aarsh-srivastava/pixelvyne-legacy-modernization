@@ -528,3 +528,86 @@ def test_db_m2_2_each_careless_conversion_fails_a_generated_case_against_oracle(
                 and result.failure_class.value == "translation_defect":
             caught.append(k)
     assert caught, control   # an in-contract case Oracle disagrees with, classed as a translation defect
+
+
+# --- 4. migrate.py --with-generated: advisory, after the run ---------------------------------------
+
+class _OracleStandIn:
+    """Oracle for run_generated: data sampled from the target (seeded like Oracle), answers replayed."""
+
+    opened = 0
+
+    def __init__(self, conn):
+        self.conn = conn
+        _OracleStandIn.opened += 1
+
+    def cursor(self):
+        return self.conn.cursor()
+
+    def rollback(self):
+        self.conn.rollback()
+
+    def close(self):
+        pass
+
+
+@needs_recording
+def test_db_generated_tests_in_a_run_report_exactly_the_known_differences(target, recording):
+    from app.contracts import ObjectStatus
+    from app.validation.generic_run import run_generated
+
+    runner = target["runner"]
+    statuses = {o.object_id: ObjectStatus.PASSED for o in OBJECTS}
+    statuses[CALC_BONUS] = ObjectStatus.NEEDS_HUMAN            # not run: its conversion did not stand up
+    _OracleStandIn.opened = 0
+    report = run_generated(OBJECTS, statuses, oracle_connect=lambda: _OracleStandIn(runner), postgres_runner=runner,
+                           run_oracle=lambda conn, obj, case, tables, objs: recording.results[case.test_id])
+    expected = {k: v[0] for k, v in KNOWN_DIFFERENCES.items() if not k.startswith("m2-calc_bonus")}
+    assert {d.test_id: d.failure_class for d in report.differences} == expected
+    assert report.skipped == {CALC_BONUS: "not run: needs_human"}
+    assert report.cases == len([c for c in recording.results if not c.startswith("m2-calc_bonus")])
+    errors = sum(1 for k, r in recording.results.items() if r.error and not k.startswith("m2-calc_bonus"))
+    assert _OracleStandIn.opened == 1 + errors                  # a fresh Oracle session after each error
+    assert report.as_json()["advisory"] is True
+
+
+def test_with_generated_runs_after_the_run_and_never_changes_the_exit_code(monkeypatch, tmp_path, capsys):
+    from tests.test_migrate_cli import SAMPLE as FILES
+    from tests.test_migrate_cli import SECRETS, _load, folder
+
+    from app.contracts import MigrationRun
+    from app.orchestration.pipeline import PipelineEngine
+    from tests.contract_fakes import FakeSchemaMigrator
+    from tests.test_pipeline_engine import FakeStages, one_test
+
+    def module():
+        m = _load()
+        monkeypatch.setattr(m, "PipelineEngine", lambda *a, **k: PipelineEngine(
+            FakeStages(), oracle_answers="recorded", tests_for=one_test, redis_check=lambda url: None,
+            gemini_configured=lambda: True))
+        monkeypatch.setattr(m, "PreparedTargetSchema", FakeSchemaMigrator)
+        return m
+
+    for name, value in SECRETS.items():
+        monkeypatch.setenv(name, value)
+    src = folder(tmp_path, *FILES)
+    plain = module().main([str(src), "-o", str(tmp_path / "a")])
+    capsys.readouterr()
+
+    seen = []
+    m = module()
+    monkeypatch.setattr(m, "run_generated_tests", lambda sources, run, env, out: seen.append(
+        (len(sources), isinstance(run, MigrationRun), out)) or out / "generated_tests.json")
+    assert m.main([str(src), "-o", str(tmp_path / "b"), "--with-generated"]) == plain
+    assert seen == [(len(FILES), True, tmp_path / "b")]
+    assert f"Wrote {tmp_path / 'b' / 'generated_tests.json'}" in capsys.readouterr().out
+
+    m = module()
+
+    def boom(*_args):
+        raise RuntimeError(f"cannot reach {SECRETS['TARGET_RUNNER_URL']}")
+    monkeypatch.setattr(m, "run_generated_tests", boom)
+    assert m.main([str(src), "-o", str(tmp_path / "c"), "--with-generated"]) == plain
+    out = capsys.readouterr().out
+    assert "Generated tests not run (RuntimeError); the run above is unaffected." in out
+    assert not [s for s in SECRETS.values() if s in out]
