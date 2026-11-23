@@ -81,6 +81,7 @@ def build_migration_run(
     calls: Mapping[str, list[GeminiCall]] | None = None,
     not_converted: Mapping[str, str] | None = None,
     blocked_by: Mapping[str, list[str]] | None = None,
+    errors: Mapping[str, str] | None = None,
     problems: list[str] | None = None,
     status: RunStatus = RunStatus.COMPLETED,
     readiness: ReadinessReport,
@@ -89,12 +90,14 @@ def build_migration_run(
     """One outcome per object, then the run (whose validator checks every promise again).
 
     ``not_converted`` gives the reason for each object deliberately left alone (packages need
-    none: PACKAGE_REASON). When ``status`` is not_run, every routine and view is
+    none: PACKAGE_REASON); ``errors`` the reason for each object the engine failed on outside
+    the repair loop (status error). When ``status`` is not_run, every routine and view is
     not_converted with the run's problems as the reason. ``readiness`` (0.8) is passed through
     as built; ``make_tickets`` gets the outcomes and returns the tickets (readiness.build_tickets).
     The run's validator checks both against the outcomes.
     """
     calls, not_converted, blocked_by = calls or {}, dict(not_converted or {}), blocked_by or {}
+    errors = errors or {}
     routes = routes_for(objects)
     outcomes = []
     for obj in objects:
@@ -109,6 +112,8 @@ def build_migration_run(
         elif status is RunStatus.NOT_RUN:
             outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.NOT_CONVERTED,
                                           reason="Not converted: the run did not start. " + "; ".join(problems or [])))
+        elif obj.object_id in errors:   # the engine failed on it outside the repair loop (always unexplained, A16)
+            outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.ERROR, reason=errors[obj.object_id]))
         elif repair is not None:
             outcomes.append(ObjectOutcome(**base, route=route, status=status_for_repair(repair), reason=repair.reason,
                                           category=repair.category, repair=repair,

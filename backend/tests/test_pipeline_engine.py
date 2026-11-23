@@ -54,12 +54,15 @@ def one_test(object_id: str, with_edge_cases: bool = False) -> list[TestCase]:
 
 
 class FakeStages:
-    """A stages factory: converts everything, fails the tests of ``fail``, and fails the test
-    run itself if asked to convert anything in ``forbid``."""
+    """A stages factory: converts everything, fails the tests of ``fail``, raises an engine
+    error for ``boom``, and records in ``violations`` any object in ``forbid`` it is asked to
+    convert. (The engine turns exceptions into error outcomes, so a forbidden call must be
+    recorded, not raised, for the test to see it.)"""
 
-    def __init__(self, fail=(), forbid=()):
-        self.fail, self.forbid = set(fail), set(forbid)
+    def __init__(self, fail=(), forbid=(), boom=()):
+        self.fail, self.forbid, self.boom = set(fail), set(forbid), set(boom)
         self.converted: list[str] = []
+        self.violations: list[str] = []
         self.llm = "not opened"
 
     @contextlib.contextmanager
@@ -68,7 +71,10 @@ class FakeStages:
         yield ObjectStages(converter=self, validate=self.validate, oracle_answers="recorded", stand_in=True)
 
     def convert(self, obj, feedback=None, *, context=None, run_id=None):
-        assert obj.object_id not in self.forbid, f"{obj.object_id} must never reach the converter"
+        if obj.object_id in self.forbid:
+            self.violations.append(obj.object_id)
+        if obj.object_id in self.boom:
+            raise RuntimeError("the converter crashed")
         self.converted.append(obj.object_id)
         return ConversionResult(object_id=obj.object_id, version=1, tool=ConversionTool.MANUAL,
                                 target_code="-- converted", compiled_ok=True)
@@ -123,7 +129,7 @@ def test_a_failing_object_needs_a_human_and_gets_a_ticket():
     assert statuses(result)[CALC_BONUS] == "needs_human"
     assert [t.object_id for t in result.tickets] == [CALC_BONUS]
     assert result.tickets[0].evidence.failing_tests == ["t-calc_bonus"]
-    # Step A: no G5 yet, so apply_raise (which calls calc_bonus) is still attempted, as run_repair.py does today.
+    # apply_raise does not depend on calc_bonus, so it carries on (G5 blocks dependents only).
     assert statuses(result)[APPLY_RAISE] == "passed"
 
 
@@ -144,6 +150,21 @@ def test_the_plan_places_untested_objects_after_what_they_need():
     assert sorted(plan) == ["function:legacy.f", "function:legacy.g", "function:legacy.h", "function:legacy.k"]
     assert plan.index("function:legacy.f") < plan.index("function:legacy.g")
     assert plan.index("function:legacy.h") < plan.index("function:legacy.k")
+
+
+def test_objects_in_a_cycle_are_planned_too():
+    # The analyser leaves cycle members out of its execution order; the plan must not (A17).
+    from app.parsers.dependency_analyzer import analyze_dependencies
+    from app.parsers.oracle_parser import parse_sources
+
+    cyc = "CREATE OR REPLACE PROCEDURE {n} IS\nBEGIN\n  {b}\nEND {n};\n/\n"
+    objects = parse_sources({"a.sql": cyc.format(n="a", b="b;"), "b.sql": cyc.format(n="b", b="a;"),
+                             "c.sql": cyc.format(n="c", b="NULL;")})
+    graph = analyze_dependencies(objects)
+    assert graph.cycles and "procedure:legacy.a" not in graph.execution_order
+    for tests_for in (one_test, lambda object_id: []):
+        plan = [o.object_id for o in plan_order(objects, graph, tests_for)]
+        assert sorted(plan) == ["procedure:legacy.a", "procedure:legacy.b", "procedure:legacy.c"]
 
 
 def test_the_sample_plan_is_run_repair_order():
@@ -231,7 +252,7 @@ def test_uploading_only_the_procedures_attempts_nothing_that_needs_the_missing_t
     procedures = {CALC_BONUS, APPLY_RAISE, "procedure:legacy.monthly_payroll"}
     stages = FakeStages(forbid=procedures)
     result = run(files, stages=stages)
-    assert stages.converted == []
+    assert stages.converted == [] and stages.violations == []
     assert set(result.readiness.cannot_proceed) == procedures
     for object_id in procedures:
         outcome = result.outcome(object_id)
@@ -247,6 +268,7 @@ def test_another_schemas_table_requires_a_decision_and_is_not_converted():
                                           "END ext;\n/\n"}
     stages = FakeStages(forbid={"procedure:legacy.ext"})
     result = run(files, stages=stages)
+    assert stages.violations == []
     outcome = result.outcome("procedure:legacy.ext")
     assert outcome.status is ObjectStatus.NOT_CONVERTED and outcome.blocked_by == ["unresolved:hr.jobs"]
     assert "requires a decision: refers to hr.jobs" in outcome.reason

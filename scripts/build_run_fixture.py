@@ -55,13 +55,14 @@ def _url(base: str, *, database: str, user: str | None = None, password: str | N
     return urlunsplit((parts.scheme, netloc, f"/{database}", "", ""))
 
 
-def build(admin_url: str) -> dict:
-    """The sample, run by the engine (M1: PipelineEngine with recorded answers) on a throwaway database."""
+def build(admin_url: str, sources: list[SourceFile] | None = None) -> dict:
+    """The sample (or ``sources``, e.g. a deliberately broken sample in a test), run by the engine
+    (M1: PipelineEngine with recorded answers) on a throwaway database."""
     import psycopg
 
     started = datetime.now(timezone.utc)
-    sources = [SourceFile.of(p.name, p.read_text(encoding="utf-8"))
-               for p in sorted((ROOT / "samples" / "oracle").glob("*.sql"))]
+    sources = sources or [SourceFile.of(p.name, p.read_text(encoding="utf-8"))
+                          for p in sorted((ROOT / "samples" / "oracle").glob("*.sql"))]
     name = f"pv_fixture_{uuid.uuid4().hex[:8]}"
     server = psycopg.connect(admin_url, autocommit=True, connect_timeout=5)
     server.execute(f'CREATE DATABASE "{name}"')
