@@ -96,8 +96,24 @@ def main(argv: list[str] | None = None) -> int:
     if unstable or harness:
         print(f"\nNOT recorded: {len(unstable)} case(s) differ between the two Oracle runs {unstable}; "
               f"{len(harness)} harness error(s) {harness}.")
+        from app.validation.triage import same_oracle_result
+
+        by_case = {c.test_id: c for c in cases}
+        for k in unstable:
+            print(f"  {k} inputs {by_case[k].inputs}: {same_oracle_result(by_case[k], first[k], second[k])[1][:300]}")
         for k in harness:
             print(f"  {k}: {first[k].error.message[:200]}")
+        # both runs of every refused case, so the difference can be looked at (results only: no connection details)
+        details = args.out.with_name(args.out.stem + ".not_recorded.json")
+        args.out.parent.mkdir(parents=True, exist_ok=True)
+        import json
+
+        body = {k: {"inputs": edge_corpus._encode(by_case[k].inputs),
+                    "first": edge_corpus._encode(first[k].model_dump(exclude={"duration_ms"})),
+                    "second": edge_corpus._encode(second[k].model_dump(exclude={"duration_ms"}))}
+                for k in sorted({*unstable, *harness})}
+        details.write_text(json.dumps(body, indent=1, sort_keys=True) + "\n", encoding="utf-8")
+        print(f"Both Oracle runs of each refused case: {details}")
         return 1
     header = generic.expected_header(cases, seed=args.seed, per_object=args.per_object, sources=sources, data=data)
     header.update({"oracle_version": version, "recorded_at": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds")})
