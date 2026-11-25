@@ -487,3 +487,50 @@ def test_run_repair_exits_4_when_the_engine_crashes(monkeypatch, capsys):
     assert script.main() == script.EXIT_FAILED == 4
     out = capsys.readouterr().out
     assert "Exit 4 (FAILED): the run stopped unexpectedly (ConnectionError)" in out and SECRET_VALUE not in out
+
+
+# --- Review of 25 Nov, v3 round: no development fallback anywhere, empty PV_ENV fails closed ---------
+
+def test_docker_compose_sets_no_pv_env_of_its_own():
+    """v3 set PV_ENV: ${PV_ENV:-development} for the api and worker, so the same compose file run
+    without PV_ENV became development. Now compose passes .env through and sets nothing: a stack
+    started without PV_ENV refuses to start (app/config.py) instead of assuming development."""
+    compose = (ROOT / "docker-compose.yml").read_text(encoding="utf-8")
+    assert "PV_ENV" not in compose
+    assert ":-development" not in compose
+
+
+@pytest.mark.parametrize("shell_value", ["", "   ", "Development", "prod"])
+def test_the_development_guard_refuses_an_empty_or_unknown_shell_value_even_if_env_says_development(
+        shell_value, tmp_path, monkeypatch):
+    """A PV_ENV present in the shell decides, even empty: it never falls back to a permissive .env."""
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import dev_only
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+    monkeypatch.setattr(dev_only, "ROOT", tmp_path)
+    (tmp_path / ".env").write_text("PV_ENV=development\n", encoding="utf-8")
+    monkeypatch.setenv("PV_ENV", shell_value)
+    assert dev_only.environment() != "development"
+    with pytest.raises(SystemExit) as stopped:
+        dev_only.require_development("seed_target.py")
+    assert stopped.value.code == 2
+
+
+def test_an_empty_pv_env_stops_a_development_script_in_a_fresh_process(tmp_path):
+    done, _ = _script("seed_target.py", cwd=tmp_path, PV_ENV="")
+    assert done.returncode == 2 and "PV_ENV is empty" in done.stdout and "Nothing was changed." in done.stdout
+
+
+def test_the_scripts_say_their_connection_settings_come_from_the_shell_only(monkeypatch):
+    """By design (F6): migrate.py and run_repair.py never read these from .env (Docker host names).
+    The refusal says so, so a deployment with them only in .env learns why at once."""
+    from tests.test_migrate_cli import _load
+
+    m = _load()
+    for name in m.HOST_DEFAULTS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(m.settings, "PV_ENV", "production")
+    with pytest.raises(ValueError, match=r"in the shell \(this script never reads them from \.env\)"):
+        m.environment(gemini=False)

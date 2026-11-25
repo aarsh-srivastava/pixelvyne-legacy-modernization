@@ -89,14 +89,16 @@ HOST_DEFAULTS = {
 def environment(gemini: bool) -> TargetEnvironment:
     """From the shell environment, with run_repair.py's defaults. Never printed or stored.
 
-    The defaults are for the local development sample only: outside PV_ENV=development every
-    connection setting must be given, and a missing one stops the run before anything starts."""
+    Shell only, by design (F6): these six are never read from .env, whose host names only resolve
+    inside Docker, so a deployment exports them to the process; app.config's own settings may come
+    from .env. The defaults are for the local development sample only: outside PV_ENV=development
+    every one must be given, and a missing one stops the run before anything starts."""
     needed = [n for n in HOST_DEFAULTS if gemini or n != "REDIS_URL"]
     if settings.PV_ENV != "development":
         missing = [n for n in needed if not os.getenv(n)]
         if missing:
             raise ValueError(f"{'PV_ENV=' + settings.PV_ENV if settings.PV_ENV else 'PV_ENV is not set'}: "
-                             f"set {', '.join(missing)} in the shell; "
+                             f"set {', '.join(missing)} in the shell (this script never reads them from .env); "
                              "the localhost defaults are for the development sample only")
 
     def get(name: str) -> str:

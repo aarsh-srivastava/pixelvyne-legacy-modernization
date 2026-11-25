@@ -53,8 +53,6 @@ services:
     build: ./backend
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     env_file: .env
-    environment:
-      PV_ENV: ${PV_ENV:-development}   # this compose file is the development stack; see .env.example
     ports: ["8000:8000"]
     volumes: [./backend:/code]
     depends_on:
@@ -65,8 +63,6 @@ services:
     build: ./backend
     command: celery -A app.worker:celery_app worker --loglevel=info --concurrency=2
     env_file: .env
-    environment:
-      PV_ENV: ${PV_ENV:-development}   # this compose file is the development stack; see .env.example
     volumes: [./backend:/code]
     depends_on:
       app-db: { condition: service_healthy }

@@ -16,8 +16,11 @@ ROOT = Path(__file__).resolve().parents[1]
 
 
 def environment() -> str | None:
-    """PV_ENV from the shell, else from the repository's .env; None if neither sets it."""
-    if os.getenv("PV_ENV"):
+    """PV_ENV from the shell, else from the repository's .env; None if neither sets it.
+
+    A PV_ENV present in the shell decides, even when empty: an empty or unknown value is
+    returned as it is (and refused), never replaced by a possibly permissive .env."""
+    if "PV_ENV" in os.environ:
         return os.environ["PV_ENV"].strip()
     try:
         lines = (ROOT / ".env").read_text(encoding="utf-8").splitlines()
@@ -34,7 +37,8 @@ def require_development(script: str) -> None:
     """Stop with exit code 2, before any connection, unless this is a development machine."""
     env = environment()
     if env != "development":
+        shown = "not set" if env is None else ("empty" if env == "" else env)
         print(f"{script} is a development-only tool (it changes the sample databases with built-in "
-              f"passwords). PV_ENV is {env if env else 'not set'}; set PV_ENV=development (shell or .env) "
+              f"passwords). PV_ENV is {shown}; set PV_ENV=development (shell or .env) "
               "on a development machine to run it. Nothing was changed.")
         raise SystemExit(2)

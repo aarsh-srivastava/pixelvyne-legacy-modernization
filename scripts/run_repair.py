@@ -38,9 +38,11 @@ Exit codes (both converters; the last line printed says which and why):
     2  NOT RUN         bad arguments, unknown object, --gemini without a key, or a target
                        not prepared for the real converter (the pre-flight check below);
                        nothing was converted and Gemini was not called
-    4  FAILED          (--converter real) the run stopped unexpectedly: a database lost, an
-                       engine fault. Only the exception's type is printed. Objects already
-                       deployed may remain: check the target before running again
+    4  FAILED          (--converter real) the real execution path stopped unexpectedly: a
+                       database lost, an engine fault. Only the exception's type is printed.
+                       Objects already deployed may remain: check the target before running
+                       again. Failures before it (arguments, parsing the sample, importing the
+                       drivers) are not covered: this is a development harness, not migrate.py
 Only 0 means "fully passed, nothing outstanding". 3 is not a failure, but it is not done.
 
 Pre-flight (--converter real, approved by Aarsh on 17 Nov as F1): before the converter is built,
@@ -264,7 +266,7 @@ def main() -> int:
         missing = [n for n in needed if not os.getenv(n)]
         if missing:
             print(f"{'PV_ENV=' + settings.PV_ENV if settings.PV_ENV else 'PV_ENV is not set'}: set "
-                  f"{', '.join(missing)} in the shell; the localhost defaults "
+                  f"{', '.join(missing)} in the shell (this script never reads them from .env); the localhost defaults "
                   "are for the development sample only. Nothing was run.")
             return EXIT_NOT_RUN
     if args.with_edge_cases and args.converter != "real":
