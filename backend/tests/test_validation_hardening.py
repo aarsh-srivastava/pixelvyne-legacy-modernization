@@ -406,3 +406,20 @@ def test_numeric_looking_text_that_ties_as_a_number_is_ordered_by_its_text():
         random.Random(seed).shuffle(shuffled)
         assert diff_snapshots("t", ["code"], [], shuffled) == expected
         assert diff_snapshots("t", [], [], shuffled).inserted == diff_snapshots("t", [], [], rows).inserted
+
+
+def test_updated_rows_are_stored_in_one_order_whatever_order_the_rows_came_in():
+    """The updated branch, explicitly (review of 25 Nov, v3 round): each update is keyed, and the
+    list is sorted by that key, numbers numerically and numeric-looking text by its text on a tie."""
+    before = [{"id": i, "code": c, "v": "old"} for i, c in ((10, "1"), (2, "01"), (7, "x"), (1, "2"))]
+    after = [{**r, "v": "new"} for r in before]
+    expected = diff_snapshots("t", ["id"], before, after)
+    assert [u["key"]["id"] for u in expected.updated] == [1, 2, 7, 10]
+    by_code = diff_snapshots("t", ["code"], before, after)
+    assert [u["key"]["code"] for u in by_code.updated] == ["01", "1", "2", "x"]
+    for seed in range(20):
+        b, a = before[:], after[:]
+        random.Random(seed).shuffle(b)
+        random.Random(seed + 50).shuffle(a)
+        assert diff_snapshots("t", ["id"], b, a) == expected
+        assert diff_snapshots("t", ["code"], b, a) == by_code
