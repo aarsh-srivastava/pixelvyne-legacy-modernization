@@ -293,6 +293,9 @@ class ObjectOutcome(BaseModel):
             raise ValueError("a passed object has no failure category")
         if self.blocked_by and self.status is not ObjectStatus.NOT_CONVERTED:
             raise ValueError("an object blocked by another one is not_converted")
+        if self.status is ObjectStatus.NOT_CONVERTED and self.gemini_calls:
+            # never reached the converter, so it cannot have called Gemini (review of 24 Nov)
+            raise ValueError("a not_converted object never reached the converter: it has no Gemini calls")
         if self.route is Route.REVIEW and self.status in SUCCESS:
             raise ValueError("a review-route object cannot pass without a human")
         used_gemini = bool(self.gemini_calls) or (
@@ -471,6 +474,7 @@ class MigrationRun(BaseModel):
         if self.metrics != expected:
             raise ValueError("metrics must be RunMetrics.of(objects, schema_result, len(discovered))")
         self._readiness_agrees()
+        self._blocking_agrees()
         self._one_ticket_per_needs_human()
         self._no_secrets()
         return self
@@ -492,6 +496,47 @@ class MigrationRun(BaseModel):
             if self.status is RunStatus.COMPLETED and outcome.blocked_by != entry.blocked_by:
                 raise ValueError(f"{outcome.object_id}: blocked_by must be the readiness report's "
                                  f"({', '.join(entry.blocked_by)})")
+
+    def _blocking_agrees(self) -> None:
+        """G5: blocked_by names root causes only, and every root really stopped (Aarsh's review, 24 Nov).
+
+        A root is an object that ended needs_human or error, or one the readiness report stops;
+        an unresolved reference is a root only where the readiness report names it. An object is
+        never its own root; a root is never a blocked (not_converted) object at run time, and a
+        readiness-stopped root is not itself blocked by another discovered object. Transitivity (that every
+        dependent of a root is blocked) needs the dependency graph, which the run does not carry:
+        the engine's failure_paths and test_pipeline_g5 keep it.
+        """
+        entries = {o.object_id: o for o in self.readiness.objects}
+        outcomes = {o.object_id: o for o in self.objects}
+        for outcome in self.objects:
+            entry = entries[outcome.object_id]
+            stopped_by_readiness = not entry.can_proceed
+            for root in outcome.blocked_by:
+                where = f"{outcome.object_id} is blocked by {root}"
+                if root == outcome.object_id:
+                    raise ValueError(f"{where}: an object cannot block itself")
+                if stopped_by_readiness and root not in entry.blocked_by:
+                    # in every run status: _readiness_agrees compares the lists in completed runs only
+                    raise ValueError(f"{where}, which its readiness entry does not name "
+                                     f"({', '.join(entry.blocked_by) or 'none'})")
+                if parse_object_id(root).kind == UNRESOLVED:
+                    if not stopped_by_readiness:
+                        raise ValueError(f"{where}: only the readiness report blocks on an unresolved reference")
+                    continue
+                if root not in outcomes:
+                    raise ValueError(f"{where}, which was not discovered")
+                cause, cause_entry = outcomes[root], entries[root]
+                upstream = [b for b in cause_entry.blocked_by if parse_object_id(b).kind != UNRESOLVED]
+                if upstream:   # a readiness link in a chain, not its root (review follow-up, 25 Nov)
+                    raise ValueError(f"{where}, which is itself blocked by {', '.join(upstream)}: "
+                                     "blocked_by names root causes only")
+                readiness_root = not cause_entry.can_proceed and cause.status is ObjectStatus.NOT_CONVERTED
+                # A readiness root is stopped by its own finding or by unresolved references only. A
+                # needs_human or error outcome is never blocked itself (ObjectOutcome refuses it).
+                if cause.status not in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR) and not readiness_root:
+                    raise ValueError(f"{where}, which ended {cause.status.value}: only an object that needs a "
+                                     "human, errored or cannot proceed blocks others (blocked_by names root causes)")
 
     def _one_ticket_per_needs_human(self) -> None:
         needs_human = [o.object_id for o in self.objects if o.status is ObjectStatus.NEEDS_HUMAN]

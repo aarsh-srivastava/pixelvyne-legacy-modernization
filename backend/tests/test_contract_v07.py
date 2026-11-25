@@ -665,10 +665,12 @@ def test_the_builder_refuses_a_silent_skip():
     repairs.pop(CALC_BONUS)
     with pytest.raises(ValueError, match=f"{CALC_BONUS} has no repair run, schema outcome or reason: a silent skip"):
         _build(repairs=repairs)
-    run = _build(repairs=repairs, not_converted={CALC_BONUS: "Not selected."},
-                 blocked_by={CALC_BONUS: [EMPLOYEES]})
+    run = _build(repairs=repairs, not_converted={CALC_BONUS: "Not selected."})
     assert run.outcome(CALC_BONUS).status is ObjectStatus.NOT_CONVERTED
-    assert run.outcome(CALC_BONUS).blocked_by == [EMPLOYEES] and run.outcome(CALC_BONUS).reason == "Not selected."
+    assert run.outcome(CALC_BONUS).reason == "Not selected." and run.outcome(CALC_BONUS).blocked_by == []
+    # 0.8 (review of 24 Nov): blocked_by must name a root that stopped; a passed table blocks nothing
+    with pytest.raises(ValueError, match=f"blocked by {EMPLOYEES}, which ended passed"):
+        _build(repairs=repairs, not_converted={CALC_BONUS: "Not selected."}, blocked_by={CALC_BONUS: [EMPLOYEES]})
 
 
 def test_the_builder_needs_a_schema_outcome_for_each_table():
