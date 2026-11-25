@@ -300,7 +300,7 @@ def test_db_a_failed_preflight_stops_before_the_converter_and_gemini(target, gat
 
 
 def test_db_redis_down_with_gemini_stops_before_the_converter_and_gemini(target, gated, monkeypatch, capsys):
-    monkeypatch.setattr(SCRIPT.settings, "REDIS_URL", "redis://localhost:1/0")
+    monkeypatch.setattr(SCRIPT, "REDIS_URL", "redis://localhost:1/0")   # the shell or localhost, not .env (decision 8)
     assert gated(target, gemini=True) == SCRIPT.EXIT_NOT_RUN
     assert gated.touched == []
     assert "Redis at localhost:1 does not answer" in capsys.readouterr().out
@@ -329,7 +329,7 @@ def test_the_expected_database_is_configured_on_its_own():
 
 def test_db_redis_is_not_required_without_gemini(target, gated, monkeypatch, capsys):
     """Without --gemini, a ready target passes the pre-flight even with Redis down; the run then starts."""
-    monkeypatch.setattr(SCRIPT.settings, "REDIS_URL", "redis://localhost:1/0")
+    monkeypatch.setattr(SCRIPT, "REDIS_URL", "redis://localhost:1/0")   # the shell or localhost, not .env (decision 8)
     with pytest.raises(AssertionError, match="converter was reached"):
         gated(target, gemini=False)
     assert "Pre-flight: OK" in capsys.readouterr().out and gated.touched == ["converter"]

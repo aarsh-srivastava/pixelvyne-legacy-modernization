@@ -15,10 +15,13 @@ From the repo root on your laptop, after the same setup as run_repair.py --conve
     python scripts/migrate.py --objects calc_bonus apply_raise
     python scripts/migrate.py --gemini --gemini-budget 12     # opt-in: paid Gemini calls
 
-Connections come from the environment, as for run_repair.py: ORACLE_DSN, ORACLE_USER,
-ORACLE_PASSWORD, TARGET_DEPLOYER_URL, TARGET_RUNNER_URL, TARGET_DATABASE_NAME and, with
---gemini, REDIS_URL and GEMINI_API_KEY. None of them is written to the run, the report or
-the output.
+Connections, as for run_repair.py. None of them is written to the run, the report or the output.
+* ORACLE_DSN, ORACLE_USER, ORACLE_PASSWORD, TARGET_DEPLOYER_URL, TARGET_RUNNER_URL and, with
+  --gemini, REDIS_URL: the shell environment, else the laptop defaults in HOST_DEFAULTS
+  (localhost). .env is NOT read for these six: its host names (oracle, target-db, redis) only
+  resolve inside Docker.
+* TARGET_DATABASE_NAME and, with --gemini, GEMINI_API_KEY: the shell environment, else .env,
+  else app/config.py's default.
 
 Exit codes:
     0  ALL PASSED      every object passed its tests and nothing awaits sign-off
@@ -26,11 +29,14 @@ Exit codes:
     1  NEEDS HUMAN     an object needs a human, errored, or was not converted because of
                        a blocker (packages, which are never deployed on their own, aside)
     2  NOT RUN         unusable input, or the target is not ready; nothing was converted
+    4  FAILED          the run stopped unexpectedly (a database unreachable, an engine fault);
+                       no run file was written. Objects may have been deployed: check the target
 """
 
 from __future__ import annotations
 
 import argparse
+import logging
 import os
 import sys
 from pathlib import Path
@@ -55,7 +61,7 @@ from app.migration.prepared_target import PreparedTargetSchema  # noqa: E402
 from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
 
-EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF = 0, 1, 2, 3
+EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF, EXIT_FAILED = 0, 1, 2, 3, 4
 NOT_SELECTED = "Not converted: not selected for this run (options.objects)."
 
 
@@ -68,6 +74,7 @@ HOST_DEFAULTS = {
     "ORACLE_PASSWORD": "legacy",
     "TARGET_DEPLOYER_URL": "postgresql://pv_deployer:pv_deployer@localhost:5433/target",
     "TARGET_RUNNER_URL": "postgresql://pv_runner:pv_runner@localhost:5433/target",
+    "REDIS_URL": "redis://localhost:6379/0",
 }
 
 
@@ -80,7 +87,7 @@ def environment(gemini: bool) -> TargetEnvironment:
         oracle_dsn=get("ORACLE_DSN"), oracle_user=get("ORACLE_USER"), oracle_password=get("ORACLE_PASSWORD"),
         deployer_url=get("TARGET_DEPLOYER_URL"), runner_url=get("TARGET_RUNNER_URL"),
         database_name=settings.TARGET_DATABASE_NAME,        # as run_repair.py: configured on its own
-        redis_url=settings.REDIS_URL if gemini else None,   # as run_repair.py --gemini
+        redis_url=get("REDIS_URL") if gemini else None,     # as run_repair.py --gemini
     )
 
 
@@ -160,16 +167,24 @@ def main(argv: list[str] | None = None) -> int:
         options = MigrationOptions(objects=args.objects, gemini=args.gemini,
                                    gemini_request_budget=args.gemini_budget if args.gemini else 0,
                                    with_edge_cases=args.with_edge_cases)
+        env = environment(args.gemini)
+    except ValueError as exc:   # bad options (e.g. a budget with Gemini off), before anything runs
+        print(f"{exc}\nNothing was run.")
+        return EXIT_NOT_RUN
+    try:
         print(f"Sources: {len(sources)} file(s) from {args.folder}")
         print_readiness(analyse(sources).readiness)
-        run = PipelineEngine(live_stages).run_migration(sources, options, environment(args.gemini),
+        run = PipelineEngine(live_stages).run_migration(sources, options, env,
                                                          schema=PreparedTargetSchema(), progress=PrintProgress())
     except MigrationInputError as exc:
         print(f"The input cannot be migrated:\n{exc}\nNothing was run.")
         return EXIT_NOT_RUN
-    except ValueError as exc:   # bad options (e.g. a budget with Gemini off)
-        print(f"{exc}\nNothing was run.")
-        return EXIT_NOT_RUN
+    except Exception as exc:  # noqa: BLE001 - never exit 1 (NEEDS HUMAN) for a crash
+        # Only the type is printed: a driver's message can name hosts and users.
+        logging.getLogger("migrate").debug("run stopped", exc_info=True)
+        print(f"\nThe run stopped unexpectedly ({type(exc).__name__}). No run file was written. If it got as "
+              "far as converting, objects may have been deployed: check the target before running again.")
+        return EXIT_FAILED
 
     if run.problems:
         print("\nThe target is not ready. Nothing was converted and Gemini was not called:")

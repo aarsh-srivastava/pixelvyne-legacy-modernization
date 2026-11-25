@@ -103,6 +103,8 @@ ORACLE_DSN = os.getenv("ORACLE_DSN", "localhost:1521/FREEPDB1")
 TARGET_URL = os.getenv("TARGET_DATABASE_URL_HOST", "postgresql://sandbox:sandbox@localhost:5433/target")
 TARGET_DEPLOYER_URL = os.getenv("TARGET_DEPLOYER_URL", "postgresql://pv_deployer:pv_deployer@localhost:5433/target")
 TARGET_RUNNER_URL = os.getenv("TARGET_RUNNER_URL", "postgresql://pv_runner:pv_runner@localhost:5433/target")
+#: Not settings.REDIS_URL: .env names the Docker host "redis", which a laptop cannot resolve.
+REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 REPAIRS = ROOT / "samples" / "postgres" / "repairs"
 
 EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF = 0, 1, 2, 3
@@ -317,7 +319,7 @@ def run_real(args, objects, by_id, tables, targets, oracledb, psycopg) -> int:
     try:
         env = TargetEnvironment(oracle_dsn=ORACLE_DSN, oracle_user=ORACLE_USER, oracle_password=ORACLE_PASSWORD,
                                 deployer_url=TARGET_DEPLOYER_URL, runner_url=TARGET_RUNNER_URL,
-                                database_name=expected_db, redis_url=settings.REDIS_URL if args.gemini else None)
+                                database_name=expected_db, redis_url=REDIS_URL if args.gemini else None)
     except ValueError as exc:   # the values are never echoed (TargetEnvironment hides its input)
         fields = sorted({str(e["loc"][0]) for e in getattr(exc, "errors", lambda: [])()})
         print(f"The connection settings are not usable ({', '.join(fields) or 'see above'}): TARGET_DEPLOYER_URL "
