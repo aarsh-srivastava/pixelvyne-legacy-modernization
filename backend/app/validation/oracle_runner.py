@@ -36,6 +36,7 @@ from app.contracts.models import (
 )
 from app.validation.actions import checked_action
 from app.validation.fixtures import checked_fixtures, oracle_insert
+from app.validation.harness_errors import setup_failed
 from app.validation.table_diff import check_identifier, diff_snapshots
 
 # Return Oracle NUMBERs as Decimal, never float, so 4250.03 stays exactly 4250.03.
@@ -135,11 +136,13 @@ def run_oracle(
     setup_objects = [_setup_object(step.object_id, objects) for step in setup]  # missing: harness error
     inserts = checked_fixtures(case)  # refused before any SQL: harness error
 
+    stage = "setup"   # F2: a fixture row or setup call that fails means the case was never run
     try:
         for table, columns, values in inserts:
             cur.execute(oracle_insert(table, columns), values)
         for step, target in zip(setup, setup_objects, strict=True):
             _call(cur, target, step.inputs)
+        stage = "object"
         before = {t: _snapshot(cur, t) for t in watch_tables}
 
         if obj.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE):
@@ -161,6 +164,8 @@ def run_oracle(
         code = getattr(err, "full_code", None)
         full = getattr(err, "message", str(exc)).strip()
         error = ExecutionError(code=code, message=full.splitlines()[0], context=_context(full))
+        if stage == "setup":
+            error = setup_failed(error)
         out_params, table_diffs, rows = {}, [], None
     finally:
         conn.rollback()

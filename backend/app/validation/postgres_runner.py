@@ -38,6 +38,7 @@ from app.contracts.models import (
 from app.migration.target_roles import RUNNER_ROLE
 from app.validation.actions import checked_action
 from app.validation.fixtures import checked_fixtures
+from app.validation.harness_errors import setup_failed
 from app.validation.table_diff import check_identifier, diff_snapshots
 
 PK_SQL = """
@@ -155,11 +156,13 @@ def run_postgres(
     setup_objects = [_setup_object(step.object_id, objects) for step in setup]  # missing: harness error
     inserts = checked_fixtures(case)  # refused before any SQL: harness error
 
+    stage = "setup"   # F2: a fixture row or setup call that fails means the case was never run
     try:
         with conn.cursor(row_factory=dict_row) as cur:
             _insert_fixtures(cur, inserts)
             for step, target in zip(setup, setup_objects, strict=True):
                 _call(cur, target, step.inputs)
+            stage = "object"
             before = {t: _snapshot(cur, t) for t in watch_tables}
 
             if obj.type in (ObjectType.PROCEDURE, ObjectType.FUNCTION):
@@ -179,6 +182,8 @@ def run_postgres(
     except psycopg.Error as exc:
         message = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
         error = ExecutionError(code=exc.sqlstate, message=message, context=_context(exc))
+        if stage == "setup":
+            error = setup_failed(error)
         out_params, table_diffs, rows = {}, [], None
     finally:
         conn.rollback()

@@ -8,10 +8,18 @@ Some errors mean the harness could not judge the test at all: the object is miss
 or invalid, or the connection broke. Those are harness errors (TestStatus.ERROR),
 never behavioural failures.
 
+A missing table is the one error whose meaning depends on where it was raised (the 06512
+rule, decision 3 of 25 Nov). Raised at the call (the harness asked for a view that is not
+there) it is a harness error. Raised inside the object (dynamic SQL naming a table that does
+not exist) it is the object's own behaviour, so it is compared like any other error. Oracle
+shows "inside" with an ORA-06512 frame in a stored object; PostgreSQL with a PL/pgSQL context.
+
 Extend both tables when a new golden test exercises a new error.
 """
 
 from __future__ import annotations
+
+import re
 
 from app.contracts.models import ExecutionError
 
@@ -41,6 +49,9 @@ ORACLE_CATEGORIES = {
     "ORA-03113": HARNESS,
     "ORA-03114": HARNESS,
     "ORA-03135": HARNESS,
+    "ORA-00028": HARNESS,   # your session has been killed (decision 4, 25 Nov)
+    "ORA-01012": HARNESS,   # not logged on
+    "ORA-02396": HARNESS,   # exceeded maximum idle time
     "PLS-00201": HARNESS,
 }
 
@@ -65,12 +76,30 @@ POSTGRES_CATEGORIES = {
 }
 
 
+#: Errors that are harness errors at the call but behaviour when raised inside the object.
+RAISED_INSIDE = {"ORA-00942": "undefined_table", "42P01": "undefined_table"}
+
+#: An ORA-06512 frame in a stored object: 'ORA-06512: at "LEGACY.CALC_BONUS", line 12'. The
+#: anonymous block the harness calls through shows as 'ORA-06512: at line 1' and does not count.
+_ORACLE_FRAME_IN_OBJECT = re.compile(r'ORA-06512: at "[^"]+\.[^"]+"')
+
+
+def raised_inside_object(engine: str, error: ExecutionError) -> bool:
+    """Whether the error was raised inside a stored object, from the runner's recorded context."""
+    context = error.context or ""
+    if engine == "oracle":
+        return bool(_ORACLE_FRAME_IN_OBJECT.search(context))
+    return "PL/pgSQL function" in context
+
+
 def categorize(engine: str, error: ExecutionError | None) -> str | None:
     if error is None:
         return None
     code = (error.code or "").upper()
     if code == "" or code == "HARNESS" or code.startswith("DPY-"):
         return HARNESS
+    if code in RAISED_INSIDE and raised_inside_object(engine, error):
+        return RAISED_INSIDE[code]
     if engine == "oracle":
         if code.startswith("ORA-20") and code[4:].isdigit() and 20000 <= int(code[4:]) <= 20999:
             return "user_raised"          # RAISE_APPLICATION_ERROR

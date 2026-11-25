@@ -121,8 +121,13 @@ def _where(origin: str) -> str:
     return f"at {origin.splitlines()[0]!r}" if origin else "with no PL/SQL context"
 
 
-def same_oracle_result(case: TestCase, first: ExecutionResult, second: ExecutionResult) -> tuple[bool, str]:
+def same_oracle_result(case: TestCase, first: ExecutionResult, second: ExecutionResult,
+                       masked_columns: Mapping[str, set[str]] | None = None) -> tuple[bool, str]:
     """Whether two Oracle results for one case agree (masked columns left out), and how they differ.
+
+    ``masked_columns`` defaults to the golden tests' MASKED_COLUMNS; a caller that masks more
+    (M2's noise columns: sequence values, timestamps) passes its own, so the same columns are
+    left out here as in the comparison itself (F12, decision 5 of 25 Nov).
 
     Two errors agree only if both the error code and the execution context match (revision 3,
     Aarsh's review): the same code raised at the call in one recording and inside the object in
@@ -137,19 +142,22 @@ def same_oracle_result(case: TestCase, first: ExecutionResult, second: Execution
         if where_a != where_b:
             return False, f"error {a} raised {_where(where_a)} vs {_where(where_b)}"
         return True, f"error {a} {_where(where_a)}"
-    outcome = compare(case, first, second, ordered_rows=bool(case.order_by), masked_columns=MASKED_COLUMNS)
+    masked = MASKED_COLUMNS if masked_columns is None else {t: set(c) for t, c in masked_columns.items()}
+    outcome = compare(case, first, second, ordered_rows=bool(case.order_by), masked_columns=masked)
     return outcome.status is TestStatus.PASSED, "; ".join(
         f"{d.path}: {d.source_value} vs {d.target_value}" for d in outcome.diffs[:3])
 
 
 def unstable_cases(cases: Iterable[TestCase], first: Mapping[str, ExecutionResult],
-                   second: Mapping[str, ExecutionResult]) -> list[str]:
+                   second: Mapping[str, ExecutionResult],
+                   masked_columns: Mapping[str, set[str]] | None = None) -> list[str]:
     """IDs of the cases whose two Oracle recordings differ, or that lack a recording: checked for
-    every case on its own, independently of triage. A corpus is never written unless this is empty."""
+    every case on its own, independently of triage. A corpus is never written unless this is empty.
+    ``masked_columns`` as for same_oracle_result."""
     unstable = []
     for case in cases:
         a, b = first.get(case.test_id), second.get(case.test_id)
-        if a is None or b is None or not same_oracle_result(case, a, b)[0]:
+        if a is None or b is None or not same_oracle_result(case, a, b, masked_columns)[0]:
             unstable.append(case.test_id)
     return unstable
 
