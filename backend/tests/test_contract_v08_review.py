@@ -189,3 +189,96 @@ def test_q1_a_readiness_link_in_a_chain_is_never_a_root():
         with pytest.raises(ValueError, match="procedure:legacy.a, which is itself blocked by procedure:legacy.b"):
             MigrationRun.model_validate(_with_metrics(data))
     MigrationRun.model_validate(json.loads(run.model_dump_json()))         # as built: valid
+
+
+
+# --- Review of 25 Nov (ChatGPT for Aarsh): what a downloadable ticket may carry ---------------------
+
+TRIGGERED = "CREATE TABLE audit_t (id NUMBER PRIMARY KEY, note VARCHAR2(100));\n"
+TRIGGER = ("CREATE OR REPLACE TRIGGER trg_audit BEFORE INSERT ON audit_t FOR EACH ROW\n"
+           "BEGIN\n  :NEW.note := UPPER(:NEW.note);\nEND;\n/\n")
+
+
+def _tickets_for(sources: dict[str, str], object_id: str, tests: dict, failing: list[str],
+                 feedback: str = "cb-02 returned 0, Oracle 50"):
+    from tests.test_readiness_builder import _needs_human, analyse
+
+    parsed, graph, refs, report = analyse(sources)
+    obj = next(o for o in parsed.objects if o.object_id == object_id)
+    repair = _needs_human(_p("stand_in"), failing).repair.model_copy(update={"object_id": object_id})
+    repair.attempts[-1].feedback_summary = feedback
+    outcome = ObjectOutcome(object_id=object_id, type=obj.type, source_file=obj.source_file, route="rules",
+                            status="needs_human", reason=repair.reason, category=repair.category, repair=repair)
+    others = [ObjectOutcome(object_id=o.object_id, type=o.type, source_file=o.source_file, route="schema",
+                            status="passed", reason="present") if o.type.value == "table" else
+              ObjectOutcome(object_id=o.object_id, type=o.type, source_file=o.source_file, route="rules",
+                            status="not_converted", reason=NOT_SELECTED)
+              for o in parsed.objects if o.object_id != object_id]
+    return build_tickets_for(parsed, graph, refs, report, [outcome, *others], tests)
+
+
+def build_tickets_for(parsed, graph, refs, report, outcomes, tests):
+    from app.orchestration.readiness import build_tickets
+
+    return build_tickets(run_id="r1", outcomes=outcomes, objects=parsed.objects, readiness=report, graph=graph,
+                         references=refs, tests_for=lambda i: tests.get(i, []), gemini=False)
+
+
+def test_credentials_in_source_lines_inputs_or_errors_are_redacted_and_never_crash_the_run():
+    """Before: a connection URL in a default value on the CREATE line, a test input holding one,
+    or an error echoing one went into the ticket as written, so MigrationRun refused the whole run
+    (an exit-4 crash). Now each is replaced by <redacted> where the ticket is built."""
+    from app.contracts.readiness import SECRET
+    from tests.test_readiness_builder import BASE, _Test
+
+    p = _p("p")
+    sources = {**BASE, "p.sql": "CREATE OR REPLACE PROCEDURE p (p_url VARCHAR2 DEFAULT 'oracle://hr:changeme@db/x') IS\n"
+                                "  v NUMBER;\nBEGIN\n  UPDATE employees SET salary = salary * 1.1;\nEND p;\n/\n"}
+    tests = {p: [_Test("cb-02", {"p_url": "postgresql://app:s3cret@db.example:5432/x"})]}
+    (ticket,) = _tickets_for(sources, p, tests, ["cb-02"],
+                             feedback="could not connect to oracle://scott:tiger@db.example/orcl")
+    text = ticket.model_dump_json()
+    for secret in ("changeme", "hr:", "s3cret", "app:", "tiger", "scott:"):
+        assert secret not in text, secret
+    assert SECRET.search(text) is None                                 # what MigrationRun checks
+    assert "<redacted>" in ticket.location.text and "PROCEDURE p" in ticket.location.text
+    assert ticket.reproduce.oracle_sql == ["BEGIN p(p_url => '<redacted>'); END;"]
+    assert ticket.evidence.last_error == "could not connect to <redacted>"
+
+
+def test_an_oracle_database_link_password_is_redacted():
+    """CREATE DATABASE LINK ... IDENTIFIED BY pw: Oracle's own way to write a password in code."""
+    from app.contracts.readiness import redact
+
+    line = "CREATE DATABASE LINK hr_link CONNECT TO hr IDENTIFIED BY \"Pa ss\" USING 'hrdb'; -- IDENTIFIED BY tiger"
+    assert redact(line) == "CREATE DATABASE LINK hr_link CONNECT TO hr <redacted> USING 'hrdb'; -- <redacted>"
+    assert redact("salary = salary * 1.1") == "salary = salary * 1.1"            # ordinary code untouched
+    assert redact("v_password := p_new") == "v_password := p_new"                # a variable name is not a value
+
+
+def test_fixture_rows_never_appear_in_a_ticket():
+    """Reproduction SQL is built from the test's inputs only. Fixture rows, which can hold copied
+    business data, are setup and never part of a downloadable ticket."""
+    from app.contracts.models import TestCase
+    from tests.test_readiness_builder import BASE
+
+    p = _p("p")
+    sources = {**BASE, "p.sql": _proc("p", "UPDATE employees SET salary = salary * 1.1;")}
+    case = TestCase(test_id="cb-02", object_id=p, description="d", origin="rule", inputs={},
+                    fixture_rows={"employees": [{"emp_id": 900, "full_name": "Private Person"}]})
+    (ticket,) = _tickets_for(sources, p, {p: [case]}, ["cb-02"])
+    assert "Private Person" not in ticket.model_dump_json()
+    assert ticket.reproduce.oracle_sql == ["BEGIN p(); END;"]
+
+
+def test_a_trigger_ticket_lists_a_firing_line_inside_a_package_member():
+    pkg = ("CREATE OR REPLACE PACKAGE BODY audit_pkg AS\n"
+           "  PROCEDURE log_it (p_note VARCHAR2) IS\n"
+           "  BEGIN\n"
+           "    INSERT INTO audit_t (id, note) VALUES (1, p_note);\n"
+           "  END log_it;\n"
+           "END audit_pkg;\n/\n")
+    trg = "trigger:legacy.trg_audit"
+    (ticket,) = _tickets_for({"t.sql": TRIGGERED, "trg.sql": TRIGGER, "pkg.sql": pkg}, trg, {}, [])
+    assert [(f.object_id, f.line, f.file_line, f.text) for f in ticket.impact.fired_by] == [
+        ("procedure:legacy.audit_pkg.log_it", 3, 4, "INSERT INTO audit_t (id, note) VALUES (1, p_note);")]

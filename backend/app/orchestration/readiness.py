@@ -52,6 +52,7 @@ from app.migration.features import (
 )
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
+from app.contracts.readiness import redact
 
 #: Unresolved-reference kinds that stop an object, and their finding codes.
 _STOPPING_KINDS = {"missing": FindingCode.UNRESOLVED_REFERENCE, "external": FindingCode.EXTERNAL_REFERENCE}
@@ -70,7 +71,7 @@ def _finding(code: FindingCode, obj: IRObject, location, object_line: int | None
     return ReadinessFinding(
         severity=SEVERITY_OF[code], code=code, object_id=obj.object_id,
         source_file=location.file if location else obj.source_file,
-        line=line, text=text if line is not None else None, detail=detail, blocks=blocks or [])
+        line=line, text=redact(text) if line is not None else None, detail=redact(detail), blocks=blocks or [])
 
 
 def feature_reports(objects: list[IRObject]) -> dict[str, object]:
@@ -209,7 +210,8 @@ def reproduce_calls(obj: IRObject, tests) -> Reproduce:
         elif obj.type == ObjectType.TRIGGER and test.action:
             oracle.append(test.action)
             postgres.append(test.action)
-    return Reproduce(oracle_sql=oracle, postgres_sql=postgres)
+    # Built from the test's inputs only (never its fixture rows); credentials are blanked.
+    return Reproduce(oracle_sql=[redact(q) for q in oracle], postgres_sql=[redact(q) for q in postgres])
 
 
 def _firing_lines(trigger_id: str, references, by_id) -> list[FiringLine]:
@@ -220,8 +222,14 @@ def _firing_lines(trigger_id: str, references, by_id) -> list[FiringLine]:
             if ref.kind == "fires" and ref.target == trigger_id and owner != trigger_id:
                 source = by_id[owner].source_code.splitlines()
                 text = " ".join(source[ref.line - 1].split()) if ref.line <= len(source) else ref.text
-                lines.append(FiringLine(object_id=owner, line=ref.line, file_line=ref.file_line, text=text))
-    return lines
+                lines.append(FiringLine(object_id=owner, line=ref.line, file_line=ref.file_line, text=redact(text)))
+    # A write inside a package member is found on the member and again on the whole package body.
+    # The member's entry is the precise one (its own line and file line); the package's is dropped
+    # (review of 25 Nov). A write in the package's own initialisation section has no member, so it stays.
+    members = {(f.text, by_id[f.object_id].package) for f in lines
+               if by_id[f.object_id].type != ObjectType.PACKAGE and by_id[f.object_id].package}
+    return [f for f in lines if not (by_id[f.object_id].type == ObjectType.PACKAGE
+                                     and (f.text, by_id[f.object_id].name) in members)]
 
 
 def _signature(obj: IRObject | None) -> str | None:
@@ -290,16 +298,16 @@ def build_tickets(
         tickets.append(RepairTicket(
             ticket_id=f"{run_id}/{outcome.object_id}", object_id=outcome.object_id,
             location=TicketLocation(source_file=entry.source_file, file_line=file_line, object_line=object_line,
-                                    text=text, basis=basis),
-            route_reason=RouteReason(route=outcome.route, reason=outcome.reason,
+                                    text=redact(text), basis=basis),
+            route_reason=RouteReason(route=outcome.route, reason=redact(outcome.reason),
                                      finding_lines=sorted({f.line for f in findings if f.line is not None})),
             evidence=TicketEvidence(attempts=len(attempts), failing_tests=list(last.failing_tests) if last else [],
-                                    last_error=last_error),
+                                    last_error=redact(last_error)),
             blocks=blocks,
             reproduce=reproduce_calls(obj, [t for t in tests if not failing or t.test_id in failing]),
             impact=TicketImpact(
                 references=[ImpactReference(
-                    line=r.line, file_line=r.file_line, target=r.target, kind=r.kind, text=r.text,
+                    line=r.line, file_line=r.file_line, target=r.target, kind=r.kind, text=redact(r.text),
                     target_status=statuses.get(r.target), target_signature=_signature(by_id.get(r.target)))
                     for r in on_line],
                 fired_by=_firing_lines(outcome.object_id, references, by_id),

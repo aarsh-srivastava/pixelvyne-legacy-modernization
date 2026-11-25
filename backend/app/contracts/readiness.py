@@ -406,6 +406,22 @@ class RepairTicket(BaseModel):
         return self
 
 
-#: A URL with a user (and perhaps a password) in it, or a password assignment, anywhere in
-#: readiness or ticket text: connection details never belong there.
-SECRET = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/@]+@|\bpassword\s*[=:]\s*\S", re.IGNORECASE)
+#: A URL with a user (and perhaps a password) in it, a password assignment, or Oracle's
+#: IDENTIFIED BY, anywhere in readiness or ticket text: connection details never belong there.
+#: MigrationRun refuses a run that still holds one; the builders redact() first, so customer
+#: text that looks like a credential is blanked instead of crashing the run (review of 25 Nov).
+SECRET = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/@]+@|\bpassword\s*[=:]\s*\S|\bidentified\s+by\s+\S",
+                    re.IGNORECASE)
+
+#: The whole credential, not just its start: what redact() replaces.
+_CREDENTIAL = re.compile(
+    r"[a-z][a-z0-9+.-]*://[^\s/@'\"]+@[^\s'\"]*"                       # a URL with a user, to its end
+    r"|\bpassword\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s;,)]+)"          # password = value
+    r"|\bidentified\s+by\s+(?:\"[^\"]*\"|'[^']*'|[^\s;,)]+)",         # Oracle: IDENTIFIED BY value
+    re.IGNORECASE)
+REDACTED = "<redacted>"
+
+
+def redact(text: str | None) -> str | None:
+    """``text`` with every credential-shaped part replaced by <redacted>; the rest stays."""
+    return _CREDENTIAL.sub(REDACTED, text) if text else text
