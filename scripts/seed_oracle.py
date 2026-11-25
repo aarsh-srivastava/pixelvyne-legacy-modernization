@@ -188,6 +188,9 @@ def summary(cur) -> None:
 
 
 def main() -> int:
+    from dev_only import require_development
+
+    require_development("seed_oracle.py")
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--drop", action="store_true", help="only drop the sample objects")
     parser.add_argument("--dry-run", action="store_true", help="parse files, no database")

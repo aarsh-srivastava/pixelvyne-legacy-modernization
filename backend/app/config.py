@@ -17,9 +17,10 @@ class Settings(BaseSettings):
     # passwords and URLs it was given (review of 25 Nov: pydantic's default shows every input).
     model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
 
-    # Where this runs. Only "development" may fall back on the sample's localhost defaults; "pilot"
-    # and "production" refuse to start unless every connection setting is given (env or .env).
-    PV_ENV: Literal["development", "pilot", "production"] = "development"
+    # Where this runs. Only an explicit "development" may fall back on the sample's localhost
+    # defaults. Unset (None) is not development (review of 25 Nov: fail safe): like "pilot" and
+    # "production", it refuses to start unless every connection setting is given (env or .env).
+    PV_ENV: Literal["development", "pilot", "production"] | None = None
 
     # Platform database (SQLAlchemy URL, managed by Alembic)
     APP_DATABASE_URL: str = "postgresql+psycopg://pixelvyne:pixelvyne@localhost:5432/pixelvyne"
@@ -54,8 +55,9 @@ class Settings(BaseSettings):
         if self.PV_ENV != "development":
             missing = [name for name in DEVELOPMENT_DEFAULTS if name not in self.model_fields_set]
             if missing:   # names only, never values
-                raise ValueError(f"PV_ENV={self.PV_ENV}: set {', '.join(missing)} explicitly; "
-                                 "the built-in defaults are for the local development sample only")
+                where = f"PV_ENV={self.PV_ENV}" if self.PV_ENV else "PV_ENV is not set"
+                raise ValueError(f"{where}: set {', '.join(missing)} explicitly, or set PV_ENV=development on a "
+                                 "development machine; the built-in defaults are for the local sample only")
         return self
 
 

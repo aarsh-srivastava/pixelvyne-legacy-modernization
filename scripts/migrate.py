@@ -44,7 +44,14 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.config import settings  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+try:
+    from app.config import settings  # noqa: E402 - first app import: it validates the configuration
+except ValidationError as refused:   # names only (hide_input_in_errors), never values; no traceback
+    print("The configuration was refused: " + "; ".join(e["msg"] for e in refused.errors())
+          + ". Nothing was run.")
+    sys.exit(2)
 from app.contracts import (  # noqa: E402
     MigrationInputError,
     MigrationOptions,
@@ -60,6 +67,7 @@ from app.contracts import (  # noqa: E402
 from app.migration.prepared_target import PreparedTargetSchema  # noqa: E402
 from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
+from app.safe_errors import describe  # noqa: E402
 
 EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF, EXIT_FAILED = 0, 1, 2, 3, 4
 NOT_SELECTED = "Not converted: not selected for this run (options.objects)."
@@ -87,7 +95,8 @@ def environment(gemini: bool) -> TargetEnvironment:
     if settings.PV_ENV != "development":
         missing = [n for n in needed if not os.getenv(n)]
         if missing:
-            raise ValueError(f"PV_ENV={settings.PV_ENV}: set {', '.join(missing)} in the shell; "
+            raise ValueError(f"{'PV_ENV=' + settings.PV_ENV if settings.PV_ENV else 'PV_ENV is not set'}: "
+                             f"set {', '.join(missing)} in the shell; "
                              "the localhost defaults are for the development sample only")
 
     def get(name: str) -> str:
@@ -191,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NOT_RUN
     except Exception as exc:  # noqa: BLE001 - never exit 1 (NEEDS HUMAN) for a crash
         # Only the type is printed: a driver's message can name hosts and users.
-        logging.getLogger("migrate").debug("run stopped", exc_info=True)
+        logging.getLogger("migrate").debug("run stopped: %s", describe(exc))
         print(f"\nThe run stopped unexpectedly ({type(exc).__name__}). No run file was written. If it got as "
               "far as converting, objects may have been deployed: check the target before running again.")
         return EXIT_FAILED

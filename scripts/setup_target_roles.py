@@ -27,6 +27,9 @@ RUNNER_PASSWORD = os.getenv("PV_RUNNER_PASSWORD", "pv_runner")
 
 
 def main() -> int:
+    from dev_only import require_development
+
+    require_development("setup_target_roles.py")
     import psycopg
 
     from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE, ensure_roles, role_report

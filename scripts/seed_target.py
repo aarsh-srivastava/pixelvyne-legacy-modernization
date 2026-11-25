@@ -27,6 +27,9 @@ TARGET_URL = os.getenv(
 
 
 def main() -> int:
+    from dev_only import require_development
+
+    require_development("seed_target.py")
     import psycopg
 
     schema_only = "--schema-only" in sys.argv[1:]

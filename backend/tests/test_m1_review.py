@@ -351,3 +351,139 @@ def test_run_repair_names_stopped_and_not_converted_objects_together():
     assert code == script.EXIT_NEEDS_HUMAN and why.endswith("1 object(s) were not converted: procedure:legacy.b.")
     assert script.exit_status([], ["procedure:legacy.b"])[0] == script.EXIT_NEEDS_HUMAN    # blocked: not "not run"
     assert script.exit_status([_run("a", RepairOutcome.PASSED)])[0] == script.EXIT_ALL_PASSED
+
+
+# --- Review of 25 Nov, v3: fail-safe PV_ENV, real process start-up, dev scripts, logging, exit 4 -----
+
+import os  # noqa: E402
+import subprocess  # noqa: E402
+import sys  # noqa: E402
+import time  # noqa: E402
+
+CONNECTION = ("APP_DATABASE_URL", "TARGET_DATABASE_URL", "ORACLE_DSN", "ORACLE_USER", "ORACLE_PASSWORD", "REDIS_URL",
+              "TARGET_DEPLOYER_URL", "TARGET_RUNNER_URL", "TARGET_DATABASE_URL_HOST", "APP_DATABASE_URL_HOST",
+              "REDIS_URL_HOST", "PV_ENV")
+SECRET_VALUE = "hunter2-must-not-print"
+
+
+def _script(name: str, *args: str, cwd: Path, **env: str):
+    """A fresh Python process, as a user starts the script: none of this test run's settings."""
+    clean = {k: v for k, v in os.environ.items() if k not in CONNECTION}
+    started = time.monotonic()
+    done = subprocess.run([sys.executable, str(ROOT / "scripts" / name), *args], cwd=cwd, capture_output=True,
+                          text=True, timeout=120, env={**clean, **env})
+    return done, time.monotonic() - started
+
+
+def test_with_pv_env_unset_the_app_refuses_its_built_in_defaults(monkeypatch):
+    """Fail safe: a machine is a development machine only when it says so."""
+    from pydantic import ValidationError
+
+    from app.config import Settings
+
+    monkeypatch.delenv("PV_ENV", raising=False)
+    with pytest.raises(ValidationError, match="PV_ENV is not set: set APP_DATABASE_URL"):
+        Settings(_env_file=None)
+    monkeypatch.setenv("PV_ENV", "development")
+    assert Settings(_env_file=None).ORACLE_USER == "legacy"
+
+
+@pytest.mark.parametrize("script", ["migrate.py", "run_repair.py"])
+@pytest.mark.parametrize("pv_env", [None, "production"])
+def test_a_fresh_process_without_its_settings_stops_cleanly(script, pv_env, tmp_path):
+    """Before: Settings is built when the script imports app.config, so a refused configuration
+    surfaced as an import-time traceback, not the documented exit 2. No connection is attempted
+    (nothing is reachable at the given address, and the process ends at once), and the one
+    connection setting given, a password, is never printed."""
+    args = [str(ROOT / "samples" / "oracle"), "-o", str(tmp_path / "out")] if script == "migrate.py" else ["all"]
+    env = {"ORACLE_PASSWORD": SECRET_VALUE, **({"PV_ENV": pv_env} if pv_env else {})}
+    done, seconds = _script(script, *args, cwd=tmp_path, **env)      # tmp_path: no .env to read
+    out = done.stdout + done.stderr
+    assert done.returncode == 2, out
+    assert "The configuration was refused: " in done.stdout and "Nothing was run." in done.stdout
+    assert ("PV_ENV=production" if pv_env else "PV_ENV is not set") in done.stdout
+    assert "Traceback" not in out and SECRET_VALUE not in out
+    assert not (tmp_path / "out").exists() and seconds < 60
+
+
+def test_a_fresh_migrate_process_with_app_settings_but_no_shell_connection_stops_cleanly(tmp_path):
+    """The second layer: app settings given (production), migrate.py's own connection settings not."""
+    given = {name: f"postgresql://app:{SECRET_VALUE}@127.0.0.1:1/x" if name.endswith("_URL") else SECRET_VALUE
+             for name in ("APP_DATABASE_URL", "TARGET_DATABASE_URL", "ORACLE_DSN", "ORACLE_USER", "ORACLE_PASSWORD",
+                          "REDIS_URL")}
+    done, _ = _script("migrate.py", str(ROOT / "samples" / "oracle"), "-o", str(tmp_path / "out"), cwd=tmp_path,
+                      PV_ENV="production", **{k: v for k, v in given.items() if k not in ("ORACLE_DSN", "ORACLE_USER")},
+                      ORACLE_DSN="127.0.0.1:1/x", ORACLE_USER="LEGACY_PROD")
+    out = done.stdout + done.stderr
+    assert done.returncode == 2, out
+    assert "PV_ENV=production: set TARGET_DEPLOYER_URL, TARGET_RUNNER_URL in the shell" in done.stdout
+    assert "Traceback" not in out and SECRET_VALUE not in out
+
+
+@pytest.mark.parametrize("script", ["seed_oracle.py", "seed_target.py", "setup_target_roles.py", "check_env.py"])
+@pytest.mark.parametrize("pv_env", [None, "production"])
+def test_development_scripts_refuse_to_run_outside_development(script, pv_env, tmp_path):
+    """They drop and recreate sample objects with built-in passwords. Each stops before connecting:
+    every address given points nowhere, so a connection attempt would show as an error."""
+    nowhere = {"ORACLE_DSN": "127.0.0.1:1/x", "TARGET_DATABASE_URL_HOST": "postgresql://u:p@127.0.0.1:1/x",
+               "APP_DATABASE_URL_HOST": "postgresql://u:p@127.0.0.1:1/x", "REDIS_URL": "redis://127.0.0.1:1/0"}
+    done, seconds = _script(script, cwd=tmp_path, **nowhere, **({"PV_ENV": pv_env} if pv_env else {}))
+    out = done.stdout + done.stderr
+    assert done.returncode == 2, out
+    assert f"{script} is a development-only tool" in done.stdout and "Nothing was changed." in done.stdout
+    assert ("PV_ENV is production" if pv_env else "PV_ENV is not set") in done.stdout
+    assert "Traceback" not in out and "refused" not in out.lower() and seconds < 30
+
+
+def test_the_development_guard_reads_pv_env_from_the_shell_then_the_repository_env_file(tmp_path, monkeypatch):
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        import dev_only
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+    monkeypatch.setattr(dev_only, "ROOT", tmp_path)
+    monkeypatch.delenv("PV_ENV", raising=False)
+    assert dev_only.environment() is None                                   # no shell value, no .env
+    (tmp_path / ".env").write_text("# local\nPV_ENV=development   # this laptop\n", encoding="utf-8")
+    assert dev_only.environment() == "development"
+    monkeypatch.setenv("PV_ENV", "production")
+    assert dev_only.environment() == "production"                            # the shell wins
+
+
+def test_an_engine_error_is_logged_without_its_message(caplog):
+    """log.exception printed the exception's message and traceback; a driver's message can carry a
+    connection string. The log now has the object, the type and the frames, never the message."""
+    import logging
+
+    from app.contracts import ObjectStatus
+    from tests.test_pipeline_engine import FakeStages, run
+    from tests.test_pipeline_g5 import TABLE, p, proc
+
+    class _Leaky(FakeStages):
+        def convert(self, obj, feedback=None, *, context=None, run_id=None):
+            if obj.object_id in self.boom:
+                raise RuntimeError(f"could not connect to postgresql://deployer:{SECRET_VALUE}@db:5432/target")
+            return super().convert(obj, feedback, context=context, run_id=run_id)
+
+    files = {"t.sql": TABLE, "a.sql": proc("a", "SELECT COUNT(*) INTO x FROM t;")}
+    with caplog.at_level(logging.DEBUG):
+        result = run(files, stages=_Leaky(boom={p("a")}))
+    assert result.outcome(p("a")).status is ObjectStatus.ERROR
+    logged = "\n".join(r.getMessage() + (str(r.exc_info) if r.exc_info else "") for r in caplog.records)
+    assert f"engine error on {p('a')}: RuntimeError" in logged and "in convert" in logged
+    assert SECRET_VALUE not in logged and "deployer:" not in logged
+
+
+def test_run_repair_exits_4_when_the_engine_crashes(monkeypatch, capsys):
+    """migrate.py's failure contract, now in run_repair.py too: never a traceback, never exit 1."""
+    script = _load_run_repair()
+
+    def crash(*args, **kwargs):
+        raise ConnectionError(f"server closed the connection: postgresql://u:{SECRET_VALUE}@db/x")
+
+    monkeypatch.setattr(script, "run_real", crash)
+    monkeypatch.setattr("sys.argv", ["run_repair.py", "all", "--converter", "real"])
+    monkeypatch.setitem(sys.modules, "oracledb", type(sys)("oracledb"))
+    assert script.main() == script.EXIT_FAILED == 4
+    out = capsys.readouterr().out
+    assert "Exit 4 (FAILED): the run stopped unexpectedly (ConnectionError)" in out and SECRET_VALUE not in out

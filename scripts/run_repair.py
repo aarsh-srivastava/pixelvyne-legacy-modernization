@@ -38,6 +38,9 @@ Exit codes (both converters; the last line printed says which and why):
     2  NOT RUN         bad arguments, unknown object, --gemini without a key, or a target
                        not prepared for the real converter (the pre-flight check below);
                        nothing was converted and Gemini was not called
+    4  FAILED          (--converter real) the run stopped unexpectedly: a database lost, an
+                       engine fault. Only the exception's type is printed. Objects already
+                       deployed may remain: check the target before running again
 Only 0 means "fully passed, nothing outstanding". 3 is not a failure, but it is not done.
 
 Pre-flight (--converter real, approved by Aarsh on 17 Nov as F1): before the converter is built,
@@ -57,6 +60,7 @@ status. Never prompt or response text, keys or URLs.
 from __future__ import annotations
 
 import argparse
+import logging
 import contextlib
 import json
 import os
@@ -68,7 +72,14 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.config import settings  # noqa: E402
+from pydantic import ValidationError  # noqa: E402
+
+try:
+    from app.config import settings  # noqa: E402 - first app import: it validates the configuration
+except ValidationError as refused:   # names only (hide_input_in_errors), never values; no traceback
+    print("The configuration was refused: " + "; ".join(e["msg"] for e in refused.errors())
+          + ". Nothing was run.")
+    sys.exit(2)
 from app.contracts import ObjectType  # noqa: E402
 from app.migration.compat import COMPAT_SCHEMA  # noqa: E402
 from app.migration.prepared_target import (  # noqa: E402, F401 - the F1 pre-flight, moved there in 0.7
@@ -88,6 +99,7 @@ from app.orchestration.repair_loop import (  # noqa: E402
     run_repair_loop,
 )
 from app.orchestration.run_order import in_test_order  # noqa: E402
+from app.safe_errors import describe  # noqa: E402
 from app.orchestration.scripted_converter import ScriptedConverter  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
 from app.validation.golden_tests import (  # noqa: E402
@@ -107,7 +119,7 @@ TARGET_RUNNER_URL = os.getenv("TARGET_RUNNER_URL", "postgresql://pv_runner:pv_ru
 REDIS_URL = os.getenv("REDIS_URL", "redis://localhost:6379/0")
 REPAIRS = ROOT / "samples" / "postgres" / "repairs"
 
-EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF = 0, 1, 2, 3
+EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF, EXIT_FAILED = 0, 1, 2, 3, 4
 
 OUTCOME_LABEL = {
     RepairOutcome.PASSED: "PASSED",
@@ -251,7 +263,8 @@ def main() -> int:
                   "TARGET_DATABASE_URL_HOST", *(["REDIS_URL"] if args.gemini else [])]
         missing = [n for n in needed if not os.getenv(n)]
         if missing:
-            print(f"PV_ENV={settings.PV_ENV}: set {', '.join(missing)} in the shell; the localhost defaults "
+            print(f"{'PV_ENV=' + settings.PV_ENV if settings.PV_ENV else 'PV_ENV is not set'}: set "
+                  f"{', '.join(missing)} in the shell; the localhost defaults "
                   "are for the development sample only. Nothing was run.")
             return EXIT_NOT_RUN
     if args.with_edge_cases and args.converter != "real":
@@ -284,7 +297,13 @@ def main() -> int:
     import psycopg
 
     if args.converter == "real":
-        return run_real(args, objects, by_id, tables, targets, oracledb, psycopg)
+        try:
+            return run_real(args, objects, by_id, tables, targets, oracledb, psycopg)
+        except Exception as exc:  # noqa: BLE001 - as migrate.py: a crash is exit 4, never 1 or a traceback
+            logging.getLogger("run_repair").debug("run stopped: %s", describe(exc))
+            print(f"\nExit 4 (FAILED): the run stopped unexpectedly ({type(exc).__name__}). If it got as far as "
+                  "converting, objects may have been deployed: check the target before running again.")
+            return EXIT_FAILED
 
     runs = []
     with oracledb.connect(user=ORACLE_USER, password=ORACLE_PASSWORD, dsn=ORACLE_DSN) as ora, \

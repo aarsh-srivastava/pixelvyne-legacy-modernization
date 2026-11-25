@@ -136,6 +136,9 @@ def empty_string_trap():
 
 
 def main() -> int:
+    from dev_only import require_development
+
+    require_development("check_env.py")
     for fn in (oracle_out_param, postgres_target, postgres_app, redis_ping, empty_string_trap):
         fn()
     print("\nSummary")

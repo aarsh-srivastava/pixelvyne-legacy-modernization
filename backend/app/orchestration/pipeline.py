@@ -34,6 +34,7 @@ from collections.abc import Callable, Iterator
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
+from app.safe_errors import describe
 from app.contracts import (
     MigrationInputError,
     MigrationOptions,
@@ -353,7 +354,8 @@ class PipelineEngine:
             calls[obj.object_id] = gemini_calls(records)
             return status_for_repair(repairs[obj.object_id])
         except Exception as exc:  # noqa: BLE001 - one object's failure is its outcome, not the run's
-            log.exception("engine error on %s", obj.object_id)
+            # Type and frames only (app.safe_errors): the message can carry inputs or connection details.
+            log.error("engine error on %s: %s", obj.object_id, describe(exc))
             # build_migration_run takes errors before repair runs, so an object that failed after
             # its repair run was stored still ends error.
             errors[obj.object_id] = (f"The engine failed on this object outside the repair loop "
