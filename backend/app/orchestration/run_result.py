@@ -113,7 +113,8 @@ def build_migration_run(
             outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.NOT_CONVERTED,
                                           reason="Not converted: the run did not start. " + "; ".join(problems or [])))
         elif obj.object_id in errors:   # the engine failed on it outside the repair loop (always unexplained, A16)
-            outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.ERROR, reason=errors[obj.object_id]))
+            outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.ERROR, reason=errors[obj.object_id],
+                                          gemini_calls=calls.get(obj.object_id, [])))   # sent before it failed
         elif repair is not None:
             outcomes.append(ObjectOutcome(**base, route=route, status=status_for_repair(repair), reason=repair.reason,
                                           category=repair.category, repair=repair,

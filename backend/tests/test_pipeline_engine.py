@@ -359,6 +359,51 @@ def test_the_engine_puts_the_budget_in_front_of_gemini():
     assert sum(len(records) for records in lists) == 2
 
 
+class CrashAfterGeminiStages(GeminiStages):
+    """Converting org_chart asks Gemini (as GeminiStages), then the converter crashes."""
+
+    def convert(self, obj, feedback=None, *, context=None, run_id=None):
+        result = super().convert(obj, feedback, context=context, run_id=run_id)
+        if obj.object_id == ORG_CHART:
+            raise RuntimeError("the converter crashed after calling Gemini")
+        return result
+
+
+def test_gemini_calls_are_kept_when_the_object_crashes_after_them():
+    """Review of v4 (finding 1): an object that crashes after calling Gemini keeps those calls,
+    in its outcome and in the run's request count, so the run's record of what was sent (and
+    may be billed) is complete when something goes wrong."""
+    lists = []
+
+    def recording():
+        lists.append([])
+        return contextlib.nullcontext(lists[-1])
+
+    def generate(prompt, system=None):
+        from app.services.llm_service import CallRecord
+
+        lists[-1].append(CallRecord("gemini-test", 1, 10, "ok", 60, len(prompt), 8, "stored"))
+        return f"answer {prompt}"
+
+    stages = CrashAfterGeminiStages()
+    result = run(options=MigrationOptions(gemini=True, gemini_request_budget=5), stages=stages,
+                 gemini_generate=generate, recording=recording)
+    outcome = result.outcome(ORG_CHART)
+    assert outcome.status is ObjectStatus.ERROR and outcome.repair is None
+    assert stages.answers[:2] == ["answer a", "answer b"]          # two requests were sent ...
+    assert [c.attempt for c in outcome.gemini_calls] == [1, 1]     # ... and both are on the outcome
+    assert result.metrics.gemini_requests == 2 and result.metrics.unexplained == [ORG_CHART]
+    assert sum(len(records) for records in lists) == 2
+    assert [o.object_id for o in result.objects if o.gemini_calls] == [ORG_CHART]
+
+
+def test_an_object_that_crashes_before_any_gemini_call_has_none():
+    result = run(options=MigrationOptions(gemini=True, gemini_request_budget=5),
+                 stages=FakeStages(boom={CALC_BONUS}), recording=lambda: contextlib.nullcontext([]))
+    outcome = result.outcome(CALC_BONUS)
+    assert outcome.status is ObjectStatus.ERROR and outcome.gemini_calls == []
+
+
 def test_the_budget_never_lets_a_call_start_that_could_pass_it():
     exact = GeminiBudget(limit=4, max_tries=4)
     assert exact.wrap(lambda prompt, system=None: "ok")("x") == "ok"   # exactly one worst case left: allowed

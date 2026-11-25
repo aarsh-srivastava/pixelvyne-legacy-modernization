@@ -347,11 +347,15 @@ class PipelineEngine:
     # ------------------------------------------------------------------ helpers
 
     def _attempt(self, deps, obj, cases, budget, repairs, calls, errors) -> ObjectStatus:
-        """Run one object through the repair loop; its status. Never raises for the object."""
+        """Run one object through the repair loop; its status. Never raises for the object.
+
+        Its Gemini calls are kept whichever way it ends: an object that crashes after calling
+        Gemini still shows those calls (they were sent, and may be billed).
+        """
+        records: list = []
         try:
             with self._calls(budget) as records:
                 repairs[obj.object_id] = self.repair_loop(deps, obj, cases)
-            calls[obj.object_id] = gemini_calls(records)
             return status_for_repair(repairs[obj.object_id])
         except Exception as exc:  # noqa: BLE001 - one object's failure is its outcome, not the run's
             # Type and frames only (app.safe_errors): the message can carry inputs or connection details.
@@ -362,6 +366,7 @@ class PipelineEngine:
                                      f"({type(exc).__name__}); see the engine log.")
             return ObjectStatus.ERROR
         finally:
+            calls[obj.object_id] = gemini_calls(records)
             if budget is not None:
                 budget.finish_object()
 
