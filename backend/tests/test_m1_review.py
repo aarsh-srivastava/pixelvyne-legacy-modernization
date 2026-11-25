@@ -199,3 +199,135 @@ def test_r3_run_repair_takes_redis_url_from_the_shell_or_localhost_never_from_do
     assert _load_run_repair().REDIS_URL == "redis://localhost:6379/0"
     monkeypatch.setenv("REDIS_URL", "redis://cache.example:6380/1")
     assert _load_run_repair().REDIS_URL == "redis://cache.example:6380/1"
+
+
+# --- Review of 25 Nov: a deployment that fails after a successful conversion -----------------------
+
+class _DeployFailsFor:
+    """A deployer that accepts every object except ``broken``, for which the target refuses."""
+
+    def __init__(self, broken: str, error: Exception):
+        self.broken, self.error, self.deployed = broken, error, []
+
+    def deploy(self, code, target):
+        from app.migration.postgres_deployer import DeployResult
+
+        if target is not None and target.name.lower() == self.broken:
+            raise self.error
+        self.deployed.append(target.name.lower() if target is not None else None)
+        return DeployResult(ok=True)
+
+
+def _real_converter_stages(deployer):
+    from app.migration.converter import OracleToPostgresConverter
+    from app.orchestration.stages import ObjectStages
+    from tests.test_pipeline_engine import FakeStages
+
+    validate = FakeStages().validate               # every test passes once the object is deployed
+
+    @contextlib.contextmanager
+    def stages(env, objects, options, llm):
+        yield ObjectStages(converter=OracleToPostgresConverter(deployer, objects), validate=validate,
+                           oracle_answers="recorded", stand_in=True)
+    return stages
+
+
+def test_a_failed_deployment_needs_a_human_blocks_its_dependents_and_spares_the_rest():
+    """The real converter translates every object; the deployer then fails for ``a``. A failed
+    deployment is not an engine crash: the converter reports it (compiled_ok False, the deployer's
+    error kept), the repair loop retries, and the object ends needs_human with that evidence.
+    ``b`` (calls a) and ``c`` (calls b) are not converted, blocked by a only; ``d`` carries on."""
+    from app.contracts import ObjectStatus
+    from tests.test_pipeline_engine import run
+    from tests.test_pipeline_g5 import TABLE, p, proc
+
+    files = {"t.sql": TABLE, "a.sql": proc("a", "UPDATE t SET v = v + 1;"), "b.sql": proc("b", "a;"),
+             "c.sql": proc("c", "b;"), "d.sql": proc("d", "UPDATE t SET v = 0;")}
+    deployer = _DeployFailsFor("a", ConnectionError("server closed the connection unexpectedly"))
+    result = run(files, stages=_real_converter_stages(deployer))
+
+    a = result.outcome(p("a"))
+    assert a.status is ObjectStatus.NEEDS_HUMAN
+    assert a.repair.attempts and all(not att.compiled_ok for att in a.repair.attempts)
+    assert "Deployer error: ConnectionError" in a.repair.attempts[-1].compile_error
+    for blocked in ("b", "c"):
+        outcome = result.outcome(p(blocked))
+        assert outcome.status is ObjectStatus.NOT_CONVERTED and outcome.blocked_by == [p("a")]
+    assert result.outcome(p("d")).status is ObjectStatus.PASSED
+    assert "d" in deployer.deployed and "b" not in deployer.deployed and "c" not in deployer.deployed
+    (ticket,) = [t for t in result.tickets if t.object_id == p("a")]
+    assert ticket.blocks == [p("b"), p("c")] and "Deployer error" in ticket.evidence.last_error
+
+
+
+# --- Review of 25 Nov: development defaults stay in development; one Redis name -------------------
+
+def test_outside_development_the_app_refuses_its_built_in_connection_defaults():
+    from pydantic import ValidationError
+
+    from app.config import DEVELOPMENT_DEFAULTS, Settings
+
+    assert Settings(_env_file=None).ORACLE_PASSWORD == "legacy"            # development: unchanged
+    with pytest.raises(ValidationError) as bad:                              # any settings error, before
+        Settings(_env_file=None, ORACLE_PASSWORD="hunter2", GEMINI_TIMEOUT_SECONDS=1)
+    assert "hunter2" not in str(bad.value)                                   # this echoed the password
+    for env in ("pilot", "production"):
+        with pytest.raises(ValidationError) as refused:
+            Settings(_env_file=None, PV_ENV=env, ORACLE_DSN="db:1521/X")
+        message = str(refused.value)
+        assert f"PV_ENV={env}" in message and "db:1521" not in message       # names, never values
+        assert all(name in message for name in DEVELOPMENT_DEFAULTS if name != "ORACLE_DSN")
+    explicit = {name: f"set-{name.lower()}" for name in DEVELOPMENT_DEFAULTS}
+    assert Settings(_env_file=None, PV_ENV="production", **explicit).ORACLE_USER == "set-oracle_user"
+    with pytest.raises(ValidationError):
+        Settings(_env_file=None, PV_ENV="staging")                             # only the three values
+
+
+def test_outside_development_migrate_py_refuses_its_localhost_defaults(monkeypatch, tmp_path, capsys):
+    from tests.test_migrate_cli import SAMPLE as FILES
+    from tests.test_migrate_cli import _load, folder
+
+    m = _load()
+    for name in m.HOST_DEFAULTS:
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(m.settings, "PV_ENV", "pilot")
+    with pytest.raises(ValueError, match="PV_ENV=pilot: set ORACLE_DSN, ORACLE_USER, ORACLE_PASSWORD, "
+                                         "TARGET_DEPLOYER_URL, TARGET_RUNNER_URL in the shell"):
+        m.environment(gemini=False)
+    assert m.main([str(folder(tmp_path, *FILES)), "-o", str(tmp_path / "out")]) == m.EXIT_NOT_RUN
+    assert "Nothing was run" in capsys.readouterr().out and not (tmp_path / "out").exists()
+    for name in m.HOST_DEFAULTS:
+        monkeypatch.setenv(name, "postgresql://u:p@db:5432/t" if name.endswith("_URL") else "x")
+    assert m.environment(gemini=True).oracle_user == "x"                       # all given: runs
+
+
+def test_outside_development_run_repair_py_refuses_its_localhost_defaults(monkeypatch, capsys):
+    script = _load_run_repair()
+    for name in ("ORACLE_DSN", "ORACLE_USER", "ORACLE_PASSWORD", "TARGET_DEPLOYER_URL", "TARGET_RUNNER_URL",
+                 "TARGET_DATABASE_URL_HOST", "REDIS_URL"):
+        monkeypatch.delenv(name, raising=False)
+    monkeypatch.setattr(script.settings, "PV_ENV", "production")
+    monkeypatch.setattr("sys.argv", ["run_repair.py", "all"])
+    assert script.main() == script.EXIT_NOT_RUN
+    out = capsys.readouterr().out
+    assert "PV_ENV=production: set ORACLE_DSN" in out and "Nothing was run" in out
+
+
+def _load_check_env():
+    spec = importlib.util.spec_from_file_location("check_env_redis", ROOT / "scripts" / "check_env.py")
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_check_env_reads_redis_url_like_the_other_scripts_and_still_accepts_the_old_name(monkeypatch, capsys):
+    monkeypatch.delenv("REDIS_URL", raising=False)
+    monkeypatch.delenv("REDIS_URL_HOST", raising=False)
+    assert _load_check_env().REDIS_URL == "redis://localhost:6379/0"
+    monkeypatch.setenv("REDIS_URL", "redis://cache.example:6380/1")
+    monkeypatch.setenv("REDIS_URL_HOST", "redis://old.example:6379/0")
+    assert _load_check_env().REDIS_URL == "redis://cache.example:6380/1"       # the shared name wins
+    monkeypatch.delenv("REDIS_URL")
+    capsys.readouterr()
+    assert _load_check_env().REDIS_URL == "redis://old.example:6379/0"
+    assert "REDIS_URL_HOST is deprecated; set REDIS_URL instead" in capsys.readouterr().out

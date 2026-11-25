@@ -1,13 +1,25 @@
 """All runtime settings, read from environment variables (docker-compose passes .env)."""
 
 from functools import lru_cache
+from typing import Literal
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
+
+#: Settings whose defaults below are the local development sample's (localhost, sample users and
+#: passwords). Outside PV_ENV=development each must be set explicitly (review of 25 Nov).
+DEVELOPMENT_DEFAULTS = ("APP_DATABASE_URL", "TARGET_DATABASE_URL", "ORACLE_DSN", "ORACLE_USER", "ORACLE_PASSWORD",
+                        "REDIS_URL")
 
 
 class Settings(BaseSettings):
-    model_config = SettingsConfigDict(env_file=".env", extra="ignore")
+    # hide_input_in_errors: a settings error is printed at start-up; it must never echo the
+    # passwords and URLs it was given (review of 25 Nov: pydantic's default shows every input).
+    model_config = SettingsConfigDict(env_file=".env", extra="ignore", hide_input_in_errors=True)
+
+    # Where this runs. Only "development" may fall back on the sample's localhost defaults; "pilot"
+    # and "production" refuse to start unless every connection setting is given (env or .env).
+    PV_ENV: Literal["development", "pilot", "production"] = "development"
 
     # Platform database (SQLAlchemy URL, managed by Alembic)
     APP_DATABASE_URL: str = "postgresql+psycopg://pixelvyne:pixelvyne@localhost:5432/pixelvyne"
@@ -36,6 +48,15 @@ class Settings(BaseSettings):
     # API
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
     MAX_UPLOAD_MB: int = 20
+
+    @model_validator(mode="after")
+    def _no_development_defaults_outside_development(self) -> "Settings":
+        if self.PV_ENV != "development":
+            missing = [name for name in DEVELOPMENT_DEFAULTS if name not in self.model_fields_set]
+            if missing:   # names only, never values
+                raise ValueError(f"PV_ENV={self.PV_ENV}: set {', '.join(missing)} explicitly; "
+                                 "the built-in defaults are for the local development sample only")
+        return self
 
 
 @lru_cache

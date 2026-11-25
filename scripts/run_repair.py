@@ -240,6 +240,14 @@ def main() -> int:
                         help="with --gemini: most Gemini requests in the run (default 12: one object's worst "
                              "case, 3 attempts of up to 4 tries)")
     args = parser.parse_args()
+    if settings.PV_ENV != "development":   # the module's defaults are the development sample's only
+        needed = ["ORACLE_DSN", "ORACLE_USER", "ORACLE_PASSWORD", "TARGET_DEPLOYER_URL", "TARGET_RUNNER_URL",
+                  "TARGET_DATABASE_URL_HOST", *(["REDIS_URL"] if args.gemini else [])]
+        missing = [n for n in needed if not os.getenv(n)]
+        if missing:
+            print(f"PV_ENV={settings.PV_ENV}: set {', '.join(missing)} in the shell; the localhost defaults "
+                  "are for the development sample only. Nothing was run.")
+            return EXIT_NOT_RUN
     if args.with_edge_cases and args.converter != "real":
         print("--with-edge-cases only applies to --converter real.")
         return EXIT_NOT_RUN

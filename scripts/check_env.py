@@ -26,7 +26,12 @@ ORACLE_PASSWORD = os.getenv("ORACLE_PASSWORD", "legacy")
 ORACLE_DSN = os.getenv("ORACLE_DSN", "localhost:1521/FREEPDB1")
 TARGET_URL = os.getenv("TARGET_DATABASE_URL_HOST", "postgresql://sandbox:sandbox@localhost:5433/target")
 APP_URL = os.getenv("APP_DATABASE_URL_HOST", "postgresql://pixelvyne:pixelvyne@localhost:5432/pixelvyne")
-REDIS_URL = os.getenv("REDIS_URL_HOST", "redis://localhost:6379/0")
+#: REDIS_URL, as migrate.py and run_repair.py read it (review of 25 Nov: one name for Redis on a
+#: laptop). REDIS_URL_HOST, the old name, is still accepted, with a note.
+REDIS_URL = os.getenv("REDIS_URL") or os.getenv("REDIS_URL_HOST") or "redis://localhost:6379/0"
+if not os.getenv("REDIS_URL") and os.getenv("REDIS_URL_HOST"):
+    print("Note: REDIS_URL_HOST is deprecated; set REDIS_URL instead (the same name migrate.py and "
+          "run_repair.py read).")
 
 EMPTY_STRING_SQL = "SELECT CASE WHEN '' IS NULL THEN 'NULL' ELSE 'NOT NULL' END"
 

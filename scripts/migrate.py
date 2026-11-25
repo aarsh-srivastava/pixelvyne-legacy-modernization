@@ -79,7 +79,17 @@ HOST_DEFAULTS = {
 
 
 def environment(gemini: bool) -> TargetEnvironment:
-    """From the shell environment, with run_repair.py's defaults. Never printed or stored."""
+    """From the shell environment, with run_repair.py's defaults. Never printed or stored.
+
+    The defaults are for the local development sample only: outside PV_ENV=development every
+    connection setting must be given, and a missing one stops the run before anything starts."""
+    needed = [n for n in HOST_DEFAULTS if gemini or n != "REDIS_URL"]
+    if settings.PV_ENV != "development":
+        missing = [n for n in needed if not os.getenv(n)]
+        if missing:
+            raise ValueError(f"PV_ENV={settings.PV_ENV}: set {', '.join(missing)} in the shell; "
+                             "the localhost defaults are for the development sample only")
+
     def get(name: str) -> str:
         return os.getenv(name, HOST_DEFAULTS[name])
 
