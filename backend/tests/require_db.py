@@ -6,6 +6,11 @@ acceptance runs set PV_REQUIRE_DB=1: then every such skip is a failure that name
 Other skips (a recording not made yet, a library version) are left alone.
 
 Loaded by tests/conftest.py. Without the variable nothing changes.
+
+Known limit (review of 25 Nov): a skip is recognised by its message text. A database skip worded
+differently would escape PV_REQUIRE_DB, so test_pv_require_db_recognises_every_database_skip_written_in_the_tests
+reads every PostgreSQL skip in tests/ and fails if the pattern misses one. A shared skip helper or
+marker for database tests would remove the dependency on wording; not done here.
 """
 
 from __future__ import annotations

@@ -230,3 +230,77 @@ def test_with_pv_require_db_a_database_skip_fails_and_other_skips_stay(tmp_path)
     out = _run_inner(tmp_path, require=True)
     assert "1 failed, 1 passed, 1 skipped" in out
     assert "PV_REQUIRE_DB=1: this database test would have skipped" in out
+
+
+# --- Review of 25 Nov (ChatGPT for Aarsh): more 06512 forms, and F2 in each direction ---------------
+
+# Oracle 23 as recorded on Tarun's PC on 25 Nov (generic_corpus_v4.json), and Oracle's documented
+# forms for a package member, a nested call and a trigger (not yet seen live: no such case was recorded).
+ORACLE_STANDALONE = 'ORA-06512: at "LEGACY.CALC_BONUS", line 15\nORA-06512: at line 1'          # recorded
+ORACLE_PACKAGED = 'ORA-06512: at "LEGACY.PAYROLL_PKG", line 40\nORA-06512: at line 1'           # documented
+ORACLE_NESTED = ('ORA-06512: at "LEGACY.GET_EMP_GRADE", line 7\nORA-06512: at "LEGACY.CALC_BONUS", line 9\n'
+                 'ORA-06512: at line 1')                                                          # documented
+ORACLE_TRIGGER = 'ORA-06512: at "LEGACY.EMP_SALARY_AUDIT_TRG", line 5'                            # documented
+ORACLE_ANONYMOUS = "ORA-06512: at line 1"                                                         # recorded
+# PostgreSQL 16.15, recorded 25 Nov (test_validation_hardening_db.py captures them live again).
+PG_STANDALONE = "PL/pgSQL function ctxprobe.standalone() line 2 at EXECUTE"
+PG_PACKAGED = "PL/pgSQL function payroll_pkg.close_month(integer) line 6 at EXECUTE"
+PG_NESTED = ("PL/pgSQL function ctxprobe.standalone() line 2 at EXECUTE\n"
+             "PL/pgSQL function ctxprobe.outer_fn() line 2 at RETURN")
+PG_ANONYMOUS = "PL/pgSQL function inline_code_block line 1 at EXECUTE"
+
+
+@pytest.mark.parametrize(("engine", "code", "context", "expected"), [
+    ("oracle", "ORA-00942", ORACLE_STANDALONE, "undefined_table"),     # standalone procedure, dynamic SQL
+    ("oracle", "ORA-00942", ORACLE_PACKAGED, "undefined_table"),       # packaged procedure
+    ("oracle", "ORA-00942", ORACLE_NESTED, "undefined_table"),         # nested call
+    ("oracle", "ORA-00942", ORACLE_TRIGGER, "undefined_table"),        # in a trigger
+    ("oracle", "ORA-00942", ORACLE_ANONYMOUS, HARNESS),                # anonymous block only: the call
+    ("postgres", "42P01", PG_STANDALONE, "undefined_table"),
+    ("postgres", "42P01", PG_PACKAGED, "undefined_table"),
+    ("postgres", "42P01", PG_NESTED, "undefined_table"),
+    ("postgres", "42P01", PG_ANONYMOUS, HARNESS),                      # a DO block is not a stored object
+])
+def test_06512_forms(engine, code, context, expected):
+    assert categorize(engine, _err(code, context)) == expected
+
+
+@pytest.mark.parametrize("failing_side", ["oracle", "postgres"])
+def test_f2_a_setup_that_fails_on_one_engine_only_is_not_judged(failing_side):
+    """The other engine set up fine and ran the object: still not a behavioural difference, because
+    the two sides did not run the same test. Either direction ends ERROR (not judged), never FAILED."""
+    from app.validation.harness_errors import setup_failed
+
+    ran = {"oracle": _result("oracle", return_value=Decimal("7")),
+           "postgres": _result("postgres", return_value=Decimal("7"))}
+    codes = {"oracle": "ORA-01403", "postgres": "P0002"}
+    ran[failing_side] = _result(failing_side, setup_failed(_err(codes[failing_side])))
+    outcome = compare(CASE, ran["oracle"], ran["postgres"])
+    assert outcome.status is TestStatus.ERROR
+    assert is_harness_error(failing_side, ran[failing_side].error)
+
+
+def test_f2_oracle_runner_setup_failure_against_a_postgres_side_that_ran():
+    """End to end on the Oracle runner: its fixture row fails, PostgreSQL's side ran normally."""
+    oracle = run_oracle(_OracleClash(), SimpleNamespace(type=SimpleNamespace(), object_id=CALC_BONUS), FIXTURE_CASE)
+    postgres = _result("postgres", out_params={"p_bonus": Decimal("500")})
+    assert compare(FIXTURE_CASE, oracle, postgres).status is TestStatus.ERROR
+
+
+def test_pv_require_db_recognises_every_database_skip_written_in_the_tests():
+    """The hook matches skip messages by text (documented in require_db.py). This guard reads every
+    pytest.skip and importorskip in tests/ that is about PostgreSQL, and checks the pattern matches it,
+    so a reworded skip fails here instead of silently escaping PV_REQUIRE_DB."""
+    import re as _re
+
+    from tests.require_db import DATABASE_SKIP
+
+    tests_dir = Path(__file__).parent
+    skips = []
+    for path in sorted(tests_dir.glob("*.py")):
+        text = path.read_text(encoding="utf-8")
+        skips += [(path.name, m) for m in _re.findall(r'pytest\.skip\(f?"([^"]*PostgreSQL[^"]*)"', text)]
+        skips += [(path.name, "could not import 'psycopg'") for _ in _re.findall(r'importorskip\("psycopg"\)', text)]
+    assert len(skips) >= 12                                   # the database skips that exist on 25 Nov
+    unmatched = [(name, s) for name, s in skips if not DATABASE_SKIP.search(s.replace("{type(exc).__name__}", "X"))]
+    assert unmatched == []

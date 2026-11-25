@@ -79,9 +79,15 @@ POSTGRES_CATEGORIES = {
 #: Errors that are harness errors at the call but behaviour when raised inside the object.
 RAISED_INSIDE = {"ORA-00942": "undefined_table", "42P01": "undefined_table"}
 
-#: An ORA-06512 frame in a stored object: 'ORA-06512: at "LEGACY.CALC_BONUS", line 12'. The
-#: anonymous block the harness calls through shows as 'ORA-06512: at line 1' and does not count.
+#: An ORA-06512 frame in a stored object: 'ORA-06512: at "LEGACY.CALC_BONUS", line 12' (as Oracle 23
+#: recorded it on 25 Nov), a package's 'at "LEGACY.PAYROLL_PKG", line 40', each frame of a nested
+#: call. The anonymous block the harness calls through shows as 'ORA-06512: at line 1': not counted.
 _ORACLE_FRAME_IN_OBJECT = re.compile(r'ORA-06512: at "[^"]+\.[^"]+"')
+
+#: A PL/pgSQL frame in a stored function or procedure: 'PL/pgSQL function legacy.calc_bonus(numeric)
+#: line 12 at EXECUTE' (PostgreSQL 16, recorded 25 Nov). An anonymous DO block shows as 'PL/pgSQL
+#: function inline_code_block line 1': not a stored object, so not counted (Oracle's "at line 1").
+_PG_FRAME_IN_OBJECT = re.compile(r"PL/pgSQL function (?!inline_code_block\b)\S")
 
 
 def raised_inside_object(engine: str, error: ExecutionError) -> bool:
@@ -89,7 +95,7 @@ def raised_inside_object(engine: str, error: ExecutionError) -> bool:
     context = error.context or ""
     if engine == "oracle":
         return bool(_ORACLE_FRAME_IN_OBJECT.search(context))
-    return "PL/pgSQL function" in context
+    return bool(_PG_FRAME_IN_OBJECT.search(context))
 
 
 def categorize(engine: str, error: ExecutionError | None) -> str | None:
