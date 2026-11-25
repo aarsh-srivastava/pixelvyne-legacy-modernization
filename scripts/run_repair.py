@@ -206,13 +206,19 @@ def fully_passed(run) -> bool:
             and tested.passed == len(tested.tests))
 
 
-def exit_status(runs) -> tuple[int, str]:
-    """The process exit code for these runs, and one line saying why (see the module docstring)."""
-    if not runs:
+def exit_status(runs, not_converted=()) -> tuple[int, str]:
+    """The process exit code for these runs, and one line saying why (see the module docstring).
+
+    ``not_converted``: objects the engine did not convert (blocked by a failure, M1's G5). They
+    have no repair run, so they are named here next to the stopped ones, never instead of them."""
+    not_converted = list(not_converted)
+    if not runs and not not_converted:
         return EXIT_NOT_RUN, "Exit 2 (NOT RUN): no object was run."
     stopped = [r.object_id for r in runs if r.outcome == RepairOutcome.NEEDS_HUMAN]
-    if stopped:
-        return EXIT_NEEDS_HUMAN, f"Exit 1 (NEEDS HUMAN): {len(stopped)} object(s) stopped: {', '.join(stopped)}."
+    if stopped or not_converted:
+        parts = [f"{len(stopped)} object(s) stopped: {', '.join(stopped)}"] if stopped else []
+        parts += [f"{len(not_converted)} object(s) were not converted: {', '.join(not_converted)}"] if not_converted else []
+        return EXIT_NEEDS_HUMAN, f"Exit 1 (NEEDS HUMAN): {'; '.join(parts)}."
     outstanding = [r.object_id for r in runs if not fully_passed(r)]
     if outstanding:
         return EXIT_NEEDS_SIGN_OFF, (f"Exit 3 (NEEDS SIGN-OFF): no hard failure, but {len(outstanding)} object(s) "
@@ -220,8 +226,8 @@ def exit_status(runs) -> tuple[int, str]:
     return EXIT_ALL_PASSED, f"Exit 0 (ALL PASSED): all {len(runs)} object(s) passed, nothing outstanding."
 
 
-def finish(runs) -> int:
-    code, why = exit_status(runs)
+def finish(runs, not_converted=()) -> int:
+    code, why = exit_status(runs, not_converted)
     print(why)
     return code
 
@@ -380,21 +386,24 @@ def run_real(args, objects, by_id, tables, targets, oracledb, psycopg) -> int:
         note = f"  ({repair.attempts[-1].failure_code})" if repair.attempts[-1].failure_code else ""
         print(f"  {repair.object_id:40} {len(repair.attempts)} attempt(s)  {score:12} "
               f"{OUTCOME_LABEL[repair.outcome]}{note}")
+    targeted = {t.object_id for t in targets}
+    not_converted = [o for o in run.objects if o.repair is None and o.object_id in targeted]
+    for outcome in not_converted:   # no repair run, so not in the JSON either: listed here instead
+        print(f"  {outcome.object_id:40} not converted: {outcome.reason}")
     if args.gemini:
         show_calls(per_run)
     print("\nThe target database now holds the real converter's output. "
           "Run scripts/seed_target.py again to reset it.\n")
     if args.json:
         args.json.write_text(json.dumps([r.model_dump(mode="json") for r in runs], indent=2), encoding="utf-8")
-        print(f"Wrote {args.json}")
+        print(f"Wrote {args.json}" + (f" ({len(runs)} repair run(s); the {len(not_converted)} object(s) not "
+                                      "converted have none and are listed above)" if not_converted else ""))
         if args.gemini:
             calls_path(args.json).write_text(json.dumps(calls_json(per_run), indent=2), encoding="utf-8")
             print(f"Wrote {calls_path(args.json)}")
-    stopped = [o.object_id for o in run.objects if o.repair is None and o.object_id in {t.object_id for t in targets}]
-    if stopped:   # never silently: an object the engine did not convert is not "all passed"
-        print(f"Exit 1 (NEEDS HUMAN): {len(stopped)} object(s) were not converted: {', '.join(stopped)}.")
-        return EXIT_NEEDS_HUMAN
-    return finish(runs)
+    # Never silently: an object the engine did not convert is not "all passed", and it never hides
+    # the objects that stopped (review of 25 Nov: the line named only the not-converted ones).
+    return finish(runs, [o.object_id for o in not_converted])
 
 
 def _gemini_calls(gemini: bool):

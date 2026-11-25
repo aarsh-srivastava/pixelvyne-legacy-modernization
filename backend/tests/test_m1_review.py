@@ -331,3 +331,23 @@ def test_check_env_reads_redis_url_like_the_other_scripts_and_still_accepts_the_
     capsys.readouterr()
     assert _load_check_env().REDIS_URL == "redis://old.example:6379/0"
     assert "REDIS_URL_HOST is deprecated; set REDIS_URL instead" in capsys.readouterr().out
+
+
+# --- Review of 25 Nov: old vs new run_repair.py (comparison on the sample, recorded Oracle answers) ---
+
+def test_run_repair_names_stopped_and_not_converted_objects_together():
+    """Found by comparing run_repair.py before and after M1: when an object was blocked (not
+    converted), the exit line named only it and dropped the objects that stopped. Exit 1 either way."""
+    from app.contracts import RepairOutcome
+    from tests.test_validation_7b import _run
+
+    script = _load_run_repair()
+    runs = [_run("a", RepairOutcome.PASSED), _run("trg", RepairOutcome.NEEDS_HUMAN)]
+    code, why = script.exit_status(runs, ["procedure:legacy.apply_raise"])
+    assert code == script.EXIT_NEEDS_HUMAN
+    assert why == ("Exit 1 (NEEDS HUMAN): 1 object(s) stopped: trg; "
+                   "1 object(s) were not converted: procedure:legacy.apply_raise.")
+    code, why = script.exit_status([_run("a", RepairOutcome.PASSED)], ["procedure:legacy.b"])
+    assert code == script.EXIT_NEEDS_HUMAN and why.endswith("1 object(s) were not converted: procedure:legacy.b.")
+    assert script.exit_status([], ["procedure:legacy.b"])[0] == script.EXIT_NEEDS_HUMAN    # blocked: not "not run"
+    assert script.exit_status([_run("a", RepairOutcome.PASSED)])[0] == script.EXIT_ALL_PASSED
