@@ -304,3 +304,105 @@ def test_pv_require_db_recognises_every_database_skip_written_in_the_tests():
     assert len(skips) >= 12                                   # the database skips that exist on 25 Nov
     unmatched = [(name, s) for name, s in skips if not DATABASE_SKIP.search(s.replace("{type(exc).__name__}", "X"))]
     assert unmatched == []
+
+
+# --- Review of 25 Nov, v3: table snapshots are harness steps; numeric-looking text ties ---------------
+
+class _Cursor:
+    def __init__(self):
+        self.statements = []
+
+    def execute(self, statement, *args, **kwargs):
+        self.statements.append(statement)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *exc):
+        return False
+
+
+class _Conn:
+    def __init__(self):
+        self.cur = _Cursor()
+
+    def cursor(self, **kwargs):
+        return self.cur
+
+    def rollback(self):
+        pass
+
+
+PROC_CASE = TestCase(test_id="ap1", object_id="procedure:legacy.apply_raise", description="d", origin="golden",
+                     inputs={"p_emp_id": 101})
+PROC = SimpleNamespace(type=None, object_id="procedure:legacy.apply_raise", name="apply_raise")
+
+
+def _oracle_error(code):
+    return oracledb.DatabaseError(SimpleNamespace(full_code=code, message=f"{code}: snapshot query failed"))
+
+
+def _pg_error(code):
+    import psycopg
+
+    exc = psycopg.errors.lookup(code)("snapshot query failed")
+    return exc
+
+
+@pytest.mark.parametrize("engine", ["oracle", "postgres"])
+@pytest.mark.parametrize("failing", ["before", "after"])
+def test_a_table_snapshot_that_fails_is_a_harness_error_not_the_objects_behaviour(monkeypatch, engine, failing):
+    """The snapshot before the object runs and the one after are the harness looking at a table, not
+    the object running. Before, a failure in either was recorded as the object's own error."""
+    from app.contracts import ObjectType
+    from app.validation import oracle_runner, postgres_runner
+
+    runner = oracle_runner if engine == "oracle" else postgres_runner
+    error = _oracle_error("ORA-00942") if engine == "oracle" else _pg_error("42P01")
+    calls = {"snapshots": 0}
+
+    def snapshot(cur, table):
+        calls["snapshots"] += 1
+        if (failing == "before") == (calls["snapshots"] == 1):
+            raise error
+        return (["emp_id"], [{"emp_id": 101}])
+
+    monkeypatch.setattr(runner, "_snapshot", snapshot)
+    monkeypatch.setattr(runner, "_call", lambda cur, obj, inputs: (None, {}))
+    if engine == "postgres":
+        monkeypatch.setattr(runner, "_require_runner", lambda *a, **k: None, raising=False)
+    proc = SimpleNamespace(**{**PROC.__dict__, "type": ObjectType.PROCEDURE})
+    run = runner.run_oracle if engine == "oracle" else runner.run_postgres
+    result = run(_Conn(), proc, PROC_CASE, ["employees"])
+    assert result.error.code == "HARNESS", result.error
+    step = "table snapshot before the object ran" if failing == "before" else "table snapshot after the object ran"
+    assert result.error.message.startswith(f"{step} failed, the case was not judged: ")
+    assert is_harness_error(engine, result.error)
+
+
+def test_an_error_from_the_object_between_the_snapshots_is_still_its_own(monkeypatch):
+    from app.contracts import ObjectType
+    from app.validation import oracle_runner
+
+    monkeypatch.setattr(oracle_runner, "_snapshot", lambda cur, table: (["emp_id"], []))
+
+    def call(cur, obj, inputs):
+        raise _oracle_error("ORA-01403")
+
+    monkeypatch.setattr(oracle_runner, "_call", call)
+    proc = SimpleNamespace(**{**PROC.__dict__, "type": ObjectType.PROCEDURE})
+    result = oracle_runner.run_oracle(_Conn(), proc, PROC_CASE, ["employees"])
+    assert result.error.code == "ORA-01403"
+
+
+def test_numeric_looking_text_that_ties_as_a_number_is_ordered_by_its_text():
+    """'01' and '1' are the same number; v2 kept their database order (a stable sort on a tie). Now
+    the text breaks the tie, so the stored order no longer depends on the database."""
+    rows = [{"code": "1", "n": "b"}, {"code": "01", "n": "a"}, {"code": "1.0", "n": "c"}, {"code": "2", "n": "d"}]
+    expected = diff_snapshots("t", ["code"], [], rows)
+    assert [r["code"] for r in expected.inserted] == ["01", "1", "1.0", "2"]
+    for seed in range(10):
+        shuffled = rows[:]
+        random.Random(seed).shuffle(shuffled)
+        assert diff_snapshots("t", ["code"], [], shuffled) == expected
+        assert diff_snapshots("t", [], [], shuffled).inserted == diff_snapshots("t", [], [], rows).inserted

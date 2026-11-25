@@ -11,8 +11,17 @@ from __future__ import annotations
 from app.contracts.models import ExecutionError
 
 
-def setup_failed(error: ExecutionError) -> ExecutionError:
-    """The engine's error, re-coded HARNESS, its own code kept in the message as evidence."""
+#: The harness's own steps around the object, as a runner names them: none of them is the object
+#: running, so an error in any of them means the case cannot be judged (review of 25 Nov, v3: the
+#: table snapshots before and after the object were still counted as the object's behaviour).
+SETUP = "fixture or setup step"
+SNAPSHOT_BEFORE = "table snapshot before the object ran"
+SNAPSHOT_AFTER = "table snapshot after the object ran"
+OBJECT = "object"
+
+
+def setup_failed(error: ExecutionError, step: str = SETUP) -> ExecutionError:
+    """The engine's error in a harness ``step``, re-coded HARNESS, its own code kept as evidence."""
     return ExecutionError(code="HARNESS",
-                          message=f"fixture or setup step failed, the case was not run: {error.code}: {error.message}",
+                          message=f"{step} failed, the case was not judged: {error.code}: {error.message}",
                           context=error.context)

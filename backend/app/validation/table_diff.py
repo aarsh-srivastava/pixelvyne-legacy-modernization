@@ -61,7 +61,7 @@ def _rank(value: Any) -> tuple:
         except ArithmeticError:
             return (2, Decimal(0), value)
         if number.is_finite():          # "NaN" and "Infinity" are text here: NaN cannot be ordered
-            return (1, number, "")
+            return (1, number, value)   # the text breaks a tie: "01" and "1" are one number, two values
         return (2, Decimal(0), value)
     return (2, Decimal(0), str(value))
 

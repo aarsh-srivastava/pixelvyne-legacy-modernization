@@ -38,7 +38,7 @@ from app.contracts.models import (
 from app.migration.target_roles import RUNNER_ROLE
 from app.validation.actions import checked_action
 from app.validation.fixtures import checked_fixtures
-from app.validation.harness_errors import setup_failed
+from app.validation.harness_errors import OBJECT, SETUP, SNAPSHOT_AFTER, SNAPSHOT_BEFORE, setup_failed
 from app.validation.table_diff import check_identifier, diff_snapshots
 
 PK_SQL = """
@@ -156,14 +156,15 @@ def run_postgres(
     setup_objects = [_setup_object(step.object_id, objects) for step in setup]  # missing: harness error
     inserts = checked_fixtures(case)  # refused before any SQL: harness error
 
-    stage = "setup"   # F2: a fixture row or setup call that fails means the case was never run
+    stage = SETUP   # F2: an error outside the object's own run means the case cannot be judged
     try:
         with conn.cursor(row_factory=dict_row) as cur:
             _insert_fixtures(cur, inserts)
             for step, target in zip(setup, setup_objects, strict=True):
                 _call(cur, target, step.inputs)
-            stage = "object"
+            stage = SNAPSHOT_BEFORE
             before = {t: _snapshot(cur, t) for t in watch_tables}
+            stage = OBJECT
 
             if obj.type in (ObjectType.PROCEDURE, ObjectType.FUNCTION):
                 return_value, out_params = _call(cur, obj, case.inputs)
@@ -174,6 +175,7 @@ def run_postgres(
             else:
                 raise NotImplementedError(f"Postgres runner cannot execute a {obj.type.value}")
 
+            stage = SNAPSHOT_AFTER
             for table, (keys, rows_before) in before.items():
                 diff = diff_snapshots(table.lower(), keys, rows_before, _snapshot(cur, table)[1])
                 if diff:
@@ -182,8 +184,8 @@ def run_postgres(
     except psycopg.Error as exc:
         message = (str(exc).strip().splitlines() or [type(exc).__name__])[0]
         error = ExecutionError(code=exc.sqlstate, message=message, context=_context(exc))
-        if stage == "setup":
-            error = setup_failed(error)
+        if stage != OBJECT:
+            error = setup_failed(error, stage)
         out_params, table_diffs, rows = {}, [], None
     finally:
         conn.rollback()
