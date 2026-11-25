@@ -226,10 +226,21 @@ def _firing_lines(trigger_id: str, references, by_id) -> list[FiringLine]:
     # A write inside a package member is found on the member and again on the whole package body.
     # The member's entry is the precise one (its own line and file line); the package's is dropped
     # (review of 25 Nov). A write in the package's own initialisation section has no member, so it stays.
-    members = {(f.text, by_id[f.object_id].package) for f in lines
-               if by_id[f.object_id].type != ObjectType.PACKAGE and by_id[f.object_id].package}
-    return [f for f in lines if not (by_id[f.object_id].type == ObjectType.PACKAGE
-                                     and (f.text, by_id[f.object_id].name) in members)]
+    # Matched by count, not just by text: the package body lists every write in it, its members'
+    # first and its initialisation section's last, so for each statement it drops as many copies as
+    # its members hold and keeps the rest (an identical write in the initialisation section stays).
+    from collections import Counter
+    member_writes = Counter((f.text, by_id[f.object_id].package) for f in lines
+                            if by_id[f.object_id].type != ObjectType.PACKAGE and by_id[f.object_id].package)
+    kept = []
+    for f in sorted(lines, key=lambda f: (f.object_id, f.line)):
+        key = (f.text, by_id[f.object_id].name)
+        if by_id[f.object_id].type == ObjectType.PACKAGE and member_writes[key] > 0:
+            member_writes[key] -= 1
+            continue
+        kept.append(f)
+    order = {id(f): i for i, f in enumerate(lines)}
+    return sorted(kept, key=lambda f: order[id(f)])
 
 
 def _signature(obj: IRObject | None) -> str | None:
@@ -314,7 +325,7 @@ def build_tickets(
                 dependents=[Dependent(object_id=d, distance=n)
                             for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
                 impact_complete=refs.impact_complete if refs else True,
-                incomplete_reasons=list(refs.incomplete_reasons) if refs else []),
+                incomplete_reasons=[redact(r) for r in refs.incomplete_reasons] if refs else []),
             causes=causes,
             hints=[Hint(rule=rule, text=text) for rule, applies, text in HINT_RULES
                    if applies(outcome, findings, gemini)],

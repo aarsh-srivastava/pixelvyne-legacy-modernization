@@ -410,14 +410,22 @@ class RepairTicket(BaseModel):
 #: IDENTIFIED BY, anywhere in readiness or ticket text: connection details never belong there.
 #: MigrationRun refuses a run that still holds one; the builders redact() first, so customer
 #: text that looks like a credential is blanked instead of crashing the run (review of 25 Nov).
-SECRET = re.compile(r"[a-z][a-z0-9+.-]*://[^\s/@]+@|\bpassword\s*[=:]\s*\S|\bidentified\s+by\s+\S",
-                    re.IGNORECASE)
+#: = and : as in a URL or a config line; := and => as PL/SQL writes an assignment and a named argument.
+_ASSIGN = r"\s*(?::=|=>|=|:)\s*"
+SECRET = re.compile(
+    r"[a-z][a-z0-9+.-]*://[^\s/@]+@"                       # a URL with a user (and perhaps a password)
+    r"|\b\w*password\w*" + _ASSIGN + r"['\"]"            # any *password* name given a quoted literal
+    r"|\bpassword" + _ASSIGN + r"[^\s'\"]"                # password itself given a bare value
+    r"|\bidentified\s+by\s+\S",                         # Oracle: IDENTIFIED BY value
+    re.IGNORECASE)
 
-#: The whole credential, not just its start: what redact() replaces.
+#: The whole credential, not just its start: what redact() replaces. A *password* variable given
+#: another variable (v_password := p_new) is code, not a credential, and stays.
 _CREDENTIAL = re.compile(
-    r"[a-z][a-z0-9+.-]*://[^\s/@'\"]+@[^\s'\"]*"                       # a URL with a user, to its end
-    r"|\bpassword\s*[=:]\s*(?:\"[^\"]*\"|'[^']*'|[^\s;,)]+)"          # password = value
-    r"|\bidentified\s+by\s+(?:\"[^\"]*\"|'[^']*'|[^\s;,)]+)",         # Oracle: IDENTIFIED BY value
+    r"[a-z][a-z0-9+.-]*://[^\s/@'\"]+@[^\s'\"]*"
+    r"|\b\w*password\w*" + _ASSIGN + r"(?:\"[^\"]*\"|'[^']*')"
+    r"|\bpassword" + _ASSIGN + r"[^\s;,)'\"]+"
+    r"|\bidentified\s+by\s+(?:\"[^\"]*\"|'[^']*'|[^\s;,)]+)",
     re.IGNORECASE)
 REDACTED = "<redacted>"
 

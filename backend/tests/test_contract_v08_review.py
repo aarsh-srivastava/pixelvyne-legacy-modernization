@@ -204,6 +204,13 @@ def _tickets_for(sources: dict[str, str], object_id: str, tests: dict, failing: 
     from tests.test_readiness_builder import _needs_human, analyse
 
     parsed, graph, refs, report = analyse(sources)
+    return build_tickets_for(parsed, graph, refs, report, _outcomes(parsed, object_id, failing, feedback), tests)
+
+
+def _outcomes(parsed, object_id, failing, feedback="cb-02 returned 0, Oracle 50"):
+    """``object_id`` needs a human after failing ``failing``; tables passed; everything else not selected."""
+    from tests.test_readiness_builder import _needs_human
+
     obj = next(o for o in parsed.objects if o.object_id == object_id)
     repair = _needs_human(_p("stand_in"), failing).repair.model_copy(update={"object_id": object_id})
     repair.attempts[-1].feedback_summary = feedback
@@ -214,7 +221,7 @@ def _tickets_for(sources: dict[str, str], object_id: str, tests: dict, failing: 
               ObjectOutcome(object_id=o.object_id, type=o.type, source_file=o.source_file, route="rules",
                             status="not_converted", reason=NOT_SELECTED)
               for o in parsed.objects if o.object_id != object_id]
-    return build_tickets_for(parsed, graph, refs, report, [outcome, *others], tests)
+    return [outcome, *others]
 
 
 def build_tickets_for(parsed, graph, refs, report, outcomes, tests):
@@ -282,3 +289,74 @@ def test_a_trigger_ticket_lists_a_firing_line_inside_a_package_member():
     (ticket,) = _tickets_for({"t.sql": TRIGGERED, "trg.sql": TRIGGER, "pkg.sql": pkg}, trg, {}, [])
     assert [(f.object_id, f.line, f.file_line, f.text) for f in ticket.impact.fired_by] == [
         ("procedure:legacy.audit_pkg.log_it", 3, 4, "INSERT INTO audit_t (id, note) VALUES (1, p_note);")]
+
+
+# --- Review of 25 Nov, v3: every assignment form, and every ticket text field -----------------------
+
+@pytest.mark.parametrize("operator", ["=", ":", ":=", "=>"])
+@pytest.mark.parametrize("value", ["'s3cr3t-Value'", '"s3cr3t-Value"', "s3cr3t-Value"])
+def test_redact_removes_the_whole_value_for_every_assignment_form(operator, value):
+    """=, : and the PL/SQL forms := and => (an assignment, a named argument), quoted or not.
+    v2 consumed one character of := and =>, so the value stayed and SECRET no longer saw it."""
+    from app.contracts.readiness import SECRET, redact
+
+    for spaced in (f"password {operator} {value}", f"password{operator}{value}"):
+        text = f"CALL connect_user({spaced});" if operator == "=>" else f"  {spaced};"
+        assert SECRET.search(text), text                                   # the last line of defence sees it
+        out = redact(text)
+        assert "s3cr3t" not in out and "<redacted>" in out, (text, out)
+        assert SECRET.search(out) is None, out
+
+
+@pytest.mark.parametrize("line", ["v_password := 'abc123';", "connect_user(p_password => 'abc123');",
+                                  "l_db_password = \"abc123\""])
+def test_a_password_variable_given_a_literal_is_redacted(line):
+    from app.contracts.readiness import SECRET, redact
+
+    assert SECRET.search(line) and "abc123" not in redact(line)
+
+
+@pytest.mark.parametrize("line", ["v_password := p_new;", "connect_user(p_password => v_pw);",
+                                  "salary := salary * 1.1;", "UPDATE users SET password_hash = p_hash;"])
+def test_code_that_only_moves_a_password_variable_is_left_alone(line):
+    """No literal, so no credential: redacting it would hide ordinary code from the reviewer."""
+    from app.contracts.readiness import SECRET, redact
+
+    assert redact(line) == line and SECRET.search(line) is None
+
+
+def test_a_ticket_redacts_its_incomplete_reasons_too():
+    """TicketImpact.incomplete_reasons was copied as written (the only ticket text that was)."""
+    from app.contracts.readiness import SECRET
+    from tests.test_readiness_builder import BASE
+
+    p = _p("p")
+    sources = {**BASE, "p.sql": _proc("p", "UPDATE employees SET salary = salary * 1.1;")}
+    from tests.test_readiness_builder import analyse
+
+    parsed, graph, refs, report = analyse(sources)
+    import dataclasses
+    refs[p] = dataclasses.replace(refs[p], impact_complete=False, incomplete_reasons=(
+        *refs[p].incomplete_reasons, "dynamic SQL: EXECUTE IMMEDIATE 'ALTER USER hr IDENTIFIED BY tiger99'"))
+    (ticket,) = build_tickets_for(parsed, graph, refs, report, _outcomes(parsed, p, ["cb-02"]), {})
+    text = ticket.model_dump_json()
+    assert "tiger99" not in text and SECRET.search(text) is None
+    assert any("<redacted>" in r for r in ticket.impact.incomplete_reasons)
+
+
+def test_the_same_sql_in_a_member_and_in_the_package_initialisation_keeps_both():
+    """Deduplication drops the package body's copy of a member's write, never the initialisation
+    section's own write, even when the two statements are identical."""
+    pkg = ("CREATE OR REPLACE PACKAGE BODY audit_pkg AS\n"
+           "  PROCEDURE log_it IS\n"
+           "  BEGIN\n"
+           "    INSERT INTO audit_t (id, note) VALUES (1, 'x');\n"
+           "  END log_it;\n"
+           "BEGIN\n"
+           "  INSERT INTO audit_t (id, note) VALUES (1, 'x');\n"
+           "END audit_pkg;\n/\n")
+    (ticket,) = _tickets_for({"t.sql": TRIGGERED, "trg.sql": TRIGGER, "pkg.sql": pkg}, "trigger:legacy.trg_audit", {}, [])
+    fired = [(f.object_id, f.line) for f in ticket.impact.fired_by]
+    assert ("procedure:legacy.audit_pkg.log_it", 3) in fired
+    assert ("package:legacy.audit_pkg", 7) in fired                       # the initialisation write stays
+    assert len(fired) == 2
