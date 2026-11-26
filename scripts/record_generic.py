@@ -7,6 +7,11 @@ error, the next one gets a fresh session. Writes the recording only
 when every case gave the same result both times (sequence-fed columns aside, as in
 run_edge_cases.py --record) and none hit a harness error.
 
+ONLY EVER AGAINST A THROWAWAY ORACLE COPY, NEVER A PRODUCTION SOURCE DATABASE (decision 7). The
+recorder refuses to start unless the schema holds the marker table PV_DISPOSABLE_COPY, which only
+scripts/seed_oracle.py creates. It prints where it connected (host and service, no user or
+password) before it runs anything.
+
 From the repo root, after scripts/seed_oracle.py (Oracle running in Docker):
     python scripts/record_generic.py                         # samples/oracle -> reports/generic_corpus.json
     python scripts/record_generic.py path/to/sql -o reports/x.json
@@ -14,7 +19,8 @@ From the repo root, after scripts/seed_oracle.py (Oracle running in Docker):
 Connection from the environment, with run_repair.py's laptop defaults: ORACLE_DSN, ORACLE_USER,
 ORACLE_PASSWORD. Never printed or written. No PostgreSQL, no Gemini.
 
-Exit codes: 0 recorded; 1 not recorded (unstable or harness errors, listed); 2 nothing was run.
+Exit codes: 0 recorded; 1 not recorded (unstable or harness errors, listed); 2 nothing was run
+(including: not a throwaway copy).
 """
 
 from __future__ import annotations
@@ -37,6 +43,27 @@ from app.validation import edge_corpus, generic  # noqa: E402
 
 HOST_DEFAULTS = {"ORACLE_DSN": "localhost:1521/FREEPDB1", "ORACLE_USER": "legacy", "ORACLE_PASSWORD": "legacy"}
 ORACLE_CALL_TIMEOUT_MS = 30_000
+#: Created only by scripts/seed_oracle.py (its MARKER_TABLE); Oracle stores the name upper case.
+MARKER_TABLE = "PV_DISPOSABLE_COPY"
+
+
+def is_disposable_copy(cursor) -> bool:
+    """Whether the connected schema holds the throwaway-copy marker table (read-only check)."""
+    cursor.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t", t=MARKER_TABLE)
+    return cursor.fetchone()[0] > 0
+
+
+def where(dsn: str) -> str:
+    """The DSN's host and service only: anything before an '@' (a user or password) is dropped."""
+    return dsn.rsplit("@", 1)[-1]
+
+
+def refused_cases(cases, first, second, objects) -> list[str]:
+    """Cases whose two Oracle runs differ, leaving out the noise columns the run itself masks
+    (sequence values, the clock: generic.noise_columns), as the comparison does (F12)."""
+    from app.validation.triage import unstable_cases   # same check as run_edge_cases.py --record
+
+    return sorted(unstable_cases(cases, first, second, masked_columns=generic.noise_columns(objects)))
 
 
 PROBE_TIMEOUT_MS = 5_000
@@ -106,7 +133,13 @@ def main(argv: list[str] | None = None) -> int:
     except oracledb.Error as exc:
         print(f"Could not connect to Oracle ({type(exc).__name__}). Is the Oracle container running? Nothing was run.")
         return 2
+    print(f"Connected to {where(env('ORACLE_DSN'))}.")
     try:
+        if not is_disposable_copy(ora.cursor()):
+            print(f"REFUSED: this schema has no {MARKER_TABLE} table, so it is not known to be a throwaway "
+                  "copy. The recorder never runs against a real source database. Load a throwaway copy "
+                  "with scripts/seed_oracle.py first. Nothing was run.")
+            return 2
         data = generic.sample_data(ora.cursor(), generic.sample_columns(objects),
                                    templates=generic.templates_for(objects))
         ora.rollback()
@@ -163,9 +196,7 @@ def main(argv: list[str] | None = None) -> int:
             with contextlib.suppress(oracledb.Error):
                 ora.close()
 
-    from app.validation.triage import unstable_cases   # same check as run_edge_cases.py --record
-
-    unstable = sorted(unstable_cases(cases, first, second))
+    unstable = refused_cases(cases, first, second, objects)
     # a harness error, or an error from the driver (DPY-: timeouts, lost connections) rather than
     # from Oracle, is never recorded as Oracle's answer
     from app.validation.errors import is_harness_error   # the shared taxonomy, as the run uses
@@ -183,7 +214,8 @@ def main(argv: list[str] | None = None) -> int:
 
         by_case = {c.test_id: c for c in cases}
         for k in unstable:
-            print(f"  {k} inputs {by_case[k].inputs}: {same_oracle_result(by_case[k], first[k], second[k])[1][:300]}")
+            why = same_oracle_result(by_case[k], first[k], second[k], generic.noise_columns(objects))[1]
+            print(f"  {k} inputs {by_case[k].inputs}: {why[:300]}")
         for k in harness:
             print(f"  {k}: {first[k].error.message[:200]}")
         # both runs of every refused case, so the difference can be looked at (results only: no connection details)

@@ -52,6 +52,7 @@ DROPS = [
     "DROP TABLE payroll_runs CASCADE CONSTRAINTS PURGE",
     "DROP TABLE employees CASCADE CONSTRAINTS PURGE",
     "DROP TABLE departments CASCADE CONSTRAINTS PURGE",
+    "DROP TABLE pv_disposable_copy PURGE",
     "DROP SEQUENCE payroll_run_seq",
     "DROP SEQUENCE salary_audit_seq",
 ]
@@ -150,6 +151,23 @@ def drop_all(cur) -> None:
             pass  # object did not exist; fine on a fresh database
 
 
+#: The marker that says "this schema is a throwaway copy" (decision 7). Only this script creates
+#: it, so scripts/record_generic.py can check on the database side that it is not pointed at a
+#: real source database. A production schema never has it.
+MARKER_TABLE = "pv_disposable_copy"
+MARKER_DDL = (f"CREATE TABLE {MARKER_TABLE} (created_at DATE DEFAULT SYSDATE NOT NULL, "
+              "note VARCHAR2(200) NOT NULL)")
+MARKER_ROW = (f"INSERT INTO {MARKER_TABLE} (note) VALUES "
+              "('Throwaway copy loaded by scripts/seed_oracle.py. Never create this table in a real database.')")
+
+
+def mark_disposable(cur, conn) -> None:
+    cur.execute(MARKER_DDL)
+    cur.execute(MARKER_ROW)
+    conn.commit()
+    print(f"  ok        marker table {MARKER_TABLE} (this schema is a throwaway copy)")
+
+
 def seed(cur, conn) -> int:
     errors = 0
     for name, stmt, is_plsql in load_all():
@@ -210,6 +228,7 @@ def main() -> int:
             return 0
         print("Loading sample system...")
         problems = seed(cur, conn)
+        mark_disposable(cur, conn)
         summary(cur)
         if problems:
             print(f"\n{problems} compile problem(s). Fix them before running tests.")
