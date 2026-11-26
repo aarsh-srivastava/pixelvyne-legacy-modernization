@@ -56,3 +56,42 @@ class JobOut(BaseModel):
     error: str | None
     created_at: datetime
     updated_at: datetime
+
+
+class RunCreated(BaseModel):
+    run_id: uuid.UUID
+    job_id: uuid.UUID | None
+    status: str
+
+
+class RunInput(BaseModel):
+    """A file as it was frozen into the run (its content is not repeated here)."""
+
+    path: str
+    sha256: str
+    size_bytes: int
+
+
+class RunSummary(BaseModel):
+    """A run in a list: its lifecycle and, once completed, the headline numbers."""
+
+    id: uuid.UUID
+    project_id: uuid.UUID
+    status: Literal["queued", "running", "completed", "failed", "cancelled"]
+    created_at: datetime
+    started_at: datetime | None
+    finished_at: datetime | None
+    error: str | None
+    contract_version: str | None
+    summary: dict[str, Any] | None = None
+
+
+class RunOut(RunSummary):
+    """One run. ``result`` is the engine's MigrationRun (contract 0.8) exactly as it was produced:
+    the frontend renders it and never re-models it. ``stage`` and ``progress`` come from the job."""
+
+    job_id: uuid.UUID | None
+    stage: str | None = None
+    progress: int = 0
+    inputs: list[RunInput]
+    result: dict[str, Any] | None

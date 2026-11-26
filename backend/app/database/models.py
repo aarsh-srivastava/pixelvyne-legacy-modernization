@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -79,3 +79,43 @@ class Job(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+#: A run in one of these states is "active": at most one per project (a partial unique index).
+ACTIVE_RUN_STATES = ("queued", "running")
+RUN_STATES = ("queued", "running", "completed", "failed", "cancelled")
+
+
+class MigrationRunRecord(Base):
+    """One migration of a project: its frozen inputs and the engine's complete result.
+
+    Not the Celery task: ``job_id`` points at the ``jobs`` row that tracks the background
+    execution (whose id is the Celery task id). A run has its own id, its own inputs and its own
+    result, so a later upload, a retry or a second run never changes it.
+
+    ``status`` is the run's lifecycle (queued, running, completed, failed, cancelled), not the
+    migration's outcome: a completed run's outcome is ``result`` (the contract's MigrationRun
+    JSON, stored whole and unchanged, tagged with ``contract_version``).
+    """
+
+    __tablename__ = "migration_runs"
+    __table_args__ = (
+        Index("ix_migration_runs_project_id", "project_id"),
+        Index("uq_migration_runs_one_active", "project_id", unique=True,
+              postgresql_where=text("status IN ('queued', 'running')")),
+        CheckConstraint("status IN ('queued', 'running', 'completed', 'failed', 'cancelled')",
+                        name="ck_migration_runs_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    #: The files as they were when the run was started: [{path, sha256, size_bytes, content}].
+    inputs: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    contract_version: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

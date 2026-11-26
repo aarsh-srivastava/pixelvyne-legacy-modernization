@@ -7,6 +7,7 @@ from sqlalchemy import text
 
 from app import __version__
 from app.api.projects import router as projects_router
+from app.api.runs import router as runs_router
 from app.config import settings
 from app.database.session import engine
 from app.orchestration.router import router as jobs_router
@@ -26,6 +27,7 @@ app.add_middleware(
 )
 
 app.include_router(projects_router)
+app.include_router(runs_router)
 app.include_router(jobs_router)
 
 
