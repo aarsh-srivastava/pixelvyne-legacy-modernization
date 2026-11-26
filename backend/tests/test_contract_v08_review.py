@@ -260,7 +260,7 @@ def test_an_oracle_database_link_password_is_redacted():
     line = "CREATE DATABASE LINK hr_link CONNECT TO hr IDENTIFIED BY \"Pa ss\" USING 'hrdb'; -- IDENTIFIED BY tiger"
     assert redact(line) == "CREATE DATABASE LINK hr_link CONNECT TO hr <redacted> USING 'hrdb'; -- <redacted>"
     assert redact("salary = salary * 1.1") == "salary = salary * 1.1"            # ordinary code untouched
-    assert redact("v_password := p_new") == "v_password := p_new"                # a variable name is not a value
+    assert redact("v_password := p_new") == "v_password := <redacted>"          # a bare value: redacted (review of v5)
 
 
 def test_fixture_rows_never_appear_in_a_ticket():
@@ -316,13 +316,57 @@ def test_a_password_variable_given_a_literal_is_redacted(line):
     assert SECRET.search(line) and "abc123" not in redact(line)
 
 
-@pytest.mark.parametrize("line", ["v_password := p_new;", "connect_user(p_password => v_pw);",
-                                  "salary := salary * 1.1;", "UPDATE users SET password_hash = p_hash;"])
-def test_code_that_only_moves_a_password_variable_is_left_alone(line):
-    """No literal, so no credential: redacting it would hide ordinary code from the reviewer."""
+# --- Review of v5 (C1): a *password* name given a bare value ------------------------------------
+
+@pytest.mark.parametrize("line, expected", [
+    ("DB_PASSWORD = secret", "DB_PASSWORD = <redacted>"),                 # the reported gap
+    ("db_password: secret", "db_password: <redacted>"),
+    ("v_password := secret123;", "v_password := <redacted>;"),
+    ("connect_user(p_password => secret123);", "connect_user(p_password => <redacted>);"),
+    ("  DB_PASSWORD   =   s3cr3t!x , next", "  DB_PASSWORD   =   <redacted> , next"),
+    ("PASSWORD=Hunter2;", "PASSWORD=<redacted>;"),
+    ("v_password := p_new;", "v_password := <redacted>;"),                 # see below
+    ("UPDATE users SET password_hash = p_hash;", "UPDATE users SET password_hash = <redacted>;"),
+    ("v_password := 'abc123';", "v_password := <redacted>;"),
+    ('l_db_password = "abc 123"', "l_db_password = <redacted>"),
+    ("password := 'unterminated", "password := <redacted>"),
+])
+def test_every_value_given_to_a_password_name_is_redacted_and_the_name_kept(line, expected):
+    """A bare value cannot be told apart from a variable reference (secret123 and p_new look the
+    same), so the safe side is taken: every value given to a *password* name is a possible
+    credential. Only the value goes; the name and operator stay for the reviewer."""
+    from app.contracts.readiness import SECRET, redact
+
+    assert SECRET.search(line), line                    # MigrationRun's last line of defence sees it
+    assert redact(line) == expected
+    assert SECRET.search(redact(line)) is None          # and nothing it can see is left
+
+
+@pytest.mark.parametrize("line", ["salary := salary * 1.1;", "v_hash := p_hash;", "IF p_user = v_user THEN",
+                                  "-- check the password policy", "password_policy_check(p_user);",
+                                  "v_password := <redacted>;"])
+def test_code_without_a_value_for_a_password_name_is_left_alone(line):
+    """No *password* name being given a value: untouched, and redact() is idempotent."""
     from app.contracts.readiness import SECRET, redact
 
     assert redact(line) == line and SECRET.search(line) is None
+
+
+CORPUS = [
+    "DB_PASSWORD = secret", "db_password:secret", "x_password=>'q'", "PASSWORD := \"a b\"", "password : 1",
+    "connect('postgresql://u:p@h/db')", "oracle://scott:tiger@db", "ALTER USER hr IDENTIFIED BY tiger99;",
+    "CREATE DATABASE LINK l CONNECT TO hr IDENTIFIED BY \"Pa ss\" USING 'x';", "password:=x;password=>y",
+    "v_password:=p_new", "a_password = 'it''s'", "the password = ", "password =;", "p_password=>v_pw)",
+]
+
+
+@pytest.mark.parametrize("text", CORPUS)
+def test_redact_leaves_nothing_secret_can_see(text):
+    """SECRET and redact() stay in step: after redact() the run's own check never fires, so
+    credential-shaped customer text is blanked instead of crashing the run."""
+    from app.contracts.readiness import SECRET, redact
+
+    assert SECRET.search(redact(text)) is None, redact(text)
 
 
 def test_a_ticket_redacts_its_incomplete_reasons_too():

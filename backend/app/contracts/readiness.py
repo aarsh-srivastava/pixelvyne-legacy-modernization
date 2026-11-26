@@ -412,24 +412,35 @@ class RepairTicket(BaseModel):
 #: text that looks like a credential is blanked instead of crashing the run (review of 25 Nov).
 #: = and : as in a URL or a config line; := and => as PL/SQL writes an assignment and a named argument.
 _ASSIGN = r"\s*(?::=|=>|=|:)\s*"
+REDACTED = "<redacted>"
+#: Any name containing "password" (password, DB_PASSWORD, v_password, password_hash), then an
+#: assignment, then a value. Review of v5 (C1): only the bare word password took a bare value, so
+#: DB_PASSWORD = secret passed. A bare value cannot be told apart from a variable reference
+#: (v_password := secret123 and v_password := p_new look the same), so every value is treated as
+#: a possible credential: the safe side. Only the value is redacted; the name and the operator
+#: stay, so a reviewer still sees which variable was assigned (v_password := <redacted>).
+#: A bare value's first character is not = : or >, so := and => are never read as a one-character
+#: operator followed by a value.
+_PASSWORD_NAME = r"\b\w*password\w*" + _ASSIGN
+_BARE_START = r"[^\s;,)'\"=:>]"
 SECRET = re.compile(
     r"[a-z][a-z0-9+.-]*://[^\s/@]+@"                       # a URL with a user (and perhaps a password)
-    r"|\b\w*password\w*" + _ASSIGN + r"['\"]"            # any *password* name given a quoted literal
-    r"|\bpassword" + _ASSIGN + r"[^\s'\"]"                # password itself given a bare value
+    r"|" + _PASSWORD_NAME + r"(?!" + REDACTED + r")(?:['\"]|" + _BARE_START + r")"   # any *password* name given a value
     r"|\bidentified\s+by\s+\S",                         # Oracle: IDENTIFIED BY value
     re.IGNORECASE)
 
-#: The whole credential, not just its start: what redact() replaces. A *password* variable given
-#: another variable (v_password := p_new) is code, not a credential, and stays.
+#: The whole credential, not just its start: what redact() replaces (for a *password* name, its
+#: value only). Kept in step with SECRET: whatever SECRET finds, redact() removes
+#: (test_redact_leaves_nothing_secret_can_see).
 _CREDENTIAL = re.compile(
     r"[a-z][a-z0-9+.-]*://[^\s/@'\"]+@[^\s'\"]*"
-    r"|\b\w*password\w*" + _ASSIGN + r"(?:\"[^\"]*\"|'[^']*')"
-    r"|\bpassword" + _ASSIGN + r"[^\s;,)'\"]+"
+    r"|(?P<name>" + _PASSWORD_NAME + r")(?!" + REDACTED + r")(?:\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|" + _BARE_START + r"[^\s;,)'\"]*)"
     r"|\bidentified\s+by\s+(?:\"[^\"]*\"|'[^']*'|[^\s;,)]+)",
     re.IGNORECASE)
-REDACTED = "<redacted>"
 
 
 def redact(text: str | None) -> str | None:
     """``text`` with every credential-shaped part replaced by <redacted>; the rest stays."""
-    return _CREDENTIAL.sub(REDACTED, text) if text else text
+    if not text:
+        return text
+    return _CREDENTIAL.sub(lambda m: (m.group("name") or "") + REDACTED, text)
