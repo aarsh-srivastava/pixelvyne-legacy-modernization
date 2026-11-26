@@ -147,6 +147,46 @@ def date_values_from_data(dates: Iterable[dt.datetime], offsets: Iterable[int]) 
     return found
 
 
+def _anchored_type(obj: IRObject, name: str, columns: Mapping[str, Any]) -> str | None:
+    """The DDL type of a parameter declared ``table.column%TYPE`` (the parser keeps only the table)."""
+    match = re.search(rf"\b{re.escape(name)}\s+(?:IN\s+OUT\s+|IN\s+|OUT\s+)?(?:\w+\.)?(\w+)\.(\w+)\s*%\s*TYPE\b",
+                      obj.source_code, re.I)
+    if match is None:
+        return None
+    types = columns.get(match.group(1).lower())
+    return types.get(match.group(2).lower()) if isinstance(types, Mapping) else None
+
+
+def param_type(obj: IRObject, param, columns: Mapping[str, Any]) -> str:
+    """The type the generator uses for a parameter: its anchored column type for ``%TYPE``."""
+    return _anchored_type(obj, param.name, columns) or param.oracle_type
+
+
+def known_type(oracle_type: str) -> bool:
+    kind = oracle_type.strip().upper()
+    return bool(_NUMERIC.match(kind) or _TEXT.match(kind) or _DATE.match(kind))
+
+
+def coverage_gaps(objects: Iterable[IRObject], generated: Mapping[str, list[TestCase]],
+                  columns: Mapping[str, Any], minimum: int = 10) -> dict[str, str]:
+    """{object_id: why its generated cases fall short}: a parameter of a type the generator does
+    not know (tried with NULL only), or fewer than ``minimum`` cases for a routine (A6). Printed by
+    the recorder and the run, so a thin object is never silently counted as covered."""
+    gaps = {}
+    for obj in objects:
+        if obj.object_id not in generated or obj.type not in ROUTINES:
+            continue
+        unknown = [f"{p.name} ({param_type(obj, p, columns)})" for p in obj.params
+                   if p.mode is not ParamMode.OUT and not known_type(param_type(obj, p, columns))
+                   and p.name not in key_columns(obj, columns)]
+        count = len(generated[obj.object_id])
+        parts = ([f"parameter type not supported, tried with NULL only: {', '.join(unknown)}"] if unknown else [])
+        parts += [f"{count} case(s), fewer than {minimum}"] if count < minimum else []
+        if parts:
+            gaps[obj.object_id] = "; ".join(parts)
+    return gaps
+
+
 def key_values(existing: tuple[Any, ...], spread: int = KEY_SPREAD) -> list[Value]:
     """Existing keys spread over the sample (the first is the baseline), a missing key, NULL.
 
@@ -281,10 +321,11 @@ def cases_for_object(
     domains: dict[str, list[Value]] = {}
     for param in params:
         if param.name in keys:
-            domains[param.name] = key_values(data.of(*keys[param.name])) or type_values(param.oracle_type)
+            domains[param.name] = key_values(data.of(*keys[param.name])) or type_values(param_type(obj, param, columns))
         else:
-            domains[param.name] = type_values(param.oracle_type)
-            if _DATE.match(param.oracle_type.strip()):
+            kind = param_type(obj, param, columns)
+            domains[param.name] = type_values(kind)
+            if _DATE.match(kind.strip()):
                 domains[param.name] += date_values_from_data(data_dates, offsets)
     frozen = FROZEN_NOW if _CLOCK.search(masked) else None
     baseline = {name: values[0].value for name, values in domains.items()}
@@ -344,9 +385,47 @@ def generate(
     """{object_id: its generated cases}, objects in object_id order."""
     objects = list(objects)
     keys, details = table_keys(objects), column_details(objects)
-    return {o.object_id: cases_for_object(o, columns, data, seed=seed, per_object=per_object, table_keys=keys,
-                                          details=details)
-            for o in sorted(objects, key=lambda o: o.object_id) if o.type in GENERATED_TYPES}
+    generated = {o.object_id: cases_for_object(o, columns, data, seed=seed, per_object=per_object, table_keys=keys,
+                                               details=details)
+                 for o in sorted(objects, key=lambda o: o.object_id) if o.type in GENERATED_TYPES}
+    ids = [c.test_id for cases in generated.values() for c in cases]
+    twice = sorted({i for i in ids if ids.count(i) > 1})
+    if twice:   # an 8-hex digest clash: never let one case's recorded answer stand for another's
+        raise ValueError(f"generated test_ids collide: {', '.join(twice)}")
+    return generated
+
+
+def keys_in_use(objects: Iterable[IRObject], generated: Mapping[str, list[TestCase]], data: DataSample,
+                exists) -> dict[str, str]:
+    """{test_id: why}: cases whose 'missing' key or fixture-row key is in the database after all.
+
+    ``exists(table, column, value) -> bool`` asks the database the cases will run on. Such a case
+    would not test what it says (a missing key that exists), or its fixture INSERT would fail
+    with a duplicate key on both engines and the case would pass without running the object.
+    The recorder refuses to record while any exist; the run leaves them out, listed.
+    """
+    objects = list(objects)
+    by_id, columns, keys = {o.object_id: o for o in objects}, columns_of(objects), table_keys(objects)
+    found = {}
+    for object_id, cases in generated.items():
+        params = key_columns(by_id[object_id], columns)
+        for case in cases:
+            for name, (table, column) in params.items():
+                value = case.inputs.get(name)
+                if (case.generation.category == "missing_key" and value is not None
+                        and value not in data.of(table, column) and exists(table, column, value)):
+                    found[case.test_id] = f"the missing key {table}.{column} = {value} exists"
+            for table, rows in case.fixture_rows.items():
+                primary, unique = keys.get(table, ((), set()))
+                if len(primary) != 1 or unique:
+                    # the generator makes no rows for such tables; if one appears, fail closed
+                    found[case.test_id] = (f"a fixture row for {table}, whose key cannot be checked "
+                                           "(a composite or missing primary key, or other unique columns)")
+                    continue
+                for row in rows:
+                    if exists(table, primary[0], row[primary[0]]):
+                        found[case.test_id] = f"the fixture key {table}.{primary[0]} = {row[primary[0]]} exists"
+    return found
 
 
 def column_details(objects: Iterable[IRObject]) -> dict[str, dict[str, tuple[str, bool]]]:
@@ -476,17 +555,31 @@ def sample_data(cursor, pairs: Iterable[tuple[str, str]], rows: int = DATA_SAMPL
                 templates: Mapping[str, tuple[tuple[str, ...], list[str]]] | None = None) -> DataSample:
     """Read the sample from a DB-API cursor (Oracle when recording; the same SQL runs on PostgreSQL).
 
+    Each column's sample is its ``rows`` distinct values from BOTH ends: the lowest half and the
+    highest half, so the largest key and the newest date are always in it. The generator's
+    missing key (largest + 1000) and fixture keys (largest + 2000 on) build on the largest
+    value; a sample of only the lowest values made both land on real rows in any table with
+    more distinct keys than the sample (Aarsh's review, 24 Nov). ``keys_in_use`` checks it again.
+
     ``templates`` = {table: (its primary key, its columns in DDL order)}: the first row by primary
     key is read for each. Names come from the parsed DDL and are checked as identifiers before use.
     """
     from app.validation.table_diff import check_identifier
 
+    if int(rows) < 1:
+        raise ValueError(f"a data sample needs at least 1 value per column, not {rows}")
+    # the highest half first: with an odd count (rows=1 included) the largest value is never left out
+    high, low = (int(rows) + 1) // 2, int(rows) // 2
     values = {}
     for table, column in pairs:
         t, c = check_identifier(table), check_identifier(column)
-        cursor.execute(f"SELECT DISTINCT {c} FROM {t} WHERE {c} IS NOT NULL ORDER BY {c} "
-                       f"FETCH FIRST {int(rows)} ROWS ONLY")
-        values[f"{t.lower()}.{c.lower()}"] = tuple(plain(r[0]) for r in cursor.fetchall())
+        found: set[Any] = set()
+        for direction, count in (("ASC", low), ("DESC", high)):
+            if count:
+                cursor.execute(f"SELECT DISTINCT {c} FROM {t} WHERE {c} IS NOT NULL ORDER BY {c} {direction} "
+                               f"FETCH FIRST {count} ROWS ONLY")
+                found |= {plain(r[0]) for r in cursor.fetchall()}
+        values[f"{t.lower()}.{c.lower()}"] = tuple(sorted(found))
     found = {}
     for table, (primary, cols) in sorted((templates or {}).items()):
         names = [check_identifier(c) for c in cols]
@@ -506,9 +599,22 @@ def templates_for(objects: Iterable[IRObject]) -> dict[str, tuple[tuple[str, ...
     return {t: (keys[t][0], list(columns[t])) for t in template_tables(objects) if keys.get(t, ((),))[0]}
 
 
-_INSERT = re.compile(r"\bINSERT\s+INTO\s+(?:\w+\.)?(\w+)\s*\(([^)]*)\)\s*VALUES\s*\(", re.I)
+_INSERT = re.compile(r"\bINSERT\s+INTO\s+(?:\w+\.)?(\w+)\s*(?:\(([^)]*)\))?\s*(VALUES\s*\(|SELECT\b)", re.I)
 _UPDATE_SET = re.compile(r"\bUPDATE\s+(?:\w+\.)?(\w+)\s+SET\s+(.*?)(?:\bWHERE\b|;)", re.I | re.S)
+_NEW_ASSIGN = re.compile(r":\s*NEW\s*\.\s*(\w+)\s*:=\s*([^;]+);", re.I)
+_SELECT_INTO_NEW = re.compile(r"\bSELECT\s+(.*?)\s+INTO\s+((?::\s*NEW\s*\.\s*\w+\s*,?\s*)+)\s*FROM\b", re.I | re.S)
+_IDENTITY = re.compile(r"\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT(?:\s+ON\s+NULL)?)\s+AS\s+IDENTITY\b", re.I)
 _NOISE = re.compile(r"\.\s*NEXTVAL\b|\bNEXTVAL\s*\(|" + _CLOCK.pattern, re.I)
+
+
+_QUOTED_IDENTIFIER = re.compile(r'"([A-Za-z_][A-Za-z0-9_$#]*)"')
+
+
+def _code(obj: IRObject) -> str:
+    """The object's code for pattern matching: comments out, strings masked (``'x'``), and
+    quoted identifiers unquoted (``"LOGS"."ID"`` reads as ``LOGS.ID``). Names are compared in
+    lower case everywhere in the tool, so a mixed-case quoted name (``"Id"``) is one known limit."""
+    return _QUOTED_IDENTIFIER.sub(r"\1", mask_oracle(obj.source_code))
 
 
 def _split_top(text: str, start: int) -> list[str]:
@@ -530,38 +636,91 @@ def _split_top(text: str, start: int) -> list[str]:
     return items
 
 
+def _select_items(text: str) -> list[str]:
+    """The top-level comma-separated items of a SELECT list (up to its FROM, or the end)."""
+    return _split_top(text + ")", 0)
+
+
+def _table_columns(objects: list[IRObject]) -> dict[str, list[str]]:
+    from app.migration.prepared_target import oracle_tables
+
+    tables = oracle_tables([o.source_code for o in objects if o.type == ObjectType.TABLE])
+    return {name.lower(): [c.name.lower() for c in t.columns.values()] for name, t in tables.items()}
+
+
 def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
     """{table: columns whose values differ run to run}, from the upload itself (step B3).
 
-    A column is noise when the code writes it from a sequence (``seq.NEXTVAL``) or from the clock
-    (SYSDATE and the like): in an INSERT ... VALUES or an UPDATE ... SET of any object, or as
-    the column's DEFAULT in its CREATE TABLE. Sequences are not rolled back, and the clock moves;
-    the comparator leaves these columns out, as it does the golden tests' hand-written list.
+    A column is noise when the code fills it from a sequence (``seq.NEXTVAL``) or the clock
+    (SYSDATE and the like): in an INSERT (with or without a column list, ... VALUES or ...
+    SELECT), an UPDATE ... SET, a trigger's ``:NEW.col := ...`` or ``SELECT ... INTO :NEW.col``,
+    or the table's own DDL (a DEFAULT, an IDENTITY column). Sequences are not rolled back, and
+    the clock moves; the comparator leaves these columns out. Comments, strings, hints and
+    schema names are handled, and quoted names are unquoted.
+
+    Not supported (pattern matching, not a full Oracle parser): mixed-case quoted names (read
+    in lower case, as everywhere in the tool); the clock or a sequence reaching a column through
+    a variable (``v := SYSDATE; INSERT ... VALUES (v)``); MERGE; INSERT ALL; dynamic SQL. When
+    one of these makes a recording unstable, the recorder's two-pass check refuses it.
     """
     from app.migration.prepared_target import oracle_tables
 
     objects = list(objects)
+    table_columns = _table_columns(objects)
     found: dict[str, set[str]] = {}
+
+    def mark(table: str, column: str) -> None:
+        found.setdefault(table.lower(), set()).add(column.strip().lower())
+
     for obj in objects:
         if obj.type == ObjectType.TABLE:
             continue
-        code = mask_oracle(obj.source_code)
+        code = _code(obj)
         for match in _INSERT.finditer(code):
-            columns = [c.strip().lower() for c in match.group(2).split(",")]
-            values = _split_top(code, match.end())
+            table = match.group(1).lower()
+            columns = ([c.strip().lower() for c in match.group(2).split(",")] if match.group(2)
+                       else table_columns.get(table, []))
+            if match.group(3).upper().startswith("VALUES"):
+                values = _split_top(code, match.end())
+            else:
+                tail = code[match.end():]
+                stop = re.search(r"\bFROM\b|;", tail, re.I)
+                values = _select_items(tail[: stop.start() if stop else len(tail)])
             for column, value in zip(columns, values, strict=False):
                 if _NOISE.search(value):
-                    found.setdefault(match.group(1).lower(), set()).add(column)
+                    mark(table, column)
         for match in _UPDATE_SET.finditer(code):
             for assignment in _split_top(match.group(2) + ")", 0):
                 column, _, value = assignment.partition("=")
                 if value and _NOISE.search(value):
-                    found.setdefault(match.group(1).lower(), set()).add(column.strip().lower())
+                    mark(match.group(1), column)
+        if obj.type == ObjectType.TRIGGER and obj.trigger is not None:
+            from app.contracts.object_ids import parse_object_id
+
+            table = parse_object_id(obj.trigger.table).name
+            for column, value in _NEW_ASSIGN.findall(code):
+                if _NOISE.search(value):
+                    mark(table, column)
+            for items, targets in _SELECT_INTO_NEW.findall(code):
+                names = [t.split(".")[-1] for t in re.findall(r":\s*NEW\s*\.\s*\w+", targets, re.I)]
+                for column, value in zip(names, _select_items(items), strict=False):
+                    if _NOISE.search(value):
+                        mark(table, column)
     tables = oracle_tables([o.source_code for o in objects if o.type == ObjectType.TABLE])
     for name, table in tables.items():
         for column in table.columns.values():
             if column.default and _NOISE.search(column.default):
-                found.setdefault(name.lower(), set()).add(column.name.lower())
+                mark(name, column.name)
+    for obj in objects:   # IDENTITY columns, from each CREATE TABLE's column list
+        if obj.type != ObjectType.TABLE:
+            continue
+        code = _code(obj)
+        body = re.search(r"\bCREATE\s+TABLE\s+(?:\w+\.)?(\w+)\s*\(", code, re.I)
+        if body:
+            for definition in _split_top(code, body.end()):
+                words = definition.split()
+                if words and _IDENTITY.search(definition):
+                    mark(body.group(1), words[0])
     return {t: found[t] for t in sorted(found)}
 
 

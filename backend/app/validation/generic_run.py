@@ -46,12 +46,17 @@ class GeneratedReport:
     per_object: dict[str, dict] = field(default_factory=dict)   # object_id -> {cases, passed, differences}
     differences: list[Difference] = field(default_factory=list)
     skipped: dict[str, str] = field(default_factory=dict)         # object_id -> why not run
+    not_judged: dict[str, str] = field(default_factory=dict)      # test_id -> why it has no verdict
+    could_not_run: dict[str, str] = field(default_factory=dict)   # test_id -> the object error, to look at
+    coverage_gaps: dict[str, str] = field(default_factory=dict)   # object_id -> why its cases fall short
 
     def as_json(self) -> dict:
         from app.validation.edge_corpus import _encode
 
         return {"generator_version": self.generator_version, "cases": self.cases, "per_object": self.per_object,
-                "skipped": self.skipped, "advisory": True,
+                "skipped": self.skipped, "not_judged": self.not_judged, "could_not_run": self.could_not_run,
+                "coverage_gaps": self.coverage_gaps,
+                "advisory": True,
                 "differences": [{**d.__dict__, "inputs": _encode(d.inputs)} for d in self.differences]}
 
 
@@ -63,6 +68,7 @@ def run_generated(
     postgres_runner,
     run_oracle=None,
     run_postgres=None,
+    exists=None,
 ) -> GeneratedReport:
     """Generate from a sample of Oracle's data, run each case on both engines, class differences."""
     from app.validation import triage
@@ -81,37 +87,127 @@ def run_generated(
     report = GeneratedReport(generator_version=generic.GENERATOR_VERSION)
 
     ora = oracle_connect()
+    oracle_down: str | None = None   # set when a reconnect fails: the rest is not judged, the report still comes
+
+    def reconnect() -> None:
+        """A fresh session after any Oracle error (23 Nov: after ORA-01438, an ordinary error, the same
+        session hung). Two tries; if both fail, stop asking Oracle instead of aborting the report."""
+        nonlocal ora, oracle_down
+        with contextlib.suppress(Exception):
+            ora.close()
+        failure = None
+        for _attempt in range(2):
+            try:
+                ora = oracle_connect()
+                oracle_down = None   # a later try worked: an earlier try's failure must not stick (25 Nov)
+                return
+            except Exception as exc:  # noqa: BLE001 - reported, never raised: the run is advisory
+                failure = f"Oracle unreachable after a reconnect ({type(exc).__name__})"
+        oracle_down = failure   # set only when every try failed
+
     try:
         data = generic.sample_data(ora.cursor(), generic.sample_columns(objects),
                                    templates=generic.templates_for(objects))
         ora.rollback()
-        generated = generic.generate(objects, generic.columns_of(objects), data)
+        columns = generic.columns_of(objects)
+        generated = generic.generate(objects, columns, data)
+        report.coverage_gaps = generic.coverage_gaps(objects, generated, columns)
+        report.not_judged.update(generic.keys_in_use(objects, generated, data, exists or _exists(ora)))
+        ora.rollback()
         for object_id, cases in generated.items():
             status = statuses.get(object_id)
             if status not in RUN_STATUSES:
                 report.skipped[object_id] = f"not run: {status.value if status else 'not in the run'}"
                 continue
             found: list[Difference] = []
+            judged = 0
             for case in cases:
+                if case.test_id in report.not_judged:
+                    continue
+                if oracle_down:
+                    report.not_judged[case.test_id] = oracle_down
+                    continue
                 obj = by_id[object_id]
-                source = _guarded("oracle", run_oracle, ora, obj, case, tables, by_id)
-                if source.error:
-                    with contextlib.suppress(Exception):
-                        ora.close()
-                    ora = oracle_connect()
+                source = None
+                for _try in range(2):   # a lost session or a driver error: once more, on a fresh session
+                    source = _guarded("oracle", run_oracle, ora, obj, case, tables, by_id)
+                    if source.error:
+                        reconnect()
+                    if no_answer(source, "oracle") != "session" or oracle_down:
+                        break
+                kind = no_answer(source, "oracle")
+                if kind == "session":
+                    report.not_judged[case.test_id] = oracle_down or f"Oracle did not answer: {source.error.code}"
+                    continue
+                if kind == "object":
+                    report.could_not_run[case.test_id] = f"Oracle could not run it: {source.error.message[:200]}"
+                    continue
                 target = _guarded("postgres", run_postgres, postgres_runner, obj, case, tables, by_id)
+                kind = no_answer(target, "postgres")
+                if kind:
+                    with contextlib.suppress(Exception):
+                        postgres_runner.rollback()
+                    if kind == "session":   # the target connection failed (08xxx, 57P01): no verdict
+                        report.not_judged[case.test_id] = f"PostgreSQL did not answer: {target.error.code}"
+                    else:                   # the converted object is missing or invalid on the target
+                        report.could_not_run[case.test_id] = f"PostgreSQL could not run it: {target.error.message[:200]}"
+                    continue
+                judged += 1
                 difference = _judge(case, source, target, obj, noise, routing, compare, triage)
                 if difference:
                     found.append(difference)
-            postgres_runner.rollback()
-            report.cases += len(cases)
+            with contextlib.suppress(Exception):
+                postgres_runner.rollback()
+            report.cases += judged
             report.differences += found
-            report.per_object[object_id] = {"cases": len(cases), "passed": len(cases) - len(found),
-                                            "differences": len(found)}
+            could_not = sum(c.test_id in report.could_not_run for c in cases)
+            report.per_object[object_id] = {"cases": judged, "passed": judged - len(found),
+                                            "differences": len(found), "could_not_run": could_not,
+                                            "not_judged": len(cases) - judged - could_not}
     finally:
         with contextlib.suppress(Exception):
             ora.close()
     return report
+
+
+#: Errors that mean the session or connection is gone, not that the object answered. Everything here
+#: is also a harness error in the shared taxonomy (errors.py); a retry on a fresh session may help.
+ORACLE_SESSION_LOST = frozenset({"ORA-03113", "ORA-03114", "ORA-03135",   # end of channel, not connected, lost contact
+                                 "ORA-00028", "ORA-01012", "ORA-02396"})  # session killed, not logged on, idle time-out
+
+
+def no_answer(result: ExecutionResult, engine: str) -> str | None:
+    """Why a result is not an answer to judge: ``"session"``, ``"object"`` or None (an answer).
+
+    * session: the harness crashed, the driver failed (python-oracledb DPY-: time-outs, closed or
+      broken connections) or the session is gone (ORACLE_SESSION_LOST; PostgreSQL 08xxx, 57P01).
+      Retried once on a fresh session, then "not judged".
+    * object: the shared taxonomy's other harness errors, the object missing or invalid (ORA-00942,
+      ORA-04063, ORA-06550, PLS-00201 ...; PostgreSQL 42883, 42P01 ...). Not retried, and never
+      dropped: listed as "could not run" with the message, because it can be a real problem with
+      the uploaded or the converted object.
+    """
+    from app.validation.errors import is_harness_error
+
+    if not is_harness_error(engine, result.error):
+        return None
+    code = (result.error.code or "").upper()
+    if code in ("", "HARNESS") or code.startswith("DPY-") or code in ORACLE_SESSION_LOST:
+        return "session"
+    if engine == "postgres" and (code.startswith("08") or code == "57P01"):
+        return "session"
+    return "object"
+
+
+def _exists(ora):
+    from app.validation.table_diff import check_identifier
+
+    def exists(table: str, column: str, value) -> bool:
+        cur = ora.cursor()
+        cur.execute(f"SELECT 1 FROM {check_identifier(table)} WHERE {check_identifier(column)} = :v "
+                    "FETCH FIRST 1 ROWS ONLY", v=value)
+        return cur.fetchone() is not None
+    return exists
 
 
 def _judge(case: TestCase, source: ExecutionResult, target: ExecutionResult, obj: IRObject, noise, routing,
@@ -126,12 +222,21 @@ def _judge(case: TestCase, source: ExecutionResult, target: ExecutionResult, obj
 
 def summary_lines(report: GeneratedReport, names: dict[str, str]) -> Iterable[str]:
     """What migrate.py prints: one line per object, then the differences by class."""
-    yield (f"Generated tests (M2 draft, advisory: statuses above are unchanged): {report.cases} case(s), "
-           f"{len(report.differences)} difference(s) from Oracle.")
+    yield (f"Generated tests (M2 draft, advisory: statuses above are unchanged): {report.cases} case(s) judged, "
+           f"{len(report.differences)} difference(s) from Oracle, {len(report.not_judged)} not judged, "
+           f"{len(report.could_not_run)} could not run.")
     for object_id, counts in sorted(report.per_object.items()):
-        yield f"  {names.get(object_id, object_id):22} {counts['cases']:>4} cases, {counts['differences']} differ"
+        extra = (f", {counts['not_judged']} not judged" if counts.get("not_judged") else "") + (
+            f", {counts['could_not_run']} could not run" if counts.get("could_not_run") else "")
+        yield f"  {names.get(object_id, object_id):22} {counts['cases']:>4} cases, {counts['differences']} differ{extra}"
     for object_id, why in sorted(report.skipped.items()):
         yield f"  {names.get(object_id, object_id):22} {why}"
+    for test_id, why in sorted(report.not_judged.items()):
+        yield f"  not judged: {test_id}: {why}"
+    for test_id, why in sorted(report.could_not_run.items()):
+        yield f"  COULD NOT RUN (look at the object): {test_id}: {why}"
+    for object_id, why in sorted(report.coverage_gaps.items()):
+        yield f"  coverage gap: {names.get(object_id, object_id)}: {why}"
     classes = Counter((d.failure_class, d.in_contract) for d in report.differences)
     for (cls, in_contract), n in sorted(classes.items()):
         yield f"  {n} x {cls}{'' if in_contract else ' (out of contract)'}"

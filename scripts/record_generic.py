@@ -40,12 +40,15 @@ ORACLE_CALL_TIMEOUT_MS = 30_000
 
 
 PROBE_TIMEOUT_MS = 5_000
+#: The error after which a repeat in the same session hung on 23 Nov (DPY-4024). The probe runs
+#: only for a case ending in it; any other error says nothing about that hang.
+PROBE_CODE = "ORA-01438"
 
 
 def probe(conn, obj, case, tables, by_id) -> None:
-    """Environment check, printed only: run the first case that ended in an Oracle error again in
-    the same session, with a short timeout. On 23 Nov this repeat hung (DPY-4024) after
-    ORA-01438 in apply_raise, while a fresh session answered; this shows whether it still does."""
+    """Environment check, printed only: run the first case that ended in PROBE_CODE again in the
+    same session, with a short timeout. On 23 Nov this repeat hung (DPY-4024) after ORA-01438
+    in apply_raise, while a fresh session answered; this shows whether it still does."""
     from app.validation.harness import _guarded
     from app.validation.oracle_runner import run_oracle
 
@@ -84,6 +87,15 @@ def main(argv: list[str] | None = None) -> int:
     def env(name: str) -> str:
         return os.getenv(name, HOST_DEFAULTS[name])
 
+    def reconnect():
+        """A fresh session, two tries; None when Oracle cannot be reached (nothing is recorded)."""
+        for _attempt in range(2):
+            try:
+                return connect()
+            except oracledb.Error:
+                continue
+        return None
+
     def connect():
         conn = oracledb.connect(user=env("ORACLE_USER"), password=env("ORACLE_PASSWORD"), dsn=env("ORACLE_DSN"))
         conn.call_timeout = ORACLE_CALL_TIMEOUT_MS
@@ -101,6 +113,24 @@ def main(argv: list[str] | None = None) -> int:
         generated = generic.generate(objects, columns, data, seed=args.seed, per_object=args.per_object)
         cases = generic.all_cases(generated)
         version = ora.version
+
+        def exists(table: str, column: str, value) -> bool:
+            from app.validation.table_diff import check_identifier
+
+            cur = ora.cursor()
+            cur.execute(f"SELECT 1 FROM {check_identifier(table)} WHERE {check_identifier(column)} = :v "
+                        "FETCH FIRST 1 ROWS ONLY", v=value)
+            return cur.fetchone() is not None
+
+        clash = generic.keys_in_use(objects, generated, data, exists)
+        ora.rollback()
+        if clash:
+            print("NOT recorded: these cases would not test what they say:")
+            for test_id, why in sorted(clash.items()):
+                print(f"  {test_id}: {why}")
+            return 1
+        for object_id, why in sorted(generic.coverage_gaps(objects, generated, columns).items()):
+            print(f"  Coverage gap: {object_id}: {why}")
         print(f"Oracle {version}, python-oracledb {oracledb.__version__} "
               f"({'thin' if ora.thin else 'thick'} mode): {len(cases)} generated case(s) for {len(generated)} object(s).")
         results: list[dict] = [{}, {}]
@@ -112,26 +142,35 @@ def main(argv: list[str] | None = None) -> int:
             for n, case in enumerate(cases, 1):
                 obj = by_id[case.object_id]
                 found[case.test_id] = result = _guarded("oracle", run_oracle, ora, obj, case, tables, by_id)
-                if result.error and not probed and result.error.code.startswith("ORA-"):
+                if result.error and not probed and result.error.code == PROBE_CODE:
                     probed = True
                     probe(ora, obj, case, tables, by_id)
                 if result.error:
                     with contextlib.suppress(oracledb.Error):
                         ora.close()
-                    ora = connect()
+                    ora = reconnect()
+                    if ora is None:
+                        print(f"\nNOT recorded: Oracle could not be reached again after case {case.test_id} "
+                              f"(pass {pass_no}). Is the Oracle container still running?")
+                        return 1
                 if n % 40 == 0:
                     print(f"  pass {pass_no}: {n}/{len(cases)}", flush=True)
         first, second = results
+        if not probed:
+            print(f"  Probe: no case ended in {PROBE_CODE}; the session hang was not checked.")
     finally:
-        ora.close()
+        if ora is not None:
+            with contextlib.suppress(oracledb.Error):
+                ora.close()
 
     from app.validation.triage import unstable_cases   # same check as run_edge_cases.py --record
 
     unstable = sorted(unstable_cases(cases, first, second))
     # a harness error, or an error from the driver (DPY-: timeouts, lost connections) rather than
     # from Oracle, is never recorded as Oracle's answer
-    harness = sorted({k for run in (first, second) for k, r in run.items()
-                      if r.error and (r.error.code == "HARNESS" or r.error.code.startswith("DPY-"))})
+    from app.validation.errors import is_harness_error   # the shared taxonomy, as the run uses
+
+    harness = sorted({k for run in (first, second) for k, r in run.items() if is_harness_error("oracle", r.error)})
     per_object = Counter(by_id[c.object_id].name for c in cases)
     errors = Counter(by_id[c.object_id].name for c in cases if first[c.test_id].error)
     print(f"\n{'object':22} {'cases':>5} {'Oracle errors':>14}")

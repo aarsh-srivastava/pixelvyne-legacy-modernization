@@ -532,6 +532,12 @@ def test_db_m2_2_each_careless_conversion_fails_a_generated_case_against_oracle(
 
 # --- 4. migrate.py --with-generated: advisory, after the run ---------------------------------------
 
+def _pg_exists(conn):
+    def exists(table, column, value):
+        return conn.execute(f"SELECT 1 FROM {table} WHERE {column} = %s", (value,)).fetchone() is not None
+    return exists
+
+
 class _OracleStandIn:
     """Oracle for run_generated: data sampled from the target (seeded like Oracle), answers replayed."""
 
@@ -561,7 +567,9 @@ def test_db_generated_tests_in_a_run_report_exactly_the_known_differences(target
     statuses[CALC_BONUS] = ObjectStatus.NEEDS_HUMAN            # not run: its conversion did not stand up
     _OracleStandIn.opened = 0
     report = run_generated(OBJECTS, statuses, oracle_connect=lambda: _OracleStandIn(runner), postgres_runner=runner,
-                           run_oracle=lambda conn, obj, case, tables, objs: recording.results[case.test_id])
+                           run_oracle=lambda conn, obj, case, tables, objs: recording.results[case.test_id],
+                           exists=_pg_exists(runner))
+    assert report.not_judged == {} and report.coverage_gaps == {}
     expected = {k: v[0] for k, v in KNOWN_DIFFERENCES.items() if not k.startswith("m2-calc_bonus")}
     assert {d.test_id: d.failure_class for d in report.differences} == expected
     assert report.skipped == {CALC_BONUS: "not run: needs_human"}
