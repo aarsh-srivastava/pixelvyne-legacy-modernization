@@ -258,7 +258,8 @@ def test_an_oracle_database_link_password_is_redacted():
     from app.contracts.readiness import redact
 
     line = "CREATE DATABASE LINK hr_link CONNECT TO hr IDENTIFIED BY \"Pa ss\" USING 'hrdb'; -- IDENTIFIED BY tiger"
-    assert redact(line) == "CREATE DATABASE LINK hr_link CONNECT TO hr <redacted> USING 'hrdb'; -- <redacted>"
+    assert redact(line) == ("CREATE DATABASE LINK hr_link CONNECT TO hr IDENTIFIED BY <redacted> USING 'hrdb'; "
+                            "-- IDENTIFIED BY <redacted>")   # since v6 the keyword stays, only the password goes
     assert redact("salary = salary * 1.1") == "salary = salary * 1.1"            # ordinary code untouched
     assert redact("v_password := p_new") == "v_password := <redacted>"          # a bare value: redacted (review of v5)
 
@@ -352,11 +353,45 @@ def test_code_without_a_value_for_a_password_name_is_left_alone(line):
     assert redact(line) == line and SECRET.search(line) is None
 
 
+# --- Review of v6: comments, Oracle string forms, doubled quotes, bind variables -----------------
+
+@pytest.mark.parametrize("line, expected", [
+    ("DB_PASSWORD := /* note */ 'secret'", "DB_PASSWORD := /* note */ <redacted>"),
+    ("v_password := -- note\n 'secret';", "v_password := -- note\n <redacted>;"),
+    ("v_password :=/*a*//*b*/secret9;", "v_password :=/*a*//*b*/<redacted>;"),
+    ("v_password := N'secret';", "v_password := <redacted>;"),                  # national-character string
+    ("v_password := n'secret';", "v_password := <redacted>;"),
+    ("v_password := q'[sec ret]';", "v_password := <redacted>;"),               # q-quote, bracket delimiters
+    ("v_password := Q'{s}e}';", "v_password := <redacted>;"),                  # value is s}e: ends at the first }'
+    ("v_password := q'!it's!';", "v_password := <redacted>;"),                  # q-quote, same-character delimiter
+    ("v_password := NQ'<a b>';", "v_password := <redacted>;"),
+    ("v_password := 'it''s secret';", "v_password := <redacted>;"),            # doubled quote inside
+    ('l_password := "a""b c";', "l_password := <redacted>;"),
+    ("v_password := :pw;", "v_password := <redacted>;"),                        # bind variable
+    ("connect(p_password => :new_password)", "connect(p_password => <redacted>)"),
+    ("ALTER USER hr IDENTIFIED BY /* c */ \"Pw d\";", "ALTER USER hr IDENTIFIED BY /* c */ <redacted>;"),
+    ("ALTER USER hr IDENTIFIED BY q'[x y]';", "ALTER USER hr IDENTIFIED BY <redacted>;"),
+    ("password := q'[never closed", "password := <redacted>"),                 # unterminated: to the end
+])
+def test_every_oracle_way_of_writing_the_value_is_redacted(line, expected):
+    """Whatever sits between the operator and the value (spaces, comments) is kept, and the whole
+    value goes, in every form Oracle writes one. Afterwards SECRET finds nothing and a second pass
+    changes nothing."""
+    from app.contracts.readiness import SECRET, redact
+
+    assert SECRET.search(line), line
+    assert redact(line) == expected
+    assert SECRET.search(redact(line)) is None
+    assert redact(redact(line)) == redact(line)
+
+
 CORPUS = [
     "DB_PASSWORD = secret", "db_password:secret", "x_password=>'q'", "PASSWORD := \"a b\"", "password : 1",
     "connect('postgresql://u:p@h/db')", "oracle://scott:tiger@db", "ALTER USER hr IDENTIFIED BY tiger99;",
     "CREATE DATABASE LINK l CONNECT TO hr IDENTIFIED BY \"Pa ss\" USING 'x';", "password:=x;password=>y",
     "v_password:=p_new", "a_password = 'it''s'", "the password = ", "password =;", "p_password=>v_pw)",
+    "pw_password := /* x */ -- y\n N'z'", "x_password => q'(a)b)'", "password := /* unterminated",
+    "IDENTIFIED BY -- c\n :p", "y_password := \"\"\"\"",
 ]
 
 

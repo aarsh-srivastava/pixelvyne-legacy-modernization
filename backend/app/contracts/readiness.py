@@ -423,10 +423,22 @@ REDACTED = "<redacted>"
 #: operator followed by a value.
 _PASSWORD_NAME = r"\b\w*password\w*" + _ASSIGN
 _BARE_START = r"[^\s;,)'\"=:>]"
+#: Review of v6: what may sit between the operator and the value (spaces, /* block */ and
+#: -- line comments), so DB_PASSWORD := /* note */ 'secret' is not cut at the comment.
+_GAP = r"(?>(?:\s|/\*[\s\S]*?(?:\*/|$)|--[^\n]*(?:\n|$))*)"   # atomic: never gives a comment back as a "value"
+#: A whole value, every form Oracle writes: '...' with '' doubled inside, N'...', q'[...]' (and
+#: the {} <> () and same-character delimiters), "...", a bind variable (:pw), or a bare token.
+#: An unterminated quote runs to the end of the text, so nothing after it can leak.
+_VALUE = (r"(?:[nN]?[qQ]'(?:\[[\s\S]*?\]'|\{[\s\S]*?\}'|<[\s\S]*?>'|\([\s\S]*?\)'"
+          r"|(?P<qd>[^\s\[{<(])[\s\S]*?(?P=qd)'|[\s\S]*)"
+          r"|[nN]?'(?:[^']|'')*(?:'|$)"
+          r"|\"(?:[^\"]|\"\")*(?:\"|$)"
+          r"|:\w+"
+          r"|" + _BARE_START + r"[^\s;,)'\"]*)")
 SECRET = re.compile(
     r"[a-z][a-z0-9+.-]*://[^\s/@]+@"                       # a URL with a user (and perhaps a password)
-    r"|" + _PASSWORD_NAME + r"(?!" + REDACTED + r")(?:['\"]|" + _BARE_START + r")"   # any *password* name given a value
-    r"|\bidentified\s+by\s+\S",                         # Oracle: IDENTIFIED BY value
+    r"|" + _PASSWORD_NAME + _GAP + r"(?!" + REDACTED + r")(?:['\"]|:\w|" + _BARE_START + r")"   # any *password* name given a value
+    r"|\bidentified\s+by\s+" + _GAP + r"(?!" + REDACTED + r")\S",                 # Oracle: IDENTIFIED BY value
     re.IGNORECASE)
 
 #: The whole credential, not just its start: what redact() replaces (for a *password* name, its
@@ -434,8 +446,8 @@ SECRET = re.compile(
 #: (test_redact_leaves_nothing_secret_can_see).
 _CREDENTIAL = re.compile(
     r"[a-z][a-z0-9+.-]*://[^\s/@'\"]+@[^\s'\"]*"
-    r"|(?P<name>" + _PASSWORD_NAME + r")(?!" + REDACTED + r")(?:\"[^\"]*(?:\"|$)|'[^']*(?:'|$)|" + _BARE_START + r"[^\s;,)'\"]*)"
-    r"|\bidentified\s+by\s+(?:\"[^\"]*\"|'[^']*'|[^\s;,)]+)",
+    r"|(?P<name>" + _PASSWORD_NAME + _GAP + r")(?!" + REDACTED + r")" + _VALUE
+    + r"|(?P<idby>\bidentified\s+by\s+" + _GAP + r")(?!" + REDACTED + r")" + _VALUE.replace("qd", "qd2"),
     re.IGNORECASE)
 
 
@@ -443,4 +455,4 @@ def redact(text: str | None) -> str | None:
     """``text`` with every credential-shaped part replaced by <redacted>; the rest stays."""
     if not text:
         return text
-    return _CREDENTIAL.sub(lambda m: (m.group("name") or "") + REDACTED, text)
+    return _CREDENTIAL.sub(lambda m: (m.group("name") or m.group("idby") or "") + REDACTED, text)
