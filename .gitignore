@@ -29,3 +29,10 @@ backend/work/
 
 # Generated migration reports (evidence of a run, not source)
 reports/
+
+# local service data
+dump.rdb
+
+# deployment secrets (deploy/env.prod.example is the template)
+deploy/env.prod
+deploy/backups/

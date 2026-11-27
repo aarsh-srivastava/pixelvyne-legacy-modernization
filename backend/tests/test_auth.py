@@ -191,3 +191,9 @@ def test_the_first_admin_is_created_from_the_command_line(app_db, monkeypatch, c
         user = db.query(User).filter_by(email="first@example.com").one()
         assert user.role == "admin" and auth.verify_password(PASSWORD, user.password_hash)
         assert db.query(AuditEvent).filter_by(action="user_created_from_cli").count() == 1
+
+
+def test_the_cookie_is_secure_when_told_even_in_development_mode(api, app_db, on, monkeypatch):
+    monkeypatch.setattr(settings, "COOKIE_SECURE", True)
+    response = _login(api, _user(app_db, "viewer"))
+    assert "Secure" in response.headers["set-cookie"]

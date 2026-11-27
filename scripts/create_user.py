@@ -15,7 +15,8 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-sys.path.insert(0, str(ROOT / "backend"))
+sys.path.insert(0, str(ROOT / "backend"))   # a checkout
+sys.path.insert(0, str(ROOT))                # the hosted image, where the backend is /code
 
 from sqlalchemy import select, update  # noqa: E402
 

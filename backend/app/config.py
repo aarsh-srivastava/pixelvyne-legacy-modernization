@@ -59,6 +59,9 @@ class Settings(BaseSettings):
     LOG_FORMAT: Literal["json", "text"] | None = None
     ALERT_WEBHOOK_URL: str = ""
     SESSION_HOURS: int = Field(default=12, ge=1, le=168)
+    # The session cookie's Secure flag. Unset: on except in development; a hosted demo (development
+    # mode behind HTTPS, deploy/) sets it true.
+    COOKIE_SECURE: bool | None = None
 
     @property
     def auth_enabled(self) -> bool:

@@ -121,7 +121,8 @@ def sign_in(db: Session, email: str, password: str) -> tuple[User, str] | None:
 
 def set_cookie(response: Response, token: str) -> None:
     response.set_cookie(COOKIE, token, max_age=settings.SESSION_HOURS * 3600, httponly=True, samesite="strict",
-                        secure=settings.PV_ENV != "development", path="/api")
+                        secure=settings.COOKIE_SECURE if settings.COOKIE_SECURE is not None
+                        else settings.PV_ENV != "development", path="/api")
 
 
 def clear_cookie(response: Response) -> None:

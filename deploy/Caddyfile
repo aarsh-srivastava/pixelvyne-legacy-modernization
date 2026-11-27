@@ -1,0 +1,43 @@
+# PV_DOMAIN: the host name people open (e.g. pixelvyne.example.com). Caddy gets and renews its
+# certificate automatically; for a test on a machine without a public name, use PV_DOMAIN=localhost
+# (a local certificate) or :80 (plain HTTP: then also set COOKIE_SECURE=false, development only).
+{$PV_DOMAIN} {
+	encode gzip zstd
+
+	header {
+		Strict-Transport-Security "max-age=31536000; includeSubDomains"
+		X-Content-Type-Options "nosniff"
+		X-Frame-Options "DENY"
+		Referrer-Policy "same-origin"
+		Content-Security-Policy "default-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+		-Server
+	}
+
+	# Uploads: the API refuses anything over MAX_UPLOAD_MB itself; this only bounds the request.
+	request_body {
+		max_size 30MB
+	}
+
+	handle /api/* {
+		reverse_proxy api:8000
+	}
+
+	# The API's interactive docs are not exposed on the public host.
+	handle /docs* {
+		respond 404
+	}
+	handle /openapi.json {
+		respond 404
+	}
+
+	handle {
+		root * /srv
+		try_files {path} /index.html
+		file_server
+	}
+
+	log {
+		output stdout
+		format json
+	}
+}
