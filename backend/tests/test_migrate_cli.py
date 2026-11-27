@@ -74,7 +74,8 @@ def test_only_the_procedures_lists_what_is_missing_and_converts_nothing(cli, tmp
     assert "Readiness: 0 object(s) can proceed, 3 cannot." in out
     assert "STOPPED  procedure:legacy.calc_bonus  (blocked by unresolved:legacy.employees" in out
     assert out.index("STOPPED") < out.index("Wrote")
-    assert not (tmp_path / "out" / "migration_report.html").exists()   # nothing was converted, so no repair runs
+    report = (tmp_path / "out" / "migration_report.html").read_text(encoding="utf-8")   # nothing converted: still a report
+    assert "No object was converted" in report and "<h2>Readiness</h2>" in report
 
 
 def test_unusable_input_runs_nothing(cli, tmp_path, capsys):

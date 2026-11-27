@@ -104,9 +104,5 @@ def download_report(run_id: uuid.UUID, format: Literal["html", "json"] = "html",
         return Response(json.dumps(run.result, indent=2), media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{name}.json"'})
     html = runs.report_html(run.result)
-    if html is None:
-        raise HTTPException(status.HTTP_404_NOT_FOUND,
-                            "No object was converted in this run, so there is no HTML report; "
-                            "download the JSON instead (format=json).")
     return Response(html, media_type="text/html",
                     headers={"Content-Disposition": f'attachment; filename="{name}.html"'})

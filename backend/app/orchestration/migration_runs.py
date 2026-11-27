@@ -146,6 +146,10 @@ def _finish(db: Session, run: MigrationRunRecord, *, status: str, error: str | N
         if status == "completed":
             fields["progress"] = 100
         update_job(run.job_id, **fields)
+    if status == "failed":
+        from app.observability import alert
+
+        alert("run failed", error or "no reason recorded", run=run.id, project=run.project_id)
 
 
 class JobProgress:
@@ -219,15 +223,12 @@ def summary(result: dict[str, Any] | None) -> dict[str, Any] | None:
             "problems": len(result.get("problems", []))}
 
 
-def report_html(result: dict[str, Any]) -> str | None:
-    """The HTML migration report (migration_report.py) for a stored run, or None when no object was
-    converted (the report renders repair runs; the readiness and ticket sections come later)."""
-    from app.reporting.migration_report import render_report
+def report_html(result: dict[str, Any]) -> str:
+    """The HTML report for a stored run: the evidence per converted object, every object's
+    outcome, the readiness report and the repair tickets (migration_report.render_run_report)."""
+    from app.reporting.migration_report import render_run_report
     from app.validation.golden_tests import GOLDEN_TESTS
 
     run = MigrationRun.model_validate(result)
-    repairs = [o.repair for o in run.objects if o.repair]
-    if not repairs:
-        return None
     descriptions = {c.test_id: c.description for cases in GOLDEN_TESTS.values() for c in cases}
-    return render_report(repairs, descriptions=descriptions)
+    return render_run_report(run, descriptions=descriptions)

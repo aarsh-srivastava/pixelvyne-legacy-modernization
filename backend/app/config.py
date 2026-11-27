@@ -53,6 +53,11 @@ class Settings(BaseSettings):
     # Logins (app/security/auth.py). Unset: on everywhere except PV_ENV=development, where the
     # local demo runs without them. Turning them off is refused outside development (fail closed).
     AUTH_ENABLED: bool | None = None
+
+    # Logs and alerts (app/observability.py). LOG_FORMAT unset: text in development, JSON elsewhere.
+    # ALERT_WEBHOOK_URL: an incoming-webhook URL (Slack, Teams, Google Chat); empty = log only.
+    LOG_FORMAT: Literal["json", "text"] | None = None
+    ALERT_WEBHOOK_URL: str = ""
     SESSION_HOURS: int = Field(default=12, ge=1, le=168)
 
     @property

@@ -77,6 +77,10 @@ def _finish(db: Session, fix: FixVerificationRecord, **fields: Any) -> None:
     fix.code = None                         # only the redacted copy is kept
     fix.finished_at = datetime.now(timezone.utc)
     db.commit()
+    if fix.status == "failed":
+        from app.observability import alert
+
+        alert("fix check failed", fix.error or "no reason recorded", fix=fix.id, run=fix.run_id)
     if fix.job_id:
         update_job(fix.job_id, status="succeeded" if fix.status == "done" else "failed",
                    stage="done" if fix.status == "done" else "stopped", error=fix.error,

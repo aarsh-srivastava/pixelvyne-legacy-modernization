@@ -156,17 +156,15 @@ def exit_status(run: MigrationRun) -> tuple[int, str]:
 
 
 def write_outputs(run: MigrationRun, out_dir: Path) -> list[Path]:
-    from app.reporting.migration_report import render_report
+    from app.reporting.migration_report import render_run_report
     from app.validation.golden_tests import GOLDEN_TESTS
 
     out_dir.mkdir(parents=True, exist_ok=True)
-    written = [out_dir / "migration_run.json"]
+    written = [out_dir / "migration_run.json", out_dir / "migration_report.html"]
     written[0].write_text(run.model_dump_json(indent=2) + "\n", encoding="utf-8")
-    repairs = [o.repair for o in run.objects if o.repair]
-    if repairs:   # the report renders repair runs (migration_report.py is Aarsh's; 0.8 sections come with M3)
-        descriptions = {c.test_id: c.description for cases in GOLDEN_TESTS.values() for c in cases}
-        written.append(out_dir / "migration_report.html")
-        written[1].write_text(render_report(repairs, descriptions=descriptions), encoding="utf-8")
+    # the same report as the dashboard's download: evidence, every object, readiness, tickets
+    descriptions = {c.test_id: c.description for cases in GOLDEN_TESTS.values() for c in cases}
+    written[1].write_text(render_run_report(run, descriptions=descriptions), encoding="utf-8")
     return written
 
 

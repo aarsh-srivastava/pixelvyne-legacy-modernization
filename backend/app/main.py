@@ -13,7 +13,10 @@ from app.api.runs import router as runs_router
 from app.config import settings
 from app.database.session import engine
 from app.orchestration.router import router as jobs_router
+from app.observability import setup_logging
 from app.security.auth import access
+
+setup_logging()
 
 app = FastAPI(
     title="PixelVyne Modernize",
