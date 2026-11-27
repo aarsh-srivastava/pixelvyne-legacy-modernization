@@ -165,3 +165,33 @@ export interface Fix {
   created_at: string
   finished_at: string | null
 }
+
+// ---- logins
+
+export type Role = 'viewer' | 'engineer' | 'admin'
+
+export interface Me {
+  email: string
+  name: string
+  role: Role
+  auth_enabled: boolean
+}
+
+export interface UserInfo {
+  id: string
+  email: string
+  name: string
+  role: Role
+  active: boolean
+  created_at: string
+}
+
+export interface AuditEventInfo {
+  at: string
+  actor: string
+  action: string
+  target_type: string | null
+  target_id: string | null
+  detail: Record<string, unknown> | null
+  ip: string | null
+}
