@@ -1,0 +1,55 @@
+import type { Project, Run, RunCreated, RunSummary, SourceFileInfo } from './types'
+
+const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? ''
+
+/** An API refusal, with the message the API wrote for the user (shown as it is). */
+export class ApiError extends Error {
+  status: number
+  constructor(status: number, message: string) {
+    super(message)
+    this.status = status
+  }
+}
+
+async function call<T>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response
+  try {
+    response = await fetch(BASE + path, init)
+  } catch {
+    throw new ApiError(0, 'The server cannot be reached. Check that the PixelVyne API is running.')
+  }
+  if (!response.ok) {
+    let detail = `${response.status} ${response.statusText}`
+    try {
+      const body = await response.json()
+      if (typeof body?.detail === 'string') detail = body.detail
+      else if (Array.isArray(body?.detail)) detail = body.detail.map((d: { msg?: string }) => d.msg).join('; ')
+    } catch {
+      /* not JSON: keep the status line */
+    }
+    throw new ApiError(response.status, detail)
+  }
+  return (await response.json()) as T
+}
+
+const json = (body: unknown): RequestInit => ({
+  method: 'POST',
+  headers: { 'Content-Type': 'application/json' },
+  body: JSON.stringify(body),
+})
+
+export const api = {
+  listProjects: () => call<Project[]>('/api/v1/projects'),
+  getProject: (id: string) => call<Project>(`/api/v1/projects/${id}`),
+  createProject: (name: string) => call<Project>('/api/v1/projects', json({ name })),
+  listFiles: (id: string) => call<SourceFileInfo[]>(`/api/v1/projects/${id}/files`),
+  upload: (id: string, files: File[]) => {
+    const form = new FormData()
+    files.forEach((f) => form.append('files', f, f.name))
+    return call<SourceFileInfo[]>(`/api/v1/projects/${id}/files`, { method: 'POST', body: form })
+  },
+  startRun: (projectId: string) => call<RunCreated>(`/api/v1/projects/${projectId}/runs`, { method: 'POST' }),
+  listRuns: (projectId: string) => call<RunSummary[]>(`/api/v1/projects/${projectId}/runs`),
+  getRun: (runId: string) => call<Run>(`/api/v1/runs/${runId}`),
+  reportUrl: (runId: string, format: 'html' | 'json') => `${BASE}/api/v1/runs/${runId}/report?format=${format}`,
+}
