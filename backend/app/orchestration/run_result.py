@@ -34,6 +34,7 @@ from app.contracts import (
     status_for_repair,
     status_for_schema,
 )
+from app.contracts.readiness import redact
 from app.migration.features import Handling, analyze_package, detect_features
 
 _ROUTE_BY_HANDLING = {Handling.RULE: Route.RULES, Handling.LLM: Route.GEMINI, Handling.REVIEW: Route.REVIEW}
@@ -58,6 +59,27 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
             handling = detect_features(obj.source_code, package=obj.package, packages=packages).handling
             routes[obj.object_id] = _ROUTE_BY_HANDLING[handling]
     return routes
+
+
+def _redact_strings(value):
+    if isinstance(value, str):
+        return redact(value)
+    if isinstance(value, dict):
+        return {k: _redact_strings(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_redact_strings(v) for v in value)
+    return value
+
+
+def redacted_outcome(outcome: ObjectOutcome) -> ObjectOutcome:
+    """The outcome with every credential-shaped text blanked (contract redact()): converted
+    code, compiler and test messages, reasons, test values. The run is serialised to the API,
+    the stored run, the reports and the CLI's run file; none of them may carry a password the
+    customer's code holds (security test of every serialised output, 27 Nov). The deployed
+    object itself is not changed: only the record of it."""
+    dumped = outcome.model_dump(mode="python")
+    cleaned = _redact_strings(dumped)
+    return outcome if cleaned == dumped else ObjectOutcome.model_validate(cleaned)
 
 
 def gemini_calls(records: Iterable) -> list[GeminiCall]:
@@ -126,10 +148,12 @@ def build_migration_run(
                                           blocked_by=blocked_by.get(obj.object_id, [])))
         else:
             raise ValueError(f"{obj.object_id} has no repair run, schema outcome or reason: a silent skip")
+    outcomes = [redacted_outcome(o) for o in outcomes]
+    problems = [redact(p) for p in problems or []]
     return MigrationRun(
         run_id=run_id, status=status, started_at=started_at, finished_at=finished_at, engine=engine,
         stand_in=stand_in, oracle_answers=oracle_answers, options=options, sources=[s.ref() for s in sources],
         discovered=[o.object_id for o in objects], schema_result=schema_result, objects=outcomes,
-        problems=list(problems or []), metrics=RunMetrics.of(outcomes, schema_result, len(objects)),
+        problems=problems, metrics=RunMetrics.of(outcomes, schema_result, len(objects)),
         readiness=readiness, tickets=make_tickets(outcomes) if make_tickets else [],
     )
