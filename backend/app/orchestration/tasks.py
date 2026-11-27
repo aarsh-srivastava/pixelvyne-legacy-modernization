@@ -37,3 +37,11 @@ def migrate(self, run_id: str) -> str:
     from app.orchestration.migration_runs import execute_run
 
     return execute_run(run_id)
+
+
+@celery_app.task(name="pixelvyne.verify_fix", bind=True)
+def verify_fix(self, fix_id: str) -> str:
+    """Check one expert fix (app.orchestration.fix_runs). The task id is the fix's job id."""
+    from app.orchestration.fix_runs import execute_fix
+
+    return execute_fix(fix_id)

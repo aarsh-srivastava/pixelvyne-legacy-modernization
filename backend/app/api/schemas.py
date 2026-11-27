@@ -95,3 +95,29 @@ class RunOut(RunSummary):
     progress: int = 0
     inputs: list[RunInput]
     result: dict[str, Any] | None
+
+
+class FixSubmit(BaseModel):
+    """An expert's fix for a ticket: the PostgreSQL code that creates the ticket's object."""
+
+    code: str = Field(min_length=1)
+
+
+class FixOut(BaseModel):
+    """A submitted fix and, once checked, its verdict (a contract TicketStatus)."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    id: uuid.UUID
+    run_id: uuid.UUID
+    object_id: str
+    ticket_id: str
+    status: Literal["queued", "running", "done", "failed"]
+    verdict: str | None
+    reason: str | None
+    error: str | None
+    shown_code: str
+    submitted_by: str | None
+    result: dict[str, Any] | None
+    created_at: datetime
+    finished_at: datetime | None

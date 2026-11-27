@@ -119,3 +119,39 @@ class MigrationRunRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+FIX_STATES = ("queued", "running", "done", "failed")
+
+
+class FixVerificationRecord(Base):
+    """One expert fix for one ticket of a completed run, and what checking it found (G10 part 2).
+
+    ``status`` is the check's lifecycle; ``verdict`` its outcome, a contract TicketStatus
+    (verified, verified_impact_incomplete, still_needs_intervention). ``code`` is the fix as
+    submitted, kept only until it is checked; ``shown_code`` is the same with credentials
+    redacted, which is what the API returns. ``result``: the redacted repair run of the fix and
+    what was re-tested.
+    """
+
+    __tablename__ = "fix_verifications"
+    __table_args__ = (
+        Index("ix_fix_verifications_run_object", "run_id", "object_id"),
+        CheckConstraint("status IN ('queued', 'running', 'done', 'failed')", name="ck_fix_verifications_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("migration_runs.id", ondelete="CASCADE"))
+    object_id: Mapped[str] = mapped_column(String(300))
+    ticket_id: Mapped[str] = mapped_column(String(400))
+    job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    shown_code: Mapped[str] = mapped_column(Text)
+    submitted_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    verdict: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)

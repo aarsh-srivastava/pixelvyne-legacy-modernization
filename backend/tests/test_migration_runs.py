@@ -56,12 +56,14 @@ def app_db():
     engine = create_engine(url)
     Base.metadata.create_all(engine)
     session = sessionmaker(bind=engine, expire_on_commit=False)
-    saved = migration_runs.SessionLocal, job_tracking.SessionLocal
-    migration_runs.SessionLocal = job_tracking.SessionLocal = session
+    from app.orchestration import fix_runs
+
+    saved = migration_runs.SessionLocal, job_tracking.SessionLocal, fix_runs.SessionLocal
+    migration_runs.SessionLocal = job_tracking.SessionLocal = fix_runs.SessionLocal = session
     try:
         yield session, url
     finally:
-        migration_runs.SessionLocal, job_tracking.SessionLocal = saved
+        migration_runs.SessionLocal, job_tracking.SessionLocal, fix_runs.SessionLocal = saved
         engine.dispose()
         server.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                        "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
@@ -345,6 +347,11 @@ def test_the_alembic_revision_creates_the_same_table(app_db, monkeypatch, tmp_pa
         engine = create_engine(url)
         columns = {c["name"] for c in inspect(engine).get_columns("migration_runs")}
         indexes = {i["name"]: i for i in inspect(engine).get_indexes("migration_runs")}
+        from app.database.models import Base
+
+        for table in Base.metadata.sorted_tables:   # every model table, as Alembic made it (0003 too)
+            made = {c["name"] for c in inspect(engine).get_columns(table.name)}
+            assert made == set(table.c.keys()), table.name
         engine.dispose()
         assert columns == set(MigrationRunRecord.__table__.c.keys())
         assert indexes["uq_migration_runs_one_active"]["unique"]

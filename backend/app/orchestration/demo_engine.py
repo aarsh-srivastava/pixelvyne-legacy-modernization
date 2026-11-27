@@ -17,7 +17,9 @@ roles get the test-suite passwords, so outside PV_ENV=development this refuses t
 
 from __future__ import annotations
 
+import contextlib
 import uuid
+from collections.abc import Iterator
 from pathlib import Path
 from urllib.parse import quote, urlsplit, urlunsplit
 
@@ -48,15 +50,10 @@ class DemoModeRefused(RuntimeError):
     """The demo engine runs only with PV_ENV=development."""
 
 
-def run_demo_migration(sources: list[SourceFile], *, admin_url: str, pv_env: str | None,
-                       run_id: str, progress: ProgressSink | None = None) -> MigrationRun:
-    """Run the engine on ``sources`` against a fresh database on the target server.
-
-    ``admin_url``: a superuser on the target server (settings.TARGET_DATABASE_URL in Docker).
-    The database is dropped afterwards whatever happens; the result is the engine's MigrationRun.
-    """
-    if pv_env != "development":
-        raise DemoModeRefused("the demo engine runs only with PV_ENV=development")
+@contextlib.contextmanager
+def sample_target(admin_url: str) -> Iterator[TargetEnvironment]:
+    """A fresh database on the target server with the sample's tables and rows and the two
+    roles; dropped when the block ends, whatever happens."""
     import psycopg
 
     name = f"pv_run_{uuid.uuid4().hex[:10]}"
@@ -74,15 +71,47 @@ def run_demo_migration(sources: list[SourceFile], *, admin_url: str, pv_env: str
             def role_url(role: str) -> str:
                 return with_database(admin_url, name, user=role, password=ROLE_PASSWORDS[role])
 
-            env = TargetEnvironment(
+            yield TargetEnvironment(
                 oracle_dsn="recorded-answers", oracle_user="legacy", oracle_password="not-used",
                 deployer_url=role_url("pv_deployer"), runner_url=role_url("pv_runner"), database_name=name)
-            engine = PipelineEngine(recorded_stages, oracle_answers="recorded", label=ENGINE_LABEL)
-            return engine.run_migration(sources, MigrationOptions(), env, schema=PreparedTargetSchema(),
-                                        progress=progress, run_id=run_id)
         finally:
             server.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
                            "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
             server.execute(f'DROP DATABASE IF EXISTS "{name}"')
     finally:
         server.close()
+
+
+def demo_engine() -> PipelineEngine:
+    return PipelineEngine(recorded_stages, oracle_answers="recorded", label=ENGINE_LABEL)
+
+
+def run_demo_migration(sources: list[SourceFile], *, admin_url: str, pv_env: str | None,
+                       run_id: str, progress: ProgressSink | None = None) -> MigrationRun:
+    """Run the engine on ``sources`` against a fresh database on the target server.
+
+    ``admin_url``: a superuser on the target server (settings.TARGET_DATABASE_URL in Docker).
+    The database is dropped afterwards whatever happens; the result is the engine's MigrationRun.
+    """
+    if pv_env != "development":
+        raise DemoModeRefused("the demo engine runs only with PV_ENV=development")
+    with sample_target(admin_url) as env:
+        return demo_engine().run_migration(sources, MigrationOptions(), env, schema=PreparedTargetSchema(),
+                                           progress=progress, run_id=run_id)
+
+
+def verify_demo_fix(sources: list[SourceFile], *, run_id: str, ticket_id: str, fixed_code: str,
+                    admin_url: str, pv_env: str | None, submitted_by: str | None = None):
+    """Check an expert's fix the demo way (G10 part 2). The demo drops each run's target, so the
+    run is first replayed on a fresh one, with the same inputs and run id (the engine is
+    deterministic with recorded answers, so its tickets are the stored run's), then the fix is
+    verified against that target. Returns the FixVerification."""
+    from app.orchestration.human_fix import verify_fix
+
+    if pv_env != "development":
+        raise DemoModeRefused("the demo engine runs only with PV_ENV=development")
+    with sample_target(admin_url) as env:
+        engine = demo_engine()
+        replay = engine.run_migration(sources, MigrationOptions(), env, schema=PreparedTargetSchema(), run_id=run_id)
+        return verify_fix(replay, ticket_id, fixed_code, sources=sources, env=env, engine=engine,
+                          submitted_by=submitted_by)
