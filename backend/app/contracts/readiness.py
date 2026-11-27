@@ -421,7 +421,12 @@ REDACTED = "<redacted>"
 #: stay, so a reviewer still sees which variable was assigned (v_password := <redacted>).
 #: A bare value's first character is not = : or >, so := and => are never read as a one-character
 #: operator followed by a value.
-_PASSWORD_NAME = r"\b\w*password\w*" + _ASSIGN
+#: Review of the output security test (27 Nov, C2): a declaration puts the type between the
+#: name and the value (v_password VARCHAR2(40) := 'x', p_password IN VARCHAR2 DEFAULT 'x',
+#: c_password CONSTANT varchar(20) := 'x'), and DEFAULT is an assignment too.
+_DECLARED = (r"(?:\s+(?:(?:in\s+out|in|out)\s+)?(?:nocopy\s+)?(?:constant\s+)?[a-z_][\w.$#]*(?:%(?:row)?type)?"
+             r"(?:\s*\(\s*\d+(?:\s*,\s*\d+)?(?:\s+(?:byte|char))?\s*\))?(?:\s+not\s+null)?)?")
+_PASSWORD_NAME = r"\b\w*password\w*" + _DECLARED + r"(?:" + _ASSIGN + r"|\s+default\s+)"
 _BARE_START = r"[^\s;,)'\"=:>]"
 #: Review of v6: what may sit between the operator and the value (spaces, /* block */ and
 #: -- line comments), so DB_PASSWORD := /* note */ 'secret' is not cut at the comment.
