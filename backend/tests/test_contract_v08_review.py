@@ -201,7 +201,7 @@ TRIGGER = ("CREATE OR REPLACE TRIGGER trg_audit BEFORE INSERT ON audit_t FOR EAC
 
 def _tickets_for(sources: dict[str, str], object_id: str, tests: dict, failing: list[str],
                  feedback: str = "cb-02 returned 0, Oracle 50"):
-    from tests.test_readiness_builder import _needs_human, analyse
+    from tests.test_readiness_builder import analyse
 
     parsed, graph, refs, report = analyse(sources)
     return build_tickets_for(parsed, graph, refs, report, _outcomes(parsed, object_id, failing, feedback), tests)

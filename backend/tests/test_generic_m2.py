@@ -212,7 +212,8 @@ def test_a_view_is_run_as_it_stands_then_with_one_added_row_per_data_edge():
         (row,) = case.fixture_rows["employees"]
         assert row["emp_id"] >= 2111 and list(row) == list(template)
         changed.append((case.generation.category,
-                        {k: v for k, v in row.items() if k != "emp_id" and v != template[k] or (k != "emp_id" and v is None and template[k] is not None)}))
+                        {k: v for k, v in row.items()
+                         if k != "emp_id" and v != template[k] or (k != "emp_id" and v is None and template[k] is not None)}))
     assert changed == [
         ("null", {"email": None}), ("null", {"dept_id": None}), ("null", {"perf_rating": None}),   # manager_id: NULL already
         ("boundary", {"full_name": "O'Brien"}), ("boundary", {"email": "O'Brien"}), ("boundary", {"status": "O'Brien"}),

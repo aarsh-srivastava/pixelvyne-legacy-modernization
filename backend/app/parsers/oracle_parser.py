@@ -23,7 +23,6 @@ from app.contracts import (
     make_object_id,
     make_unresolved_id,
     normalize_identifier,
-    parse_object_id,
     TriggerInfo,
 )
 from app.migration.features import mask_oracle
@@ -1146,7 +1145,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                 oracle_features=extract_oracle_features(source),
             )
         )
-	        # Extract implemented functions and procedures from package bodies.
+            # Extract implemented functions and procedures from package bodies.
         if kind in {"PACKAGE", "PACKAGE BODY"}:
             for member in extract_package_members(source):
                 member_kind = member["kind"]

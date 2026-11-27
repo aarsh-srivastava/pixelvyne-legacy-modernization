@@ -7,7 +7,6 @@ import pytest
 from app.contracts import (
     ConversionResult,
     ConversionTool,
-    ExecutionError,
     ExecutionResult,
     FieldDiff,
     IRObject,
