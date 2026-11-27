@@ -10,6 +10,13 @@ Why advisory: some differences are known and not defects (an error-code mapping 
 decision, out-of-contract inputs), and letting them fail an object would send it to repair
 or to a human for nothing. Whether generated cases should gate the status is an M2 decision.
 
+Decision 23: the report never carries sampled customer data. An input whose value came from
+the data sample (an existing key, a date from the data, a template row's value) is written
+as MASKED; a difference's reason names the paths that differ, not the values, since
+results are computed from the customer's rows. Synthetic inputs (NULL, '', a missing key,
+type boundaries) stay as they are, so a case can still be reproduced from the report and
+the recording.
+
 Only objects that passed (or await sign-off) are run: anything else has no conversion that
 stood up to the golden tests, so a difference there would say nothing new. Oracle runs as
 the recorder does it: a fresh session after any case that ended in an error.
@@ -27,6 +34,38 @@ from app.contracts.models import ExecutionResult, TestCase
 from app.validation import generic
 
 RUN_STATUSES = (ObjectStatus.PASSED, ObjectStatus.PASSED_NEEDS_REVIEW)
+#: What a sampled value is written as (decision 23).
+MASKED = "<masked: sampled from the source data>"
+
+
+def sampled_values(data) -> frozenset:
+    """Every value the data sample holds (keys, dates, template rows): what must not be shown."""
+    found = set()
+    for values in data.values.values():
+        found.update(v for v in values if v is not None and v != "")
+    for row in data.rows.values():
+        found.update(v for v in row.values() if v is not None and v != "")
+    return frozenset(v for v in found if _hashable(v))
+
+
+def _hashable(value) -> bool:
+    try:
+        hash(value)
+    except TypeError:
+        return False
+    return True
+
+
+def masked_inputs(inputs: dict, sampled: frozenset) -> dict:
+    return {k: MASKED if v is not None and _hashable(v) and v in sampled else v for k, v in inputs.items()}
+
+
+def masked_reason(failure_class: str, reason: str, outcome) -> str:
+    """A translation defect's reason without the values (they come from the customer's rows)."""
+    if failure_class != "translation_defect" or not outcome.diffs:
+        return reason
+    paths = ", ".join(d.path for d in outcome.diffs[:4])
+    return f"results differ at {paths} (values masked, decision 23)"
 
 
 @dataclass
@@ -109,6 +148,7 @@ def run_generated(
         data = generic.sample_data(ora.cursor(), generic.sample_columns(objects),
                                    templates=generic.templates_for(objects))
         ora.rollback()
+        sampled = sampled_values(data)
         columns = generic.columns_of(objects)
         generated = generic.generate(objects, columns, data)
         report.coverage_gaps = generic.coverage_gaps(objects, generated, columns)
@@ -153,7 +193,7 @@ def run_generated(
                         report.could_not_run[case.test_id] = f"PostgreSQL could not run it: {target.error.message[:200]}"
                     continue
                 judged += 1
-                difference = _judge(case, source, target, obj, noise, routing, compare, triage)
+                difference = _judge(case, source, target, obj, noise, routing, compare, triage, sampled)
                 if difference:
                     found.append(difference)
             with contextlib.suppress(Exception):
@@ -211,13 +251,14 @@ def _exists(ora):
 
 
 def _judge(case: TestCase, source: ExecutionResult, target: ExecutionResult, obj: IRObject, noise, routing,
-           compare, triage) -> Difference | None:
+           compare, triage, sampled: frozenset = frozenset()) -> Difference | None:
     outcome = compare(case, source, target, ordered_rows=bool(case.order_by), masked_columns=noise)
     result = triage.classify(case, outcome, object_name=obj.name, routing=routing)
     if result is None:
         return None
-    return Difference(case.test_id, case.object_id, result.failure_class.value, result.in_contract,
-                      result.reason[:500], dict(case.inputs))
+    cls = result.failure_class.value
+    return Difference(case.test_id, case.object_id, cls, result.in_contract,
+                      masked_reason(cls, result.reason, outcome)[:500], masked_inputs(dict(case.inputs), sampled))
 
 
 def summary_lines(report: GeneratedReport, names: dict[str, str]) -> Iterable[str]:
