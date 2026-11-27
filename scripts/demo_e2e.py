@@ -9,6 +9,9 @@ print the outcome per object, and download the report (HTML and JSON).
     python scripts/demo_e2e.py                      # API at http://localhost:8000
     python scripts/demo_e2e.py --api http://localhost:8000 --out reports/demo
 
+With logins on (any PV_ENV but development), set PV_EMAIL and PV_PASSWORD first: the script
+signs in with them (the password is read from the environment, never from the command line).
+
 Exit codes: 0 the run completed; 1 the run failed (its error is printed); 2 the API refused a
 step or is not reachable; 3 the run did not finish within --timeout seconds.
 """
@@ -16,6 +19,7 @@ step or is not reachable; 3 the run did not finish within --timeout seconds.
 from __future__ import annotations
 
 import argparse
+import os
 import sys
 import time
 from pathlib import Path
@@ -44,6 +48,12 @@ def main(argv: list[str] | None = None) -> int:
             print(f"The API is not reachable at {args.api} ({type(exc).__name__}). Is the stack running?")
             return 2
         print(f"API {health.get('status')}: {health.get('checks')}")
+        if os.getenv("PV_EMAIL"):
+            signed = api.post("/api/v1/auth/login", json={"email": os.environ["PV_EMAIL"],
+                                                          "password": os.getenv("PV_PASSWORD", "")})
+            if signed.status_code != 200:
+                return _refused("sign in", signed)
+            print(f"Signed in as {signed.json()['email']} ({signed.json()['role']})")
 
         project = api.post("/api/v1/projects", json={"name": f"Demo {time.strftime('%d %b %H:%M')}"})
         if project.status_code != 201:

@@ -1,17 +1,19 @@
 """FastAPI entry point."""
 from fastapi.openapi.utils import get_openapi
 import redis
-from fastapi import FastAPI
+from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
 from sqlalchemy import text
 
 from app import __version__
+from app.api.auth import router as auth_router
 from app.api.projects import router as projects_router
 from app.api.fixes import router as fixes_router
 from app.api.runs import router as runs_router
 from app.config import settings
 from app.database.session import engine
 from app.orchestration.router import router as jobs_router
+from app.security.auth import access
 
 app = FastAPI(
     title="PixelVyne Modernize",
@@ -27,10 +29,14 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
-app.include_router(projects_router)
-app.include_router(runs_router)
-app.include_router(fixes_router)
-app.include_router(jobs_router)
+# Every route but health and sign-in needs a session (when logins are on): reading needs the
+# viewer role, anything that changes something the engineer role (app/security/auth.py).
+_signed_in = [Depends(access)]
+app.include_router(auth_router)
+app.include_router(projects_router, dependencies=_signed_in)
+app.include_router(runs_router, dependencies=_signed_in)
+app.include_router(fixes_router, dependencies=_signed_in)
+app.include_router(jobs_router, dependencies=_signed_in)
 
 
 @app.get("/api/v1/health", tags=["health"])

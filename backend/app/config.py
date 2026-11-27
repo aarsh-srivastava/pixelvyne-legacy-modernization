@@ -50,6 +50,15 @@ class Settings(BaseSettings):
     CORS_ORIGINS: list[str] = ["http://localhost:5173"]
     MAX_UPLOAD_MB: int = 20
 
+    # Logins (app/security/auth.py). Unset: on everywhere except PV_ENV=development, where the
+    # local demo runs without them. Turning them off is refused outside development (fail closed).
+    AUTH_ENABLED: bool | None = None
+    SESSION_HOURS: int = Field(default=12, ge=1, le=168)
+
+    @property
+    def auth_enabled(self) -> bool:
+        return self.AUTH_ENABLED if self.AUTH_ENABLED is not None else self.PV_ENV != "development"
+
     @model_validator(mode="after")
     def _no_development_defaults_outside_development(self) -> "Settings":
         if self.PV_ENV != "development":
@@ -58,6 +67,8 @@ class Settings(BaseSettings):
                 where = f"PV_ENV={self.PV_ENV}" if self.PV_ENV else "PV_ENV is not set"
                 raise ValueError(f"{where}: set {', '.join(missing)} explicitly, or set PV_ENV=development on a "
                                  "development machine; the built-in defaults are for the local sample only")
+            if self.AUTH_ENABLED is False:
+                raise ValueError("AUTH_ENABLED=false is allowed only with PV_ENV=development: logins stay on")
         return self
 
 

@@ -12,21 +12,23 @@ from __future__ import annotations
 
 import uuid
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Request, status
 from sqlalchemy.orm import Session
 
 from app.api.schemas import FixOut, FixSubmit
 from app.database.models import FixVerificationRecord
 from app.database.session import get_db
 from app.orchestration import fix_runs
+from app.security.auth import Actor, audit, current_actor
 
 router = APIRouter(prefix="/api/v1", tags=["fixes"])
 
 
 @router.post("/runs/{run_id}/tickets/{object_id}/fixes", response_model=FixOut, status_code=status.HTTP_202_ACCEPTED)
-def submit_fix(run_id: uuid.UUID, object_id: str, body: FixSubmit, db: Session = Depends(get_db)) -> FixOut:
+def submit_fix(run_id: uuid.UUID, object_id: str, body: FixSubmit, request: Request,
+               db: Session = Depends(get_db), actor: Actor = Depends(current_actor)) -> FixOut:
     try:
-        fix = fix_runs.submit_fix(db, run_id, object_id, body.code, submitted_by=None)
+        fix = fix_runs.submit_fix(db, run_id, object_id, body.code, submitted_by=actor.email)
     except fix_runs.FixNotAccepted as exc:
         raise HTTPException(exc.status, str(exc)) from None
     from app.orchestration.tasks import verify_fix
@@ -37,6 +39,8 @@ def submit_fix(run_id: uuid.UUID, object_id: str, body: FixSubmit, db: Session =
         fix_runs.fail_to_queue(db, fix)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             "The job queue is not reachable; the fix was not checked.") from None
+    audit(db, actor, "fix_submitted", target_type="ticket", target_id=fix.ticket_id,
+          detail={"fix_id": str(fix.id), "characters": len(body.code)}, request=request)
     return FixOut.model_validate(fix)
 
 

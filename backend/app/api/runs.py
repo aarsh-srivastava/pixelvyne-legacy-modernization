@@ -15,7 +15,7 @@ import json
 import uuid
 from typing import Literal
 
-from fastapi import APIRouter, Depends, HTTPException, Query, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from fastapi.responses import Response
 from sqlalchemy import select
 from sqlalchemy.orm import Session
@@ -24,6 +24,7 @@ from app.api.schemas import RunCreated, RunInput, RunOut, RunSummary
 from app.database.models import Job, MigrationRunRecord, Project
 from app.database.session import get_db
 from app.orchestration import migration_runs as runs
+from app.security.auth import Actor, audit, current_actor
 
 router = APIRouter(prefix="/api/v1", tags=["migration runs"])
 
@@ -43,7 +44,8 @@ def _summary(run: MigrationRunRecord) -> RunSummary:
 
 
 @router.post("/projects/{project_id}/runs", response_model=RunCreated, status_code=status.HTTP_202_ACCEPTED)
-def start_run(project_id: uuid.UUID, db: Session = Depends(get_db)) -> RunCreated:
+def start_run(project_id: uuid.UUID, request: Request, db: Session = Depends(get_db),
+              actor: Actor = Depends(current_actor)) -> RunCreated:
     """Freeze the project's files into a new run and queue it for the worker."""
     if db.get(Project, project_id) is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
@@ -61,6 +63,8 @@ def start_run(project_id: uuid.UUID, db: Session = Depends(get_db)) -> RunCreate
         runs.fail_to_queue(db, run)
         raise HTTPException(status.HTTP_503_SERVICE_UNAVAILABLE,
                             "The job queue is not reachable; the run was not started.") from None
+    audit(db, actor, "run_started", target_type="run", target_id=run.id,
+          detail={"project_id": str(project_id), "files": len(run.inputs)}, request=request)
     return RunCreated(run_id=run.id, job_id=run.job_id, status=run.status)
 
 

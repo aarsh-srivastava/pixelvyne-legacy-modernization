@@ -2,7 +2,7 @@
 
 import uuid
 
-from fastapi import APIRouter, Depends, File, HTTPException, UploadFile, status
+from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from sqlalchemy import func, select
 from sqlalchemy.orm import Session, undefer
 
@@ -11,6 +11,7 @@ from app.config import settings
 from app.database.models import Project, SourceFile
 from app.database.session import get_db
 from app.ingestion.upload import UploadError, extract_files
+from app.security.auth import Actor, audit, current_actor
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
@@ -30,11 +31,14 @@ def _with_count(db: Session, project: Project) -> ProjectOut:
 
 
 @router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
-def create_project(body: ProjectCreate, db: Session = Depends(get_db)) -> ProjectOut:
+def create_project(body: ProjectCreate, request: Request, db: Session = Depends(get_db),
+                   actor: Actor = Depends(current_actor)) -> ProjectOut:
     project = Project(**body.model_dump())
     db.add(project)
     db.commit()
     db.refresh(project)
+    audit(db, actor, "project_created", target_type="project", target_id=project.id,
+          detail={"name": project.name}, request=request)
     return _with_count(db, project)
 
 
@@ -56,8 +60,10 @@ def get_project(project_id: uuid.UUID, db: Session = Depends(get_db)) -> Project
 )
 def upload_files(
     project_id: uuid.UUID,
+    request: Request,
     files: list[UploadFile] = File(..., description="SQL scripts or a ZIP of them"),
     db: Session = Depends(get_db),
+    actor: Actor = Depends(current_actor),
 ) -> list[SourceFile]:
     """Upload legacy scripts. Re-uploading a path replaces that file's content."""
     project = _project_or_404(db, project_id)
@@ -96,6 +102,8 @@ def upload_files(
     db.commit()
     for row in saved:
         db.refresh(row)
+    audit(db, actor, "files_uploaded", target_type="project", target_id=project.id,
+          detail={"files": [{"path": r.path, "sha256": r.sha256} for r in saved]}, request=request)
     return saved
 
 
