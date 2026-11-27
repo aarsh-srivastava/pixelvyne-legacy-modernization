@@ -288,7 +288,7 @@ def test_m2_r3_a_type_anchored_parameter_gets_its_columns_values_not_only_null()
                                   "END salary_band;\n/\n")}
     objects = parse_sources(source)
     band = next(o for o in objects if o.name.lower() == "salary_band")
-    assert band.params[0].oracle_type == "EMPLOYEES"          # the parser keeps only the table
+    assert band.params[0].oracle_type == "EMPLOYEES.BASE_SALARY%TYPE"   # decision 3: the parser keeps the anchor
     columns = generic.columns_of(objects)
     assert generic.param_type(band, band.params[0], columns).upper().startswith("NUMBER")
     cases = generic.generate(objects, columns, SEED_SAMPLE)[band.object_id]

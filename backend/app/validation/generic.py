@@ -147,10 +147,15 @@ def date_values_from_data(dates: Iterable[dt.datetime], offsets: Iterable[int]) 
     return found
 
 
+#: A parameter's declared type when it is anchored: [schema.]table.column%TYPE (the parser keeps
+#: it whole, decision 3; before, it kept only the table and the anchor was read from the source).
+_ANCHOR = re.compile(r"^(?:\w+\.)?(\w+)\.(\w+)%TYPE$", re.I)
+
+
 def _anchored_type(obj: IRObject, name: str, columns: Mapping[str, Any]) -> str | None:
-    """The DDL type of a parameter declared ``table.column%TYPE`` (the parser keeps only the table)."""
-    match = re.search(rf"\b{re.escape(name)}\s+(?:IN\s+OUT\s+|IN\s+|OUT\s+)?(?:\w+\.)?(\w+)\.(\w+)\s*%\s*TYPE\b",
-                      obj.source_code, re.I)
+    """The DDL type of a parameter declared ``table.column%TYPE``, from its IR type."""
+    param = next((p for p in obj.params if p.name == name), None)
+    match = _ANCHOR.match(param.oracle_type.strip()) if param is not None else None
     if match is None:
         return None
     types = columns.get(match.group(1).lower())

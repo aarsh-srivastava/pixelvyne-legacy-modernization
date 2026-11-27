@@ -264,7 +264,7 @@ def extract_params(source: str, kind: str) -> list[Param]:
             (?P<name>"?[\w$#]+"?)
             \s+
             (?:(?P<mode>IN\s+OUT|OUT|IN)\s+)?
-            (?P<type>[\w$#]+(?:\s*\([^)]*\))?)
+            (?P<type>[\w$#]+(?:\s*\.\s*[\w$#]+){0,2}(?:\s*%\s*(?:ROW)?TYPE\b)?(?:\s*\([^)]*\))?)
             (?:\s+(?:DEFAULT|:=)\s+(?P<default>.+))?
             """,
             declaration,
@@ -291,7 +291,8 @@ def extract_params(source: str, kind: str) -> list[Param]:
         params.append(
             Param(
                 name=normalize_name(param_match.group("name")),
-                oracle_type=param_match.group("type").strip().upper(),
+                # As declared: emp.salary%TYPE stays whole (decision 3), so the anchor is in the IR.
+                oracle_type=re.sub(r"\s*([.%])\s*", r"\1", param_match.group("type").strip()).upper(),
                 mode=mode,
                 has_default=default_expr is not None,
                 default_expr=default_expr.strip() if default_expr else None,
