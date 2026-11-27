@@ -339,6 +339,11 @@ class OracleToPostgresConverter:
             last_validation=context.last_validation,
         )
 
+    def target_for(self, obj: IRObject) -> tuple[DeployTarget | None, str | None]:
+        """Public for the human-fix loop (G10 part 2): what a human's code for ``obj`` must create,
+        so it goes through the same restricted deployer as the converter's own code."""
+        return self._target_for(obj)
+
     def _target_for(self, obj: IRObject) -> tuple[DeployTarget | None, str | None]:
         """The object to create, from the IR alone, named exactly as the translator names it."""
         schema = (self._contexts.get(obj.object_id) or ConversionContext()).schema
