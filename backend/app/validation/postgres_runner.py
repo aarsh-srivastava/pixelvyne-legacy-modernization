@@ -37,7 +37,7 @@ from app.contracts.models import (
 )
 from app.migration.target_roles import RUNNER_ROLE
 from app.validation.actions import checked_action
-from app.validation.fixtures import checked_fixtures
+from app.validation.fixtures import allowed_columns, checked_fixtures
 from app.validation.harness_errors import OBJECT, SETUP, SNAPSHOT_AFTER, SNAPSHOT_BEFORE, setup_failed
 from app.validation.table_diff import check_identifier, diff_snapshots
 
@@ -154,7 +154,7 @@ def run_postgres(
     table_diffs: list[TableDiff] = []
     setup = case.setup_steps()
     setup_objects = [_setup_object(step.object_id, objects) for step in setup]  # missing: harness error
-    inserts = checked_fixtures(case)  # refused before any SQL: harness error
+    inserts = checked_fixtures(case, allowed_columns(objects))  # refused before any SQL: harness error
 
     stage = SETUP   # F2: an error outside the object's own run means the case cannot be judged
     try:
