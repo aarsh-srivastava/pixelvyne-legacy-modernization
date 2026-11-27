@@ -46,8 +46,16 @@ REDELIVERED_MESSAGE = ("The worker stopped during this run and the task was deli
 EngineFn = Callable[..., MigrationRun]
 
 
-class ProjectHasNoFiles(ValueError):
+class RunRefused(ValueError):
+    """The run cannot start (the API answers 422 with the message)."""
+
+
+class ProjectHasNoFiles(RunRefused):
     """A run needs at least one uploaded file."""
+
+
+class UnsupportedSourceDialect(RunRefused):
+    """The project's source_dialect has no dialect behind it (decision 14: only oracle)."""
 
 
 class ActiveRunExists(RuntimeError):
@@ -71,7 +79,16 @@ def active_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord | None:
 def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     """A queued run with the project's files frozen into it, and the job that will execute it.
 
-    Commits. Raises ProjectHasNoFiles, or ActiveRunExists (also when a concurrent request won)."""
+    Commits. Raises ProjectHasNoFiles, UnsupportedSourceDialect, or ActiveRunExists (also when a
+    concurrent request won)."""
+    from app.database.models import Project
+    from app.orchestration.dialect import dialect_for
+
+    project = db.get(Project, project_id)
+    try:
+        dialect_for(project.source_dialect if project is not None else "oracle")
+    except ValueError as exc:
+        raise UnsupportedSourceDialect(f"This project's source language cannot be migrated yet: {exc}.") from None
     files = db.scalars(select(SourceFileRow).where(SourceFileRow.project_id == project_id)
                        .order_by(SourceFileRow.path)).all()
     if not files:

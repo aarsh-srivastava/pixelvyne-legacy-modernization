@@ -39,7 +39,6 @@ from app.contracts import (
     MigrationInputError,
     MigrationOptions,
     MigrationRun,
-    ObjectIdCollisionError,
     ObjectStatus,
     ObjectType,
     ProgressSink,
@@ -53,14 +52,14 @@ from app.contracts import (
     TargetEnvironment,
     status_for_repair,
 )
-from app.orchestration.readiness import build_readiness, build_tickets
+from app.orchestration.dialect import SourceDialect
+from app.orchestration.oracle_dialect import ORACLE
+from app.orchestration.readiness import build_tickets
 from app.orchestration.repair_loop import RepairDeps, run_repair_loop
 from app.orchestration.run_order import in_test_order
-from app.orchestration.run_result import build_migration_run, gemini_calls, routes_for
-from app.orchestration.stages import StagesFactory, cases_for, live_stages
+from app.orchestration.run_result import build_migration_run, gemini_calls
+from app.orchestration.stages import StagesFactory, cases_for, live_stages, live_stages_with
 from app.parsers.dependency_analyzer import analyze_dependencies
-from app.parsers.oracle_parser import DuplicateDefinitionError, ForeignSchemaDefinitionError, parse_sources_detailed
-from app.parsers.references import references_by_line
 
 log = logging.getLogger(__name__)
 
@@ -162,29 +161,27 @@ def plan_order(objects, graph, tests_for: Callable[[str], list]) -> list:
 class Analysis:
     """Steps 1 to 3: everything known before a database is touched."""
 
-    parsed: object               # oracle_parser.ParseResult
+    parsed: object               # dialect.ParsedSources
     graph: object                # dependency_analyzer.DependencyGraph
     references: dict
     readiness: ReadinessReport
+    routes: dict = None          # object_id -> Route, from the dialect's detect
 
     @property
     def objects(self) -> list:
         return self.parsed.objects
 
 
-def analyse(sources: list[SourceFile]) -> Analysis:
-    """Check the input (G1) and analyse it. Raises MigrationInputError for unusable input.
-    The CLI calls this first to print the readiness report before conversion starts."""
+def analyse(sources: list[SourceFile], dialect: SourceDialect = ORACLE) -> Analysis:
+    """Check the input (G1) and analyse it through the source dialect. Raises
+    MigrationInputError for unusable input. The CLI calls this first to print the readiness
+    report before conversion starts."""
     sources = list(sources)
     _check_input(sources)
-    try:
-        parsed = parse_sources_detailed({s.name: s.text for s in sources})
-    except (DuplicateDefinitionError, ForeignSchemaDefinitionError, ObjectIdCollisionError) as exc:
-        raise MigrationInputError(str(exc)) from exc
+    parsed = dialect.parse({s.name: s.text for s in sources})
     graph = analyze_dependencies(parsed.objects)
-    references = references_by_line(parsed.objects, graph, parsed.locations, parsed.declared_names)
-    readiness = build_readiness(parsed.objects, routes_for(parsed.objects), graph, references, parsed.locations)
-    return Analysis(parsed, graph, references, readiness)
+    found = dialect.detect(parsed, graph)
+    return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes)
 
 
 def failure_paths(graph, root: str) -> dict[str, list[str]]:
@@ -243,8 +240,9 @@ class PipelineEngine:
 
     def __init__(
         self,
-        stages: StagesFactory = live_stages,
+        stages: StagesFactory | None = None,
         *,
+        dialect: SourceDialect = ORACLE,
         oracle_answers: str = "live",
         label: str = "PipelineEngine: OracleToPostgresConverter + repair loop",
         tests_for: Callable[[str, bool], list] = cases_for,
@@ -254,6 +252,10 @@ class PipelineEngine:
         recording: Callable[[], contextlib.AbstractContextManager[list]] = _recording,
         repair_loop: Callable = run_repair_loop,
     ):
+        # The source language (decision 14). Without stages, the live stages of that dialect.
+        self.dialect = dialect
+        if stages is None:
+            stages = live_stages if dialect is ORACLE else live_stages_with(dialect=dialect)
         self.stages, self.oracle_answers, self.label = stages, oracle_answers, label
         self.repair_loop = repair_loop
         self.tests_for, self.gemini_generate = tests_for, gemini_generate
@@ -277,7 +279,7 @@ class PipelineEngine:
 
         # 1 to 3: input, analysis and readiness, before anything touches a database
         sources = list(sources)
-        analysis = analyse(sources)
+        analysis = analyse(sources, self.dialect)
         objects, graph, references, readiness = (analysis.objects, analysis.graph, analysis.references,
                                                  analysis.readiness)
         tell(Stage.PARSE, None, len(objects), len(objects))
@@ -334,7 +336,7 @@ class PipelineEngine:
         run = build_migration_run(
             run_id=run_id, started_at=started, finished_at=datetime.now(timezone.utc), engine=self.label,
             stand_in=stand_in, oracle_answers=self.oracle_answers, options=options, sources=sources,
-            objects=objects, schema_result=schema_result, repairs=repairs, calls=calls,
+            objects=objects, routes=analysis.routes, schema_result=schema_result, repairs=repairs, calls=calls,
             not_converted=not_converted, blocked_by=blocked_by, errors=errors, problems=problems,
             status=RunStatus.NOT_RUN if problems else RunStatus.COMPLETED, readiness=readiness,
             make_tickets=lambda outcomes: build_tickets(

@@ -49,7 +49,7 @@ def start_run(project_id: uuid.UUID, db: Session = Depends(get_db)) -> RunCreate
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
     try:
         run = runs.create_run(db, project_id)
-    except runs.ProjectHasNoFiles as exc:
+    except runs.RunRefused as exc:   # no files, or a source language with no dialect
         raise HTTPException(422, str(exc)) from None
     except runs.ActiveRunExists as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None

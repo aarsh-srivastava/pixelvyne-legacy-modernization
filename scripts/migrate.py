@@ -66,6 +66,7 @@ from app.contracts import (  # noqa: E402
     TargetEnvironment,
 )
 from app.migration.prepared_target import PreparedTargetSchema  # noqa: E402
+from app.orchestration.dialect import dialect_for  # noqa: E402
 from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
 from app.safe_errors import describe  # noqa: E402
@@ -213,7 +214,10 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--with-edge-cases", action="store_true", help="also run each object's generated cases")
     parser.add_argument("--with-generated", action="store_true",
                         help="M2 draft: after the run, also the generated tests for any object (advisory)")
+    parser.add_argument("--dialect", default="oracle", choices=["oracle"],
+                        help="the source language (decision 14: only oracle exists)")
     args = parser.parse_args(argv)
+    dialect = dialect_for(args.dialect)
 
     if not args.folder.is_dir():
         print(f"{args.folder} is not a folder. Nothing was run.")
@@ -229,9 +233,9 @@ def main(argv: list[str] | None = None) -> int:
         return EXIT_NOT_RUN
     try:
         print(f"Sources: {len(sources)} file(s) from {args.folder}")
-        print_readiness(analyse(sources).readiness)
-        run = PipelineEngine(live_stages).run_migration(sources, options, env,
-                                                         schema=PreparedTargetSchema(), progress=PrintProgress())
+        print_readiness(analyse(sources, dialect).readiness)
+        run = PipelineEngine(live_stages, dialect=dialect).run_migration(
+            sources, options, env, schema=PreparedTargetSchema(), progress=PrintProgress())
     except MigrationInputError as exc:
         print(f"The input cannot be migrated:\n{exc}\nNothing was run.")
         return EXIT_NOT_RUN

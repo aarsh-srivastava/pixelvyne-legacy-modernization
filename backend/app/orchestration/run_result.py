@@ -76,6 +76,7 @@ def build_migration_run(
     options: MigrationOptions,
     sources: list[SourceFile],
     objects: list[IRObject],
+    routes: Mapping[str, Route] | None = None,
     schema_result: SchemaMigrationResult,
     repairs: Mapping[str, RepairRun],
     calls: Mapping[str, list[GeminiCall]] | None = None,
@@ -98,7 +99,7 @@ def build_migration_run(
     """
     calls, not_converted, blocked_by = calls or {}, dict(not_converted or {}), blocked_by or {}
     errors = errors or {}
-    routes = routes_for(objects)
+    routes = routes if routes is not None else routes_for(objects)   # the dialect's routes (decision 14)
     outcomes = []
     for obj in objects:
         route, base = routes[obj.object_id], {"object_id": obj.object_id, "type": obj.type,
