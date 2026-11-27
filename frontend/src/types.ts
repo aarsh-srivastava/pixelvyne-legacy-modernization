@@ -140,3 +140,28 @@ export interface MigrationRun {
   readiness: { objects: ReadinessObject[]; findings: ReadinessFinding[]; can_proceed: string[]; cannot_proceed: string[] }
   tickets: Ticket[]
 }
+
+// ---- expert fixes (G10 part 2): the verdict is a contract TicketStatus
+
+export interface Retest {
+  object_id: string
+  before: string
+  after: string | null
+  how: string
+}
+
+export interface Fix {
+  id: string
+  run_id: string
+  object_id: string
+  ticket_id: string
+  status: 'queued' | 'running' | 'done' | 'failed'
+  verdict: 'verified' | 'verified_impact_incomplete' | 'still_needs_intervention' | null
+  reason: string | null
+  error: string | null
+  shown_code: string
+  submitted_by: string | null
+  result: { fix: { final_validation: { passed: number; failed: number } | null } | null; retested: Retest[] } | null
+  created_at: string
+  finished_at: string | null
+}

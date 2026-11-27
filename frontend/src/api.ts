@@ -1,4 +1,4 @@
-import type { Project, Run, RunCreated, RunSummary, SourceFileInfo } from './types'
+import type { Fix, Project, Run, RunCreated, RunSummary, SourceFileInfo } from './types'
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? ''
 
@@ -51,5 +51,10 @@ export const api = {
   startRun: (projectId: string) => call<RunCreated>(`/api/v1/projects/${projectId}/runs`, { method: 'POST' }),
   listRuns: (projectId: string) => call<RunSummary[]>(`/api/v1/projects/${projectId}/runs`),
   getRun: (runId: string) => call<Run>(`/api/v1/runs/${runId}`),
+  submitFix: (runId: string, objectId: string, code: string) =>
+    call<Fix>(`/api/v1/runs/${runId}/tickets/${encodeURIComponent(objectId)}/fixes`, json({ code })),
+  listFixes: (runId: string, objectId: string) =>
+    call<Fix[]>(`/api/v1/runs/${runId}/tickets/${encodeURIComponent(objectId)}/fixes`),
+  getFix: (fixId: string) => call<Fix>(`/api/v1/fixes/${fixId}`),
   reportUrl: (runId: string, format: 'html' | 'json') => `${BASE}/api/v1/runs/${runId}/report?format=${format}`,
 }

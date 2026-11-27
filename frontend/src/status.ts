@@ -20,7 +20,12 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
     case 'passed':
     case 'completed':
     case 'verified':
+    case 'done':
       return 'good'
+    case 'verified_impact_incomplete':
+      return 'info'
+    case 'still_needs_intervention':
+      return 'bad'
     case 'passed_needs_review':
     case 'queued':
     case 'running':

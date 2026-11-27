@@ -3,6 +3,7 @@ import { api } from '../api'
 import { Badge, Empty, ErrorBox } from '../components/ui'
 import { href } from '../router'
 import { shortName } from '../status'
+import { FixPanel } from './FixPanel'
 import type { Run, Ticket } from '../types'
 
 export function TicketPage({ runId, objectId }: { runId: string; objectId: string }) {
@@ -85,6 +86,8 @@ export function TicketView({ run, ticket }: { run: Run; ticket: Ticket }) {
         {!ticket.blocks.length && !impact.dependents.length && !impact.fired_by.length && !impact.references.length
           && !ticket.causes.length ? <Empty>Nothing else depends on this object.</Empty> : null}
       </div>
+
+      <FixPanel runId={run.id} ticket={ticket} />
     </section>
   )
 }

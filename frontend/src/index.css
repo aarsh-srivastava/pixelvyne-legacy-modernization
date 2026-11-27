@@ -101,3 +101,8 @@ code.line { background: var(--code-bg); padding: 0.1rem 0.3rem; border-radius: 4
 .sev-blocker { color: var(--bad); }
 .sev-requires_decision, .sev-review_required { color: var(--warn); }
 .sev-warning { color: var(--info); }
+
+.code-input { width: 100%; font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace; font-size: 0.85rem;
+  padding: 0.6rem; border: 1px solid var(--line); border-radius: 6px; margin-bottom: 0.6rem; }
+.fix { border-top: 1px solid var(--line); padding: 0.7rem 0; }
+.sr-only { position: absolute; width: 1px; height: 1px; overflow: hidden; clip: rect(0 0 0 0); }
