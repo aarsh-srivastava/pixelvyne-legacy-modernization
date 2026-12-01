@@ -1,0 +1,107 @@
+"""The report for a whole migration run (plan, Phase 2): the evidence per converted object, then
+every object's outcome, the readiness report and the repair tickets.
+
+Aarsh's decision of 30 Nov: migration_report.py stays his and unchanged. This module only *calls*
+its ``render_report()`` for the evidence page and adds its own sections after the evidence,
+just before the page's footer. That is safe to find: render_report escapes every text it shows,
+so the page has exactly one literal ``<footer>`` (checked; anything else is an error, never a
+silently wrong page). The page's stylesheet (migration_report._CSS) is reused read-only.
+
+Every text from the run goes through ``html.escape`` (tests/test_report_xss.py).
+"""
+
+from __future__ import annotations
+
+from datetime import datetime, timezone
+from html import escape
+
+from app.contracts import CONTRACT_VERSION
+from app.reporting.migration_report import _CSS, render_report
+
+_SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
+_STATUS_PILL = {"passed": "ok", "passed_needs_review": "warn", "needs_human": "warn", "not_converted": "", "error": "bad"}
+_STATUS_WORD = {"passed": "passed", "passed_needs_review": "passed, needs sign-off", "needs_human": "needs human",
+                "not_converted": "not converted", "error": "error"}
+
+
+def _short(object_id: str) -> str:
+    return object_id.split(".")[-1].split(":")[-1]
+
+
+def readiness_html(readiness) -> str:
+    """The readiness report (G9): what can proceed, and every finding with its file line."""
+    rows = "".join(
+        f"<tr><td><span class='pill {_SEVERITY_PILL.get(f.severity.value, '')}'>{escape(f.severity.value.replace('_', ' '))}"
+        f"</span><div class='muted'>{escape(f.code.value)}</div></td>"
+        f"<td><code>{escape(f.source_file or '-')}{':' + str(f.line) if f.line else ''}</code>"
+        f"<div>{escape(_short(f.object_id))}</div></td>"
+        f"<td>{'<code>' + escape(f.text) + '</code><br>' if f.text else ''}{escape(f.detail)}</td></tr>"
+        for f in readiness.findings)
+    stops = ", ".join(escape(_short(i)) for i in readiness.cannot_proceed) or "none"
+    table = (f"<div class='scroll'><table><tr><th>Severity</th><th>Where</th><th>Finding</th></tr>{rows}</table></div>"
+             if rows else "<p class='muted'>No findings: nothing in the code needs a decision before converting.</p>")
+    return (f"<section><h2>Readiness</h2><p class='muted'>{len(readiness.can_proceed)} object(s) can proceed; "
+            f"cannot proceed: {stops}.</p>{table}</section>")
+
+
+def tickets_html(tickets) -> str:
+    """One card per repair ticket (G6): where, why, how to reproduce, what it affects."""
+    if not tickets:
+        return "<section><h2>Repair tickets</h2><p class='muted'>No tickets: nothing needs a person.</p></section>"
+    cards = []
+    for t in tickets:
+        loc = t.location
+        hints = "".join(f"<li>{escape(h.text)}</li>" for h in t.hints)
+        repro = "\n".join(t.reproduce.oracle_sql)
+        affects = ", ".join(escape(_short(b)) for b in t.blocks) or "nothing else in this run"
+        incomplete = ("" if t.impact.impact_complete else
+                      f"<div class='banner'>Impact analysis incomplete: {escape('; '.join(t.impact.incomplete_reasons))}</div>")
+        cards.append(
+            f"<article class='obj'><div class='obj-h'><h3>{escape(_short(t.object_id))}</h3>"
+            f"<span class='pill warn'>{escape(t.status.value)}</span></div>"
+            f"<p class='muted'><code>{escape(loc.source_file or '-')}{' line ' + str(loc.file_line) if loc.file_line else ''}</code>"
+            f"{' · <code>' + escape(loc.text) + '</code>' if loc.text else ''}</p>"
+            f"<p>{escape(t.route_reason.reason)}</p>"
+            f"<p><b>Blocks:</b> {affects}</p>{incomplete}"
+            f"{'<h4>Hints</h4><ul class=review>' + hints + '</ul>' if hints else ''}"
+            f"{'<h4>Reproduce on Oracle</h4><pre>' + escape(repro) + '</pre>' if repro else ''}</article>")
+    return f"<section><h2>Repair tickets</h2><div style='display:grid;gap:14px'>{''.join(cards)}</div></section>"
+
+
+def outcomes_html(run) -> str:
+    rows = "".join(
+        f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
+        f"<td><span class='pill {_STATUS_PILL.get(o.status.value, '')}'>"
+        f"{escape('blocked' if o.status.value == 'not_converted' and o.blocked_by else _STATUS_WORD.get(o.status.value, o.status.value))}"
+        f"</span></td><td>{escape(o.reason or '')}</td></tr>" for o in run.objects)
+    return (f"<section><h2>Every object</h2><div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
+            f"<th>Why</th></tr>{rows}</table></div></section>")
+
+
+def render_run_report(run, *, descriptions: dict[str, str] | None = None, generated_at: datetime | None = None) -> str:
+    """The downloadable report for a whole MigrationRun: the evidence per converted object (as
+    render_report), then every object's outcome, the readiness report and the repair tickets.
+    A run in which nothing was converted still gets a report (its readiness and tickets)."""
+    extra = outcomes_html(run) + readiness_html(run.readiness) + tickets_html(run.tickets)
+    repairs = [o.repair for o in run.objects if o.repair]
+    if repairs:
+        page = render_report(repairs, descriptions=descriptions, generated_at=generated_at)
+        return _insert_before_footer(page, extra)
+    when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
+    problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
+    return (
+        f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+        f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+        f"<title>PixelVyne migration report</title><style>{_CSS}</style></head><body><main>"
+        f'<header><span class="eyebrow">generated {escape(when)}</span><h1>PixelVyne migration report</h1>'
+        f"<p class='muted'>No object was converted in this run.</p></header>"
+        f"{'<div class=banner><b>The run did not start:</b><ul>' + problems + '</ul></div>' if problems else ''}"
+        f"{extra}<footer>Contract {escape(CONTRACT_VERSION)}.</footer></main></body></html>")
+
+
+def _insert_before_footer(page: str, sections: str) -> str:
+    """``sections`` placed after the evidence, before the footer of a render_report page."""
+    if page.count("<footer>") != 1:
+        raise ValueError("render_report's page no longer has exactly one <footer>; run_report must be updated")
+    at = page.index("<footer>")
+    return page[:at] + sections + page[at:]

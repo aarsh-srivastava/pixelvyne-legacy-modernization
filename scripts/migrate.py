@@ -156,7 +156,7 @@ def exit_status(run: MigrationRun) -> tuple[int, str]:
 
 
 def write_outputs(run: MigrationRun, out_dir: Path) -> list[Path]:
-    from app.reporting.migration_report import render_run_report
+    from app.reporting.run_report import render_run_report
     from app.validation.golden_tests import GOLDEN_TESTS
 
     out_dir.mkdir(parents=True, exist_ok=True)

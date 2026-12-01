@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from app.reporting.migration_report import render_run_report
+from app.reporting.run_report import render_run_report
 from tests.test_migration_runs import api, app_db  # noqa: F401 - fixtures
 from tests.test_migration_runs import sample_run
 

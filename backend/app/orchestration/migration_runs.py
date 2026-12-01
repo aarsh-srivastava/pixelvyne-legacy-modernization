@@ -260,8 +260,8 @@ def summary(result: dict[str, Any] | None) -> dict[str, Any] | None:
 
 def report_html(result: dict[str, Any]) -> str:
     """The HTML report for a stored run: the evidence per converted object, every object's
-    outcome, the readiness report and the repair tickets (migration_report.render_run_report)."""
-    from app.reporting.migration_report import render_run_report
+    outcome, the readiness report and the repair tickets (reporting.run_report.render_run_report)."""
+    from app.reporting.run_report import render_run_report
     from app.validation.golden_tests import GOLDEN_TESTS
 
     run = MigrationRun.model_validate(result)
