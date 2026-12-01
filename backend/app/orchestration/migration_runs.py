@@ -4,7 +4,8 @@ The lifecycle (``MigrationRunRecord.status``)::
 
     queued ──worker picks it up──> running ──engine returns──> completed  (result = MigrationRun JSON)
                                       └──engine raises / time limit──> failed  (error = what to tell the user)
-    queued or running for longer than STALE_AFTER ──> failed ("the worker stopped ...")
+    queued for longer than STALE_AFTER ──> failed ("no worker picked it up ...")
+    running with no heartbeat for leases.LEASE_TIMEOUT ──> failed ("the worker stopped ...")
     cancelled: reserved; nothing sets it yet.
 
 Rules this module keeps (sprint plan of 26 Nov):
@@ -12,7 +13,11 @@ Rules this module keeps (sprint plan of 26 Nov):
 * at most one queued or running run per project (the database's partial unique index);
 * the run id is not the Celery task id: ``job_id`` (= the task id) tracks the execution;
 * the result is the engine's MigrationRun, stored whole and unchanged, with its contract version;
-* a run is never executed twice: a redelivered task finds it running and marks it failed.
+* a run is never executed twice, and only its live worker finishes it (orchestration/leases.py):
+  the worker claims it with one conditional UPDATE and keeps a heartbeat; a redelivered task
+  leaves a run whose worker is alive alone and fails one whose worker is gone; a stale check
+  never fails a run that is still beating; a worker that lost its run (failed meanwhile) does
+  not overwrite the failure with a late result. Every change of status is one UPDATE ... WHERE.
 """
 
 from __future__ import annotations
@@ -20,7 +25,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timedelta, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -30,18 +35,22 @@ from sqlalchemy.orm import Session
 from app.contracts import MigrationInputError, MigrationRun, SourceFile, Stage
 from app.database.models import Job, MigrationRunRecord, SourceFile as SourceFileRow
 from app.database.session import SessionLocal
+from app.orchestration import leases
 from app.orchestration.job_tracking import update_job
 from app.safe_errors import describe
 
 log = logging.getLogger(__name__)
 
-#: Longer than the Celery hard limit (15 min) plus queueing: a run this old that is still queued or
-#: running has lost its worker.
+#: A run still queued after this long was never picked up by a worker. (A running run is judged by
+#: its heartbeat instead: leases.LEASE_TIMEOUT.)
 STALE_AFTER = timedelta(minutes=20)
 STALE_MESSAGE = ("The worker stopped before this run finished (it was {status} for over "
                  f"{int(STALE_AFTER.total_seconds() // 60)} minutes). Start a new run.")
+STALE_RUNNING_MESSAGE = ("The worker stopped before this run finished (no sign of life from it for over "
+                         "{minutes} minutes). Start a new run.")
 REDELIVERED_MESSAGE = ("The worker stopped during this run and the task was delivered again; it was not "
                        "run twice. Start a new run.")
+M = MigrationRunRecord
 
 EngineFn = Callable[..., MigrationRun]
 
@@ -68,7 +77,7 @@ class ActiveRunExists(RuntimeError):
 
 
 def _now() -> datetime:
-    return datetime.now(timezone.utc)
+    return leases.now()
 
 
 def active_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord | None:
@@ -118,27 +127,39 @@ def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
 
 def fail_to_queue(db: Session, run: MigrationRunRecord) -> None:
     """The broker refused the task: the run can never start, so it must not stay queued."""
-    _finish(db, run, status="failed", error="The run could not be queued (the job queue is not reachable). "
-                                            "Start it again once the worker is up.")
+    _finish(db, run, [M.status == "queued"], status="failed",
+            error="The run could not be queued (the job queue is not reachable). Start it again once the worker is up.")
 
 
 def mark_if_stale(db: Session, run: MigrationRunRecord, *, now: datetime | None = None) -> bool:
-    """Fail a run whose worker is gone, so nothing shows "running" for ever. True if it changed."""
-    if run.status not in ("queued", "running"):
-        return False
-    since = run.started_at or run.created_at
-    if since is None or (now or _now()) - since <= STALE_AFTER:
-        return False
-    _finish(db, run, status="failed", error=STALE_MESSAGE.format(status=run.status))
-    return True
+    """Fail a run whose worker is gone, so nothing shows "running" for ever. True if it changed.
+
+    queued: older than STALE_AFTER. running: no heartbeat for leases.LEASE_TIMEOUT, however long it
+    has been running (a slow worker that still beats is left alone). Re-checked inside the UPDATE."""
+    at = now or _now()
+    if run.status == "queued":
+        if run.created_at is not None and at - run.created_at <= STALE_AFTER:
+            return False
+        return _finish(db, run, [M.status == "queued", M.created_at < at - STALE_AFTER], status="failed",
+                       error=STALE_MESSAGE.format(status="queued"))
+    if run.status == "running":
+        if leases.is_alive(run, at):
+            return False
+        minutes = max(1, int(leases.LEASE_TIMEOUT.total_seconds() // 60))
+        return _finish(db, run, [M.status == "running", leases.not_alive(M, at)], status="failed",
+                       error=STALE_RUNNING_MESSAGE.format(minutes=minutes))
+    return False
 
 
-def _finish(db: Session, run: MigrationRunRecord, *, status: str, error: str | None = None,
-            result: dict[str, Any] | None = None, contract_version: str | None = None) -> None:
-    run.status, run.error, run.finished_at = status, error, _now()
+def _finish(db: Session, run: MigrationRunRecord, where: list, *, status: str, error: str | None = None,
+            result: dict[str, Any] | None = None, contract_version: str | None = None) -> bool:
+    """Set the run's final state only if ``where`` still holds (one UPDATE); then its job and alert.
+    False, and nothing written, if the run had already moved on."""
+    values: dict[str, Any] = {"status": status, "error": error, "finished_at": _now()}
     if result is not None:
-        run.result, run.contract_version = result, contract_version
-    db.commit()
+        values.update(result=result, contract_version=contract_version)
+    if not leases.transition(db, run, where, values):
+        return False
     if run.job_id:
         fields: dict[str, Any] = {"status": "succeeded" if status == "completed" else "failed",
                                   "stage": "done" if status == "completed" else "stopped",
@@ -150,6 +171,7 @@ def _finish(db: Session, run: MigrationRunRecord, *, status: str, error: str | N
         from app.observability import alert
 
         alert("run failed", error or "no reason recorded", run=run.id, project=run.project_id)
+    return True
 
 
 class JobProgress:
@@ -187,30 +209,39 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
         run = db.get(MigrationRunRecord, uuid.UUID(str(run_id)))
         if run is None:
             return "missing"
-        if run.status == "running":           # acks_late redelivery after a worker died mid-run
-            _finish(db, run, status="failed", error=REDELIVERED_MESSAGE)
+        if run.status == "running":           # acks_late redelivery: is the first worker still alive?
+            if leases.is_alive(run):
+                log.info("run %s: delivered again while its worker is alive; left to that worker", run.id)
+                return run.status
+            _finish(db, run, [M.status == "running", leases.not_alive(M)], status="failed", error=REDELIVERED_MESSAGE)
             return run.status
         if run.status != "queued":            # completed, failed or cancelled: nothing to do
             return run.status
-        run.status, run.started_at = "running", _now()
-        db.commit()
+        lease = leases.claim(db, run)
+        if lease is None:                     # another delivery claimed it first
+            return run.status
         if run.job_id:
             update_job(run.job_id, status="running", stage="starting", progress=1)
         sources = [SourceFile.of(i["path"], i["content"]) for i in run.inputs]
-        try:
-            result = engine(sources, admin_url=admin_url or settings.TARGET_DATABASE_URL,
-                            pv_env=pv_env if pv_env is not None else settings.PV_ENV,
-                            run_id=f"pv-{run.id.hex}", progress=JobProgress(run.job_id))
-        except MigrationInputError as exc:     # unusable input: its message names files and objects
-            _finish(db, run, status="failed", error=f"The input cannot be migrated: {exc}")
-        except Exception as exc:  # noqa: BLE001 - a crash is the run's outcome, never the worker's
-            log.warning("migration run %s stopped: %s", run.id, describe(exc))
-            message = str(exc) if exc.__class__.__name__ == "DemoModeRefused" else \
-                f"The run stopped unexpectedly ({type(exc).__name__}). Nothing was kept; start a new run."
-            _finish(db, run, status="failed", error=message)
-        else:
-            _finish(db, run, status="completed", result=result.model_dump(mode="json"),
-                    contract_version=result.contract_version)
+        outcome: dict[str, Any]
+        with leases.Heartbeat(M, run.id, lease, SessionLocal):
+            try:
+                result = engine(sources, admin_url=admin_url or settings.TARGET_DATABASE_URL,
+                                pv_env=pv_env if pv_env is not None else settings.PV_ENV,
+                                run_id=f"pv-{run.id.hex}", progress=JobProgress(run.job_id))
+            except MigrationInputError as exc:     # unusable input: its message names files and objects
+                outcome = {"status": "failed", "error": f"The input cannot be migrated: {exc}"}
+            except Exception as exc:  # noqa: BLE001 - a crash is the run's outcome, never the worker's
+                log.warning("migration run %s stopped: %s", run.id, describe(exc))
+                message = str(exc) if exc.__class__.__name__ == "DemoModeRefused" else \
+                    f"The run stopped unexpectedly ({type(exc).__name__}). Nothing was kept; start a new run."
+                outcome = {"status": "failed", "error": message}
+            else:
+                outcome = {"status": "completed", "result": result.model_dump(mode="json"),
+                           "contract_version": result.contract_version}
+        if not _finish(db, run, [M.status == "running", M.lease == lease], **outcome):
+            log.warning("run %s: the worker finished after the run was marked %s; its late %s result was "
+                        "not kept", run.id, run.status, outcome["status"])
         return run.status
 
 

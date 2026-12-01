@@ -119,6 +119,10 @@ class MigrationRunRecord(Base):
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
     started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The execution that owns the run while it is running (orchestration/leases.py): only it may
+    #: finish the run, and ``heartbeat_at`` is its last sign of life.
+    lease: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 FIX_STATES = ("queued", "running", "done", "failed")
@@ -154,7 +158,10 @@ class FixVerificationRecord(Base):
     result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     error: Mapped[str | None] = mapped_column(Text, nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)          # as MigrationRunRecord
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
 
 
 ROLES = ("viewer", "engineer", "admin")

@@ -8,6 +8,10 @@
   the redacted copy stays. Never raises for the fix's own failures.
 
 A fix never changes the run (its tickets stay open, contract 0.8): the verdict lives here.
+
+Who may change a fix's status follows orchestration/leases.py, as for runs: one claim, a
+heartbeat, a final state written only by the worker that still owns the check, and a stale check
+(``mark_if_stale``, used by the API) that never fails a check whose worker is still beating.
 """
 
 from __future__ import annotations
@@ -15,7 +19,7 @@ from __future__ import annotations
 import logging
 import uuid
 from collections.abc import Callable
-from datetime import datetime, timezone
+from datetime import datetime, timedelta
 from typing import Any
 
 from sqlalchemy import select
@@ -25,6 +29,7 @@ from app.contracts import SourceFile
 from app.contracts.readiness import redact
 from app.database.models import FixVerificationRecord, Job, MigrationRunRecord
 from app.database.session import SessionLocal
+from app.orchestration import leases
 from app.orchestration.job_tracking import update_job
 from app.safe_errors import describe
 
@@ -32,6 +37,12 @@ log = logging.getLogger(__name__)
 
 #: The longest fix accepted (characters): a routine, view or trigger, not a schema dump.
 MAX_FIX_CHARS = 200_000
+#: A fix still queued after this long was never picked up by a worker.
+STALE_AFTER = timedelta(minutes=20)
+STALE_QUEUED = "No worker picked up this fix for over 20 minutes; submit it again."
+STALE_RUNNING = "The worker stopped while checking this fix (no sign of life from it); submit it again."
+REDELIVERED = "The worker stopped while checking this fix; submit it again."
+F = FixVerificationRecord
 
 
 class FixNotAccepted(ValueError):
@@ -68,15 +79,29 @@ def submit_fix(db: Session, run_id: uuid.UUID, object_id: str, code: str,
 
 
 def fail_to_queue(db: Session, fix: FixVerificationRecord) -> None:
-    _finish(db, fix, status="failed", error="The job queue was not reachable; the fix was not checked.")
+    _finish(db, fix, [F.status == "queued"], status="failed",
+            error="The job queue was not reachable; the fix was not checked.")
 
 
-def _finish(db: Session, fix: FixVerificationRecord, **fields: Any) -> None:
-    for key, value in fields.items():
-        setattr(fix, key, value)
-    fix.code = None                         # only the redacted copy is kept
-    fix.finished_at = datetime.now(timezone.utc)
-    db.commit()
+def mark_if_stale(db: Session, fix: FixVerificationRecord, *, now: datetime | None = None) -> bool:
+    """Fail a fix check whose worker is gone (as migration_runs.mark_if_stale). True if it changed."""
+    at = now or leases.now()
+    if fix.status == "queued":
+        if fix.created_at is not None and at - fix.created_at <= STALE_AFTER:
+            return False
+        return _finish(db, fix, [F.status == "queued", F.created_at < at - STALE_AFTER], status="failed",
+                       error=STALE_QUEUED)
+    if fix.status == "running" and not leases.is_alive(fix, at):
+        return _finish(db, fix, [F.status == "running", leases.not_alive(F, at)], status="failed",
+                       error=STALE_RUNNING)
+    return False
+
+
+def _finish(db: Session, fix: FixVerificationRecord, where: list, **fields: Any) -> bool:
+    """Write the final state only if ``where`` still holds (one UPDATE); False if it had moved on."""
+    values = dict(fields, code=None, finished_at=leases.now())     # only the redacted copy is kept
+    if not leases.transition(db, fix, where, values):
+        return False
     if fix.status == "failed":
         from app.observability import alert
 
@@ -85,6 +110,7 @@ def _finish(db: Session, fix: FixVerificationRecord, **fields: Any) -> None:
         update_job(fix.job_id, status="succeeded" if fix.status == "done" else "failed",
                    stage="done" if fix.status == "done" else "stopped", error=fix.error,
                    **({"progress": 100} if fix.status == "done" else {}))
+    return True
 
 
 def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
@@ -99,32 +125,41 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
         fix = db.get(FixVerificationRecord, uuid.UUID(str(fix_id)))
         if fix is None:
             return "missing"
-        if fix.status != "queued":          # done, failed, or a redelivery of a running check
-            if fix.status == "running":
-                _finish(db, fix, status="failed", error="The worker stopped while checking this fix; submit it again.")
+        if fix.status == "running":         # a redelivery: leave a live check alone, fail a dead one
+            if not leases.is_alive(fix):
+                _finish(db, fix, [F.status == "running", leases.not_alive(F)], status="failed", error=REDELIVERED)
             return fix.status
-        fix.status = "running"
-        db.commit()
+        if fix.status != "queued":          # done or failed
+            return fix.status
+        code = fix.code or ""
+        lease = leases.claim(db, fix)
+        if lease is None:
+            return fix.status
         if fix.job_id:
             update_job(fix.job_id, status="running", stage="checking the fix", progress=10)
         run = db.get(MigrationRunRecord, fix.run_id)
         sources = [SourceFile.of(i["path"], i["content"]) for i in run.inputs]
-        try:
-            outcome = verify(sources, run_id=f"pv-{run.id.hex}", ticket_id=fix.ticket_id, fixed_code=fix.code or "",
-                             admin_url=admin_url or settings.TARGET_DATABASE_URL,
-                             pv_env=pv_env if pv_env is not None else settings.PV_ENV,
-                             submitted_by=fix.submitted_by)
-        except FixRefused as exc:
-            _finish(db, fix, status="failed", error=redact(f"The fix cannot be checked: {exc}"))
-        except Exception as exc:  # noqa: BLE001 - a crash is the check's outcome, never the worker's
-            log.warning("fix %s stopped: %s", fix.id, describe(exc))
-            message = str(exc) if exc.__class__.__name__ == "DemoModeRefused" else \
-                f"Checking the fix stopped unexpectedly ({type(exc).__name__}); submit it again."
-            _finish(db, fix, status="failed", error=message)
-        else:
-            _finish(db, fix, status="done", verdict=outcome.status.value, reason=outcome.reason,
-                    result={"fix": outcome.fix.model_dump(mode="json") if outcome.fix else None,
-                            "retested": [r.__dict__ for r in outcome.retested]})
+        outcome: dict[str, Any]
+        with leases.Heartbeat(F, fix.id, lease, SessionLocal):
+            try:
+                checked = verify(sources, run_id=f"pv-{run.id.hex}", ticket_id=fix.ticket_id, fixed_code=code,
+                                 admin_url=admin_url or settings.TARGET_DATABASE_URL,
+                                 pv_env=pv_env if pv_env is not None else settings.PV_ENV,
+                                 submitted_by=fix.submitted_by)
+            except FixRefused as exc:
+                outcome = {"status": "failed", "error": redact(f"The fix cannot be checked: {exc}")}
+            except Exception as exc:  # noqa: BLE001 - a crash is the check's outcome, never the worker's
+                log.warning("fix %s stopped: %s", fix.id, describe(exc))
+                message = str(exc) if exc.__class__.__name__ == "DemoModeRefused" else \
+                    f"Checking the fix stopped unexpectedly ({type(exc).__name__}); submit it again."
+                outcome = {"status": "failed", "error": message}
+            else:
+                outcome = {"status": "done", "verdict": checked.status.value, "reason": checked.reason,
+                           "result": {"fix": checked.fix.model_dump(mode="json") if checked.fix else None,
+                                      "retested": [r.__dict__ for r in checked.retested]}}
+        if not _finish(db, fix, [F.status == "running", F.lease == lease], **outcome):
+            log.warning("fix %s: the check finished after it was marked %s; its late result was not kept",
+                        fix.id, fix.status)
         return fix.status
 
 

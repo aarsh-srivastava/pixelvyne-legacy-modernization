@@ -46,7 +46,10 @@ def submit_fix(run_id: uuid.UUID, object_id: str, body: FixSubmit, request: Requ
 
 @router.get("/runs/{run_id}/tickets/{object_id}/fixes", response_model=list[FixOut])
 def list_fixes(run_id: uuid.UUID, object_id: str, db: Session = Depends(get_db)) -> list[FixOut]:
-    return [FixOut.model_validate(f) for f in fix_runs.fixes_for(db, run_id, object_id)]
+    fixes = fix_runs.fixes_for(db, run_id, object_id)
+    for f in fixes:
+        fix_runs.mark_if_stale(db, f)
+    return [FixOut.model_validate(f) for f in fixes]
 
 
 @router.get("/fixes/{fix_id}", response_model=FixOut)
@@ -54,4 +57,5 @@ def get_fix(fix_id: uuid.UUID, db: Session = Depends(get_db)) -> FixOut:
     fix = db.get(FixVerificationRecord, fix_id)
     if fix is None:
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Fix not found")
+    fix_runs.mark_if_stale(db, fix)
     return FixOut.model_validate(fix)

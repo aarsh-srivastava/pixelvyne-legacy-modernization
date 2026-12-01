@@ -30,7 +30,7 @@ from app.contracts import MigrationInputError, MigrationRun  # noqa: E402
 from app.database import Base  # noqa: E402
 from app.database.models import Job, MigrationRunRecord  # noqa: E402
 from app.database.session import get_db  # noqa: E402
-from app.orchestration import job_tracking, migration_runs  # noqa: E402
+from app.orchestration import job_tracking, leases, migration_runs  # noqa: E402
 
 ADMIN_URL = os.getenv("PV_TEST_ADMIN_URL", "postgresql://sandbox:sandbox@localhost:5433/postgres")
 FIXTURE = Path(__file__).with_name("fixtures") / "migration_run_sample.json"
@@ -208,8 +208,9 @@ def test_a_second_run_is_refused_while_one_is_queued_or_running_then_allowed(api
     first = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
     again = api.post(f"/api/v1/projects/{project}/runs")
     assert again.status_code == 409 and first in again.json()["detail"]
-    with session() as db:   # running counts as active too
-        db.get(MigrationRunRecord, uuid.UUID(first)).status = "running"
+    with session() as db:   # running (with a live worker) counts as active too
+        row = db.get(MigrationRunRecord, uuid.UUID(first))
+        row.status, row.started_at = "running", leases.now()
         db.commit()
     assert api.post(f"/api/v1/projects/{project}/runs").status_code == 409
     with session() as db:
@@ -290,9 +291,12 @@ def test_a_run_whose_worker_is_gone_is_reported_failed_not_running_for_ever(api,
         run = db.get(MigrationRunRecord, uuid.UUID(run_id))
         old = run.created_at - migration_runs.STALE_AFTER - timedelta(minutes=1)
         run.status, run.created_at, run.started_at = state, old, old if state == "running" else None
+        run.heartbeat_at = old if state == "running" else None
         db.commit()
     got = api.get(f"/api/v1/runs/{run_id}").json()
-    assert got["status"] == "failed" and got["error"] == migration_runs.STALE_MESSAGE.format(status=state)
+    expected = migration_runs.STALE_MESSAGE.format(status=state) if state == "queued" else \
+        migration_runs.STALE_RUNNING_MESSAGE.format(minutes=3)
+    assert got["status"] == "failed" and got["error"] == expected
     assert api.post(f"/api/v1/projects/{project}/runs").status_code == 202   # and the project is free again
 
 
