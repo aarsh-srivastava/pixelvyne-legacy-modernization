@@ -173,6 +173,54 @@ def test_unusable_input_that_quotes_the_source_shows_no_credential(api, app_db, 
     assert "cannot be migrated" in json.loads(outputs["GET run"])["error"]
 
 
+def _altered(secret: str) -> dict[str, str]:
+    """The forms a secret can leak in besides itself (Aarsh, 30 Nov: partial or altered values)."""
+    import base64
+    from urllib.parse import quote
+
+    return {"upper": secret.upper(), "lower": secret.lower(), "url-encoded": quote(secret + "@#", safe="")[:-6],
+            "base64": base64.b64encode(secret.encode()).decode(), "first 10": secret[:10], "last 9": secret[-9:]}
+
+
+@pytest.mark.parametrize("error", ["input", "demo_refused"])
+def test_an_error_shown_to_users_carrying_altered_or_partial_credentials_shows_none_of_them(
+        api, app_db, planted_env, caplog, capfd, error):
+    """An error whose message IS shown (unusable input, the demo refusing) carries each configured
+    secret upper-cased, lower-cased, URL-encoded, base64-encoded and cut short, and a connection
+    URL cut before its @: none of it may be shown, stored or logged."""
+    caplog.set_level(logging.DEBUG)
+    forms = {f"{name} {kind}": text for name in ("oracle", "gemini", "redis")
+             for kind, text in _altered(ENV_SECRETS[name]).items()}
+    cut_url = f"postgresql://svc:{ENV_SECRETS['oracle']}"[:-3]
+
+    message = " | ".join(forms.values()) + " | " + cut_url
+
+    class DemoModeRefused(RuntimeError):
+        pass
+
+    def engine(sources, *, admin_url, pv_env, run_id, progress=None):
+        from app.contracts import MigrationInputError
+
+        raise MigrationInputError(message) if error == "input" else DemoModeRefused(message)
+
+    project, run_id, status, _ = _run(api, {"a.sql": "CREATE TABLE t (x NUMBER);"}, engine=engine)
+    assert status == "failed"
+    outputs = _collect(api, app_db, project, run_id)
+    printed = capfd.readouterr()
+    outputs["logs"] = "\n".join(r.getMessage() + (f" {r.exc_text}" if r.exc_text else "") for r in caplog.records)
+    outputs["stdout"], outputs["stderr"] = printed.out, printed.err
+    from app.observability import SafeFormatter
+
+    formatted = SafeFormatter(as_json=False)
+    outputs["formatted logs"] = "\n".join(formatted.format(r) for r in caplog.records)
+    for where, text in outputs.items():
+        leaked = [kind for kind, form in forms.items() if form.lower() in text.lower()]
+        assert not leaked, f"{where}: {leaked}"
+        assert ENV_SECRETS["oracle"][:8] not in text, where
+    shown = json.loads(outputs["GET run"])["error"]
+    assert shown.count("<redacted>") >= len(forms), shown     # the message is shown, with every form masked
+
+
 # --- the rules behind it (C2: declarations; every outcome string) -------------------------
 
 def test_the_run_record_never_carries_a_password_from_the_customers_code():

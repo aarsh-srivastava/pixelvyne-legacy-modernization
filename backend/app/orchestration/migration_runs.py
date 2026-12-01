@@ -155,9 +155,11 @@ def _finish(db: Session, run: MigrationRunRecord, where: list, *, status: str, e
             result: dict[str, Any] | None = None, contract_version: str | None = None) -> bool:
     """Set the run's final state only if ``where`` still holds (one UPDATE); then its job and alert.
     False, and nothing written, if the run had already moved on."""
-    values: dict[str, Any] = {"status": status, "error": error, "finished_at": _now()}
+    from app.security.masking import mask, mask_deep
+
+    values: dict[str, Any] = {"status": status, "error": mask(error), "finished_at": _now()}
     if result is not None:
-        values.update(result=result, contract_version=contract_version)
+        values.update(result=mask_deep(result), contract_version=contract_version)
     if not leases.transition(db, run, where, values):
         return False
     if run.job_id:
@@ -203,9 +205,11 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
     failures: they become status "failed" with a message safe to show (type only for crashes)."""
     from app.config import settings
 
+    from app.security.masking import secrets_in_use
+
     if engine is None:
         from app.orchestration.demo_engine import run_demo_migration as engine
-    with SessionLocal() as db:
+    with secrets_in_use(admin_url or settings.TARGET_DATABASE_URL), SessionLocal() as db:
         run = db.get(MigrationRunRecord, uuid.UUID(str(run_id)))
         if run is None:
             return "missing"

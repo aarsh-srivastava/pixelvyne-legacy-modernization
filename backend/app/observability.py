@@ -2,8 +2,9 @@
 
 * ``setup_logging()``: one format for the API and the worker. JSON lines (time, level, logger,
   message, and the exception's type and frames) outside development, plain text on a
-  development machine; LOG_FORMAT overrides. Every line goes through the contract's redact()
-  last, so a credential that slipped into a message or a traceback never reaches the log.
+  development machine; LOG_FORMAT overrides. Every line goes through security.masking.mask()
+  last (the contract's redact() plus the configured secret values in any form), so a credential
+  that slipped into a message or a traceback never reaches the log.
 * ``alert(kind, text, **fields)``: always a WARNING log line "ALERT <kind>"; and, when
   ALERT_WEBHOOK_URL is set, a POST of {"text": ...} (the format Slack, Teams and Google Chat
   incoming webhooks accept), 5 s timeout, never raising: an alert must not fail the run.
@@ -18,7 +19,7 @@ import sys
 from datetime import datetime, timezone
 
 from app.config import settings
-from app.contracts.readiness import redact
+from app.security.masking import mask
 
 log = logging.getLogger("pixelvyne.alerts")
 
@@ -32,15 +33,15 @@ class SafeFormatter(logging.Formatter):
 
     def format(self, record: logging.LogRecord) -> str:
         if not self.as_json:
-            return redact(super().format(record)) or ""
+            return mask(super().format(record)) or ""
         # Each field is redacted before encoding, so the line stays valid JSON.
         body = {"time": datetime.fromtimestamp(record.created, timezone.utc).isoformat(timespec="milliseconds"),
-                "level": record.levelname, "logger": record.name, "message": redact(record.getMessage())}
+                "level": record.levelname, "logger": record.name, "message": mask(record.getMessage())}
         if record.exc_info:
-            body["exception"] = redact(self.formatException(record.exc_info))
+            body["exception"] = mask(self.formatException(record.exc_info))
         for key in ("run_id", "fix_id", "request_id"):
             if hasattr(record, key):
-                body[key] = redact(str(getattr(record, key)))
+                body[key] = mask(str(getattr(record, key)))
         return json.dumps(body, default=str)
 
 
@@ -60,7 +61,7 @@ def setup_logging(level: int = logging.INFO) -> None:
 def alert(kind: str, text: str, **fields: object) -> bool:
     """Tell the team something failed. True when a webhook accepted it."""
     detail = " ".join(f"{k}={v}" for k, v in fields.items())
-    message = redact(f"PixelVyne {kind}: {text}" + (f" ({detail})" if detail else "")) or ""
+    message = mask(f"PixelVyne {kind}: {text}" + (f" ({detail})" if detail else "")) or ""
     log.warning("ALERT %s %s", kind, message)
     url = settings.ALERT_WEBHOOK_URL
     if not url:

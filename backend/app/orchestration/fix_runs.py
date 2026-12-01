@@ -27,6 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.contracts import SourceFile
 from app.contracts.readiness import redact
+from app.security.masking import mask
 from app.database.models import FixVerificationRecord, Job, MigrationRunRecord
 from app.database.session import SessionLocal
 from app.orchestration import leases
@@ -82,7 +83,7 @@ def submit_fix(db: Session, run_id: uuid.UUID, object_id: str, code: str,
     db.add(job)
     db.flush()
     fix = FixVerificationRecord(run_id=run.id, object_id=object_id, ticket_id=ticket["ticket_id"], job_id=job.id,
-                                status="queued", code=code, shown_code=redact(code) or "",
+                                status="queued", code=code, shown_code=mask(code) or "",
                                 submitted_by=submitted_by)
     db.add(fix)
     db.commit()
@@ -110,7 +111,9 @@ def mark_if_stale(db: Session, fix: FixVerificationRecord, *, now: datetime | No
 
 def _finish(db: Session, fix: FixVerificationRecord, where: list, **fields: Any) -> bool:
     """Write the final state only if ``where`` still holds (one UPDATE); False if it had moved on."""
-    values = dict(fields, code=None, finished_at=leases.now())     # only the redacted copy is kept
+    from app.security.masking import mask_deep
+
+    values = dict(mask_deep(fields), code=None, finished_at=leases.now())     # only the masked copy is kept
     if not leases.transition(db, fix, where, values):
         return False
     if fix.status == "failed":
@@ -130,9 +133,11 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
     from app.config import settings
     from app.orchestration.human_fix import FixRefused
 
+    from app.security.masking import secrets_in_use
+
     if verify is None:
         from app.orchestration.demo_engine import verify_demo_fix as verify
-    with SessionLocal() as db:
+    with secrets_in_use(admin_url or settings.TARGET_DATABASE_URL), SessionLocal() as db:
         fix = db.get(FixVerificationRecord, uuid.UUID(str(fix_id)))
         if fix is None:
             return "missing"

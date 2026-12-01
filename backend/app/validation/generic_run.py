@@ -17,6 +17,16 @@ results are computed from the customer's rows. Synthetic inputs (NULL, '', a mis
 type boundaries) stay as they are, so a case can still be reproduced from the report and
 the recording.
 
+Review of 30 Nov (Aarsh), what else counts as a sampled value:
+* the same value in another type or form: 101, Decimal('101.0'), '101', ' Ann Smith', 'ANN SMITH',
+  a date and the datetime at its midnight (``_normal``);
+* a value that contains a sampled text (4 characters or more), and a list or dict holding one;
+* a sampled value quoted inside any message the report carries: every difference's reason (all
+  classes, not only translation defects), and the "could not run" and "not judged" messages,
+  which quote Oracle's and PostgreSQL's error text (``scrub``).
+Derived keys (the sample's largest key plus an offset) and synthetic run dates are not customer
+values and stay, so the case can still be reproduced.
+
 Only objects that passed (or await sign-off) are run: anything else has no conversion that
 stood up to the golden tests, so a difference there would say nothing new. Oracle runs as
 the recorder does it: a fresh session after any case that ended in an error.
@@ -26,8 +36,11 @@ from __future__ import annotations
 
 import contextlib
 from collections import Counter
+import datetime as dt
+import re
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
+from decimal import Decimal, InvalidOperation
 
 from app.contracts import IRObject, ObjectStatus, ObjectType
 from app.contracts.models import ExecutionResult, TestCase
@@ -36,6 +49,10 @@ from app.validation import generic
 RUN_STATUSES = (ObjectStatus.PASSED, ObjectStatus.PASSED_NEEDS_REVIEW)
 #: What a sampled value is written as (decision 23).
 MASKED = "<masked: sampled from the source data>"
+#: What a sampled value quoted inside a message is replaced with.
+MASKED_IN_TEXT = "<masked>"
+#: A sampled text this long or longer is masked wherever it appears inside another value or a message.
+MIN_TEXT = 4
 
 
 def sampled_values(data) -> frozenset:
@@ -56,8 +73,80 @@ def _hashable(value) -> bool:
     return True
 
 
+def _normal(value) -> str | None:
+    """One spelling per value, whatever its type: numbers, numeric text, dates, trimmed lower-case text."""
+    if value is None or isinstance(value, bool):
+        return None
+    if isinstance(value, dt.datetime):
+        return value.date().isoformat() if value.time() == dt.time() else value.replace(tzinfo=None).isoformat()
+    if isinstance(value, dt.date):
+        return value.isoformat()
+    if isinstance(value, (int, float, Decimal)):
+        try:
+            return "n:" + format(Decimal(str(value)).normalize(), "f")
+        except InvalidOperation:
+            return None
+    if isinstance(value, str):
+        text = value.strip().casefold()
+        try:
+            return "n:" + format(Decimal(text).normalize(), "f") if text else None
+        except InvalidOperation:
+            return text
+    return None
+
+
+@dataclass(frozen=True)
+class _Sampled:
+    normal: frozenset
+    texts: tuple[str, ...]          # casefolded, MIN_TEXT or longer, longest first
+    pattern: re.Pattern | None      # every spelling of every sampled value, for messages
+
+
+def _index(sampled: frozenset) -> _Sampled:
+    normal = frozenset(n for n in (_normal(v) for v in sampled) if n)
+    texts = tuple(sorted({v.strip().casefold() for v in sampled if isinstance(v, str) and len(v.strip()) >= MIN_TEXT},
+                         key=lambda t: (-len(t), t)))
+    spellings: set[str] = set(texts)
+    for v in sampled:
+        if isinstance(v, bool) or v is None:
+            continue
+        if isinstance(v, (int, float, Decimal)):
+            forms = {str(v), format(Decimal(str(v)).normalize(), "f")}
+        elif isinstance(v, (dt.date, dt.datetime)):
+            forms = {v.isoformat(), (v.date() if isinstance(v, dt.datetime) else v).isoformat()}
+        else:
+            continue
+        spellings |= {f for f in forms if len(f) >= 3}
+    if not spellings:
+        return _Sampled(normal, texts, None)
+    alternation = "|".join(re.escape(t) for t in sorted(spellings, key=lambda t: (-len(t), t)))
+    return _Sampled(normal, texts, re.compile(rf"(?<![\w.])(?:{alternation})(?![\w])", re.IGNORECASE))
+
+
+def _is_sampled(value, index: _Sampled) -> bool:
+    if isinstance(value, dict):
+        return any(_is_sampled(v, index) for v in value.values())
+    if isinstance(value, (list, tuple, set, frozenset)):
+        return any(_is_sampled(v, index) for v in value)
+    normal = _normal(value)
+    if normal is None:
+        return False
+    if normal in index.normal:
+        return True
+    return isinstance(value, str) and any(t in normal for t in index.texts)
+
+
 def masked_inputs(inputs: dict, sampled: frozenset) -> dict:
-    return {k: MASKED if v is not None and _hashable(v) and v in sampled else v for k, v in inputs.items()}
+    index = sampled if isinstance(sampled, _Sampled) else _index(sampled)
+    return {k: MASKED if _is_sampled(v, index) else v for k, v in inputs.items()}
+
+
+def scrub(text: str, sampled) -> str:
+    """``text`` with every sampled value it quotes replaced by MASKED_IN_TEXT (any letter case)."""
+    index = sampled if isinstance(sampled, _Sampled) else _index(sampled)
+    if not text or index.pattern is None:
+        return text
+    return index.pattern.sub(MASKED_IN_TEXT, text)
 
 
 def masked_reason(failure_class: str, reason: str, outcome) -> str:
@@ -127,6 +216,7 @@ def run_generated(
 
     ora = oracle_connect()
     oracle_down: str | None = None   # set when a reconnect fails: the rest is not judged, the report still comes
+    sampled: _Sampled | None = None
 
     def reconnect() -> None:
         """A fresh session after any Oracle error (23 Nov: after ORA-01438, an ordinary error, the same
@@ -148,7 +238,7 @@ def run_generated(
         data = generic.sample_data(ora.cursor(), generic.sample_columns(objects),
                                    templates=generic.templates_for(objects))
         ora.rollback()
-        sampled = sampled_values(data)
+        sampled = _index(sampled_values(data))
         columns = generic.columns_of(objects)
         generated = generic.generate(objects, columns, data)
         report.coverage_gaps = generic.coverage_gaps(objects, generated, columns)
@@ -180,7 +270,7 @@ def run_generated(
                     report.not_judged[case.test_id] = oracle_down or f"Oracle did not answer: {source.error.code}"
                     continue
                 if kind == "object":
-                    report.could_not_run[case.test_id] = f"Oracle could not run it: {source.error.message[:200]}"
+                    report.could_not_run[case.test_id] = f"Oracle could not run it: {scrub(source.error.message, sampled)[:200]}"
                     continue
                 target = _guarded("postgres", run_postgres, postgres_runner, obj, case, tables, by_id)
                 kind = no_answer(target, "postgres")
@@ -190,7 +280,7 @@ def run_generated(
                     if kind == "session":   # the target connection failed (08xxx, 57P01): no verdict
                         report.not_judged[case.test_id] = f"PostgreSQL did not answer: {target.error.code}"
                     else:                   # the converted object is missing or invalid on the target
-                        report.could_not_run[case.test_id] = f"PostgreSQL could not run it: {target.error.message[:200]}"
+                        report.could_not_run[case.test_id] = f"PostgreSQL could not run it: {scrub(target.error.message, sampled)[:200]}"
                     continue
                 judged += 1
                 difference = _judge(case, source, target, obj, noise, routing, compare, triage, sampled)
@@ -207,6 +297,10 @@ def run_generated(
     finally:
         with contextlib.suppress(Exception):
             ora.close()
+        if sampled is not None:     # messages quote Oracle's and PostgreSQL's errors: no sampled value in them
+            for messages in (report.not_judged, report.could_not_run, report.coverage_gaps):
+                for key in list(messages):
+                    messages[key] = scrub(messages[key], sampled)
     return report
 
 
@@ -251,14 +345,16 @@ def _exists(ora):
 
 
 def _judge(case: TestCase, source: ExecutionResult, target: ExecutionResult, obj: IRObject, noise, routing,
-           compare, triage, sampled: frozenset = frozenset()) -> Difference | None:
+           compare, triage, sampled=frozenset()) -> Difference | None:
     outcome = compare(case, source, target, ordered_rows=bool(case.order_by), masked_columns=noise)
     result = triage.classify(case, outcome, object_name=obj.name, routing=routing)
     if result is None:
         return None
     cls = result.failure_class.value
+    index = sampled if isinstance(sampled, _Sampled) else _index(sampled)
     return Difference(case.test_id, case.object_id, cls, result.in_contract,
-                      masked_reason(cls, result.reason, outcome)[:500], masked_inputs(dict(case.inputs), sampled))
+                      scrub(masked_reason(cls, result.reason, outcome), index)[:500],
+                      masked_inputs(dict(case.inputs), index))
 
 
 def summary_lines(report: GeneratedReport, names: dict[str, str]) -> Iterable[str]:
