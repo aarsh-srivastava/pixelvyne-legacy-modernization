@@ -42,7 +42,18 @@ STALE_AFTER = timedelta(minutes=20)
 STALE_QUEUED = "No worker picked up this fix for over 20 minutes; submit it again."
 STALE_RUNNING = "The worker stopped while checking this fix (no sign of life from it); submit it again."
 REDELIVERED = "The worker stopped while checking this fix; submit it again."
+UNPROVEN = ("The check reported the fix as verified without a passing test run of the fix; it was not "
+            "recorded as verified. Submit it again.")
 F = FixVerificationRecord
+
+
+def fix_passed(fix: Any) -> bool:
+    """A verified verdict is only stored with the fix's own passing test run behind it."""
+    from app.contracts import ObjectStatus, status_for_repair
+
+    if fix is None or fix.final_validation is None or fix.final_validation.failed:
+        return False
+    return status_for_repair(fix) in (ObjectStatus.PASSED, ObjectStatus.PASSED_NEEDS_REVIEW)
 
 
 class FixNotAccepted(ValueError):
@@ -154,9 +165,12 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
                     f"Checking the fix stopped unexpectedly ({type(exc).__name__}); submit it again."
                 outcome = {"status": "failed", "error": message}
             else:
-                outcome = {"status": "done", "verdict": checked.status.value, "reason": checked.reason,
-                           "result": {"fix": checked.fix.model_dump(mode="json") if checked.fix else None,
-                                      "retested": [r.__dict__ for r in checked.retested]}}
+                if checked.status.value.startswith("verified") and not fix_passed(checked.fix):
+                    outcome = {"status": "failed", "error": UNPROVEN}
+                else:
+                    outcome = {"status": "done", "verdict": checked.status.value, "reason": checked.reason,
+                               "result": {"fix": checked.fix.model_dump(mode="json") if checked.fix else None,
+                                          "retested": [r.__dict__ for r in checked.retested]}}
         if not _finish(db, fix, [F.status == "running", F.lease == lease], **outcome):
             log.warning("fix %s: the check finished after it was marked %s; its late result was not kept",
                         fix.id, fix.status)

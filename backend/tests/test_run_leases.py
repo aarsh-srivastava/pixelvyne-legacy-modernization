@@ -222,7 +222,8 @@ class GatedVerify:
         self.calls += 1
         self.started.set()
         assert self.release.wait(10)
-        return SimpleNamespace(status=TicketStatus.VERIFIED, reason="checked", fix=None, retested=[])
+        return SimpleNamespace(status=TicketStatus.STILL_NEEDS_INTERVENTION, reason="checked", fix=None,
+                               retested=[])
 
 
 def test_a_slow_fix_check_is_left_alone_and_a_late_one_cannot_overwrite(api, app_db, monkeypatch):
@@ -259,5 +260,5 @@ def test_a_slow_fix_check_is_left_alone_and_a_late_one_cannot_overwrite(api, app
     verify2.release.set()
     thread.join(10)
     row = _row(session, FixVerificationRecord, fix2)
-    assert out["late"] == "failed" and row.status == "failed" and row.verdict is None   # never "verified"
+    assert out["late"] == "failed" and row.status == "failed" and row.verdict is None   # no late verdict
     assert row.code is None

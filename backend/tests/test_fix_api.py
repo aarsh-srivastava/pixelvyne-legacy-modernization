@@ -146,3 +146,76 @@ def test_a_fix_that_cannot_be_queued_does_not_stay_queued(api, monkeypatch):
     assert api.post(f"/api/v1/runs/{run_id}/tickets/{ORG_CHART}/fixes", json={"code": EXPERT_FIX}).status_code == 503
     (fix,) = api.get(f"/api/v1/runs/{run_id}/tickets/{ORG_CHART}/fixes").json()
     assert fix["status"] == "failed" and "not reachable" in fix["error"]
+
+
+# ------------------------------------------------------------------ a failed fix is never stored as verified
+
+def _fix_on_fake_run(api) -> str:
+    from tests.test_migration_runs import fake_engine
+
+    run_id = api.post(f"/api/v1/projects/{new_project(api, {'a.sql': 'CREATE TABLE t (x NUMBER);'})}/runs").json()["run_id"]
+    migration_runs.execute_run(run_id, fake_engine(), admin_url="postgresql://unused@localhost/x", pv_env="development")
+    return api.post(f"/api/v1/runs/{run_id}/tickets/{ORG_CHART}/fixes", json={"code": EXPERT_FIX}).json()["id"]
+
+
+def _repair(failed: int):
+    """The sample's passing repair run of org_chart's neighbour, with ``failed`` of its tests failing."""
+    import json
+    from pathlib import Path
+
+    from app.contracts import RepairRun
+
+    fixture = json.loads((Path(__file__).with_name("fixtures") / "migration_run_sample.json").read_text("utf-8"))
+    repair = RepairRun.model_validate(next(o["repair"] for o in fixture["objects"]
+                                           if o.get("repair") and o["status"] == "passed"))
+    if failed:
+        tests = repair.final_validation.tests
+        broken = [t.model_copy(update={"status": "failed"}) for t in tests[:failed]] + tests[failed:]
+        validation = repair.final_validation.model_copy(update={"tests": broken, "passed": len(tests) - failed,
+                                                                "failed": failed})
+        repair = repair.model_copy(update={"final_validation": validation})
+    return repair
+
+
+@pytest.mark.parametrize("case", ["still_needs", "refused", "crash", "verified_without_fix",
+                                  "verified_with_failing_tests", "impact_incomplete_with_failing_tests"])
+def test_a_fix_that_did_not_pass_is_never_stored_as_verified(api, fix_queue, case):
+    from types import SimpleNamespace
+
+    from app.contracts import TicketStatus
+    from app.orchestration.human_fix import FixRefused
+
+    fix_id = _fix_on_fake_run(api)
+
+    def verify(sources, **kw):
+        if case == "refused":
+            raise FixRefused("the sources are not the run's own")
+        if case == "crash":
+            raise RuntimeError("deployer went away")
+        status = {"still_needs": TicketStatus.STILL_NEEDS_INTERVENTION,
+                  "impact_incomplete_with_failing_tests": TicketStatus.VERIFIED_IMPACT_INCOMPLETE}.get(
+                      case, TicketStatus.VERIFIED)
+        fix = None if case == "verified_without_fix" else _repair(failed=0 if case == "still_needs" else 1)
+        return SimpleNamespace(status=status, reason="r", fix=fix, retested=[])
+
+    final = fix_runs.execute_fix(fix_id, verify, admin_url="x", pv_env="development")
+    got = api.get(f"/api/v1/fixes/{fix_id}").json()
+    assert got["verdict"] not in ("verified", "verified_impact_incomplete"), got
+    if case == "still_needs":
+        assert final == "done" and got["verdict"] == "still_needs_intervention"
+    else:
+        assert final == "failed" and got["status"] == "failed" and got["verdict"] is None and got["error"]
+    if case.startswith(("verified", "impact")):
+        assert got["error"] == fix_runs.UNPROVEN
+
+
+def test_a_verified_fix_with_its_passing_test_run_is_stored_as_verified(api, fix_queue):
+    from types import SimpleNamespace
+
+    from app.contracts import TicketStatus
+
+    fix_id = _fix_on_fake_run(api)
+    verify = lambda sources, **kw: SimpleNamespace(status=TicketStatus.VERIFIED, reason="ok",  # noqa: E731
+                                                   fix=_repair(failed=0), retested=[])
+    assert fix_runs.execute_fix(fix_id, verify, admin_url="x", pv_env="development") == "done"
+    assert api.get(f"/api/v1/fixes/{fix_id}").json()["verdict"] == "verified"

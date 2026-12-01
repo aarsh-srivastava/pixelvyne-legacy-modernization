@@ -190,3 +190,48 @@ def test_the_verification_record_carries_no_credential_from_the_fix(target):
     result = verify_fix(run, ticket.ticket_id, with_secret, sources=_sources(), env=target, engine=_engine())
     assert result.status is TicketStatus.VERIFIED
     assert "PlantedPw-Fix-45" not in result.fix.model_dump_json() and "PlantedPw-Fix-45" not in result.reason
+
+
+# ------------------------------------------------------------------ Aarsh's review of 30 Nov
+
+def test_a_ticket_whose_object_is_not_in_the_sources_is_refused_cleanly(target):
+    """Not a KeyError: the API shows the reason (fix_runs stores it as the check's error)."""
+    run = _broken_run(target)
+    (ticket,) = [t for t in run.tickets if t.object_id == TRIGGER]
+    gone = ticket.model_copy(update={"object_id": "trigger:legacy.not_in_the_sources"})
+    pretend = run.model_copy(update={"tickets": [gone if t is ticket else t for t in run.tickets]})
+    with pytest.raises(FixRefused, match="not found when the run's sources are read again"):
+        verify_fix(pretend, ticket.ticket_id, GOOD, sources=_sources(), env=target, engine=_engine())
+
+
+def test_a_good_fix_whose_impact_analysis_is_incomplete_is_verified_impact_incomplete(target):
+    run = _broken_run(target)
+    (ticket,) = [t for t in run.tickets if t.object_id == TRIGGER]
+    impact = ticket.impact.model_copy(update={"impact_complete": False,
+                                              "incomplete_reasons": ["dynamic SQL in payroll_batch line 12"]})
+    incomplete = ticket.model_copy(update={"impact": impact})
+    pretend = run.model_copy(update={"tickets": [incomplete if t is ticket else t for t in run.tickets]})
+    result = verify_fix(pretend, ticket.ticket_id, GOOD, sources=_sources(), env=target, engine=_engine())
+    assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE, result.reason
+    assert "dynamic SQL in payroll_batch line 12" in result.reason
+    assert result.fix.final_validation.failed == 0
+
+
+def test_an_object_blocked_by_two_failures_is_not_retested_and_the_fix_is_not_fully_verified(target):
+    run = _broken_run(target)
+    (ticket,) = [t for t in run.tickets if t.object_id == TRIGGER]
+    status = {o.object_id: o for o in run.objects}
+    blocked = sorted(i for i, o in status.items() if TRIGGER in o.blocked_by)
+    twice = blocked[0]
+    other_failure = "procedure:legacy.another_failure"
+    pretend = run.model_copy(update={"objects": [
+        o.model_copy(update={"blocked_by": [*o.blocked_by, other_failure]}) if o.object_id == twice else o
+        for o in run.objects]})
+    result = verify_fix(pretend, ticket.ticket_id, GOOD, sources=_sources(), env=target, engine=_engine())
+    retested = {r.object_id: r for r in result.retested}
+    assert retested[twice].after is None and retested[twice].before == "not_converted"
+    assert f"still blocked by {other_failure}" in retested[twice].how
+    for object_id in blocked[1:]:                   # the ones only the trigger blocked are converted and tested
+        assert retested[object_id].how == "converted and tested"
+    assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE, result.reason
+    assert twice in result.reason

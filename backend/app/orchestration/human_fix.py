@@ -4,6 +4,7 @@
 
 1. **Same input.** The sources must be the run's own (same names and sha256): a fix is
    verified against the code the ticket was written for, never a later upload.
+   The ticket's object must still be found when those sources are read again (FixRefused if not).
 2. **Same checks.** The fix is deployed through the same restricted deployer (it must
    create exactly the object the ticket is about, nothing else) and judged by the same
    tests, once: a human's code gets no automatic repair.
@@ -17,7 +18,8 @@
    * ``verified``: the fix passed and every connected object re-tested passed;
    * ``verified_impact_incomplete``: the fix passed, but the ticket says its impact
      analysis is incomplete (dynamic SQL and the like), or a connected object could not be
-     re-tested: someone must check what the analysis cannot see;
+     re-tested (for example it is also blocked by another failure): someone must check what
+     the analysis cannot see;
    * ``still_needs_intervention``: the fix was refused, did not compile, failed a test, or
      broke a connected object.
 
@@ -120,7 +122,10 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     objects = analysis.objects
     by_id = {o.object_id: o for o in objects}
     before = {o.object_id: o for o in run.objects}
-    obj = by_id[ticket.object_id]
+    obj = by_id.get(ticket.object_id)
+    if obj is None:   # same files, but reading them again does not find the object (e.g. parser changed)
+        raise FixRefused(f"the ticket's object {ticket.object_id} is not found when the run's sources are read "
+                         "again, so the fix cannot be checked against it; start a new run")
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
     connected = failure_paths(analysis.graph, obj.object_id)
     plan = [o for o in plan_order(objects, analysis.graph, lambda i: tests[i]) if o.object_id in connected]
@@ -150,7 +155,13 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                            else ObjectStatus.NEEDS_HUMAN)
                     retested.append(Retest(other.object_id, was_status.value, now.value, "tested again"))
                 elif was is not None and was_status is ObjectStatus.NOT_CONVERTED and obj.object_id in was.blocked_by \
-                        and set(was.blocked_by) <= {obj.object_id}:
+                        and sorted(set(was.blocked_by) - {obj.object_id}):
+                    others = sorted(set(was.blocked_by) - {obj.object_id})
+                    retested.append(Retest(other.object_id, was_status.value, None,
+                                           f"not re-tested: still blocked by {', '.join(others)}, which this fix "
+                                           "does not change"))
+                    continue
+                elif was is not None and was_status is ObjectStatus.NOT_CONVERTED and obj.object_id in was.blocked_by:
                     repair = engine.repair_loop(RepairDeps(converter=stages.converter, validate=stages.validate,
                                                            max_attempts=options.max_repair_attempts),
                                                 other, tests[other.object_id])
