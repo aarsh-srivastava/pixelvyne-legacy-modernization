@@ -158,7 +158,7 @@ def _fix_on_fake_run(api) -> str:
     return api.post(f"/api/v1/runs/{run_id}/tickets/{ORG_CHART}/fixes", json={"code": EXPERT_FIX}).json()["id"]
 
 
-def _repair(failed: int):
+def _repair(failed: int, *, no_tests: bool = False):
     """The sample's passing repair run of org_chart's neighbour, with ``failed`` of its tests failing."""
     import json
     from pathlib import Path
@@ -174,11 +174,15 @@ def _repair(failed: int):
         validation = repair.final_validation.model_copy(update={"tests": broken, "passed": len(tests) - failed,
                                                                 "failed": failed})
         repair = repair.model_copy(update={"final_validation": validation})
+    if no_tests:   # a final run that passed, but ran zero tests (Patch 8 review, 8 Dec)
+        validation = repair.final_validation.model_copy(update={"tests": [], "passed": 0, "failed": 0})
+        repair = repair.model_copy(update={"final_validation": validation})
     return repair
 
 
 @pytest.mark.parametrize("case", ["still_needs", "refused", "crash", "verified_without_fix",
-                                  "verified_with_failing_tests", "impact_incomplete_with_failing_tests"])
+                                  "verified_with_failing_tests", "impact_incomplete_with_failing_tests",
+                                  "verified_with_no_tests", "impact_incomplete_with_no_tests"])
 def test_a_fix_that_did_not_pass_is_never_stored_as_verified(api, fix_queue, case):
     from types import SimpleNamespace
 
@@ -193,9 +197,15 @@ def test_a_fix_that_did_not_pass_is_never_stored_as_verified(api, fix_queue, cas
         if case == "crash":
             raise RuntimeError("deployer went away")
         status = {"still_needs": TicketStatus.STILL_NEEDS_INTERVENTION,
-                  "impact_incomplete_with_failing_tests": TicketStatus.VERIFIED_IMPACT_INCOMPLETE}.get(
+                  "impact_incomplete_with_failing_tests": TicketStatus.VERIFIED_IMPACT_INCOMPLETE,
+                  "impact_incomplete_with_no_tests": TicketStatus.VERIFIED_IMPACT_INCOMPLETE}.get(
                       case, TicketStatus.VERIFIED)
-        fix = None if case == "verified_without_fix" else _repair(failed=0 if case == "still_needs" else 1)
+        if case == "verified_without_fix":
+            fix = None
+        elif case.endswith("_no_tests"):
+            fix = _repair(failed=0, no_tests=True)
+        else:
+            fix = _repair(failed=0 if case == "still_needs" else 1)
         return SimpleNamespace(status=status, reason="r", fix=fix, retested=[])
 
     final = fix_runs.execute_fix(fix_id, verify, admin_url="x", pv_env="development")
@@ -205,7 +215,9 @@ def test_a_fix_that_did_not_pass_is_never_stored_as_verified(api, fix_queue, cas
         assert final == "done" and got["verdict"] == "still_needs_intervention"
     else:
         assert final == "failed" and got["status"] == "failed" and got["verdict"] is None and got["error"]
-    if case.startswith(("verified", "impact")):
+    if case.endswith("_no_tests"):
+        assert got["error"] == fix_runs.NO_TESTS
+    elif case.startswith(("verified", "impact")):
         assert got["error"] == fix_runs.UNPROVEN
 
 
@@ -219,3 +231,12 @@ def test_a_verified_fix_with_its_passing_test_run_is_stored_as_verified(api, fix
                                                    fix=_repair(failed=0), retested=[])
     assert fix_runs.execute_fix(fix_id, verify, admin_url="x", pv_env="development") == "done"
     assert api.get(f"/api/v1/fixes/{fix_id}").json()["verdict"] == "verified"
+
+
+def test_fix_passed_needs_at_least_one_test_and_all_of_them_passing():
+    """Patch 8 review, 8 Dec: a final run of zero tests counted as a pass (status_for_repair gives
+    passed_needs_review for it), so a fix could be stored as "verified, passed its 0 test(s)"."""
+    assert fix_runs.fix_passed(_repair(failed=0)) is True
+    assert fix_runs.fix_passed(_repair(failed=0, no_tests=True)) is False
+    assert fix_runs.fix_passed(_repair(failed=1)) is False
+    assert fix_runs.fix_passed(None) is False

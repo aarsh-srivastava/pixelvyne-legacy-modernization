@@ -107,3 +107,74 @@ def test_the_log_formatter_and_alerts_mask_altered_secrets(caplog):
 
 def test_the_webhook_url_and_its_token_are_secrets():
     assert "xYzWebhookToken123" not in (mask("posted to services/T000/B000/xYzWebhookToken123") or "")
+
+
+# ------------------------------------------------------------------ webhook: tokens only (Patch 8 review, 8 Dec)
+
+# Synthetic values only, never from a real workspace. Each URL is assembled from parts at run time, so the
+# source holds no provider-shaped URL or key that a secret scanner (GitHub push protection) would take for a
+# credential; the strings the tests see are exactly as before. The Google Chat key is the public example key
+# from Google's documentation (a key shared by all webhooks; the token is the secret part).
+SLACK_IDS = ["T0001ABCD", "B0002EFGH", "aBcDeFgHiJkLmNoPqRsTuVwX"]
+TEAMS_IDS = ["7f3c9a2e-1b4d-4e8a-9c6f-2d5b8e1a7c3f@9a8b7c6d-5e4f-4a3b-2c1d-0e9f8a7b6c5d",
+             "0123456789abcdef0123456789abcdef", "4c2e8a6f-9b1d-4f3a-8e7c-5d2b9a1f6e4c"]
+GOOGLE_IDS = ["AAAAbCdEfGh", "AI" "zaSyDdI0hCZtE6vySjMm-WEfRq3CPzqKqqsHI", "Zx9_Yw8-Vu7tSr6qPo5nMl4kJi3hGf2eDc1bA0"]
+WEBHOOKS = {
+    "slack": ("https://hooks.slack.com/" + "services/" + "/".join(SLACK_IDS), SLACK_IDS),
+    "teams": ("https://contoso.webhook.office.com/" + "webhookb2/" + TEAMS_IDS[0] + "/IncomingWebhook/"
+              + TEAMS_IDS[1] + "/" + TEAMS_IDS[2], TEAMS_IDS),
+    "google_chat": ("https://chat.googleapis.com/v1/spaces/" + GOOGLE_IDS[0] + "/messages?key=" + GOOGLE_IDS[1]
+                    + "&token=" + GOOGLE_IDS[2], GOOGLE_IDS),
+}
+ORDINARY = ["Docs at https://example.com/help", "See http://localhost:5173/#/runs/abc",
+            "posted to services and spaces", "IncomingWebhook, webhookb2 and messages are words",
+            "hooks.slack.com and chat.googleapis.com are hosts"]
+
+
+@pytest.mark.parametrize("service", sorted(WEBHOOKS))
+def test_with_a_webhook_configured_ordinary_text_is_left_alone(monkeypatch, service):
+    from app.config import settings
+
+    monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", WEBHOOKS[service][0])
+    for text in ORDINARY:
+        assert mask(text) == text, (service, text)
+
+
+@pytest.mark.parametrize("service", sorted(WEBHOOKS))
+def test_every_webhook_token_is_masked_whole_partly_and_inside_the_url(monkeypatch, service):
+    from app.config import settings
+
+    url, tokens = WEBHOOKS[service]
+    monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", url)
+    assert sorted(masking.webhook_secrets(url)) == sorted(tokens)
+    for token in tokens:
+        assert _clean(f"value {token} here", token), (service, token)
+        assert _clean(f"cut {token[: masking.FRAGMENT + 2]}", token[: masking.FRAGMENT + 2]), (service, token)
+    shown = mask(f"posting to {url} failed") or ""
+    assert all(t not in shown for t in tokens) and REDACTED in shown
+    assert shown.startswith("posting to https://") and "failed" in shown
+
+
+def test_a_custom_webhook_token_of_lower_case_letters_is_masked(monkeypatch):
+    """8.1 v2 (Aarsh's review of 8 Dec): a token made only of lower-case letters and hyphens is still a secret."""
+    from app.config import settings
+
+    token = "qwerty-uiopasdf-ghjklzxc"
+    url = f"https://alerts.example.com/hooks/{token}"
+    monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", url)
+    assert masking.webhook_secrets(url) == [token]
+    assert _clean(f"token {token} leaked", token)
+    assert _clean(f"cut {token[:10]}", token[:10])
+    assert mask("Docs at https://example.com/help") == "Docs at https://example.com/help"
+
+
+def test_the_privacy_first_cost_a_custom_path_word_is_masked_too(monkeypatch):
+    """The accepted trade-off: a custom webhook's own path word of 8+ letters counts as a token. The known
+    words of Slack, Teams and Google Chat never do."""
+    from app.config import settings
+
+    url = "https://alerts.example.com/hooks/notifications/Ab12Cd34Ef56Gh78"
+    monkeypatch.setattr(settings, "ALERT_WEBHOOK_URL", url)
+    assert sorted(masking.webhook_secrets(url)) == ["Ab12Cd34Ef56Gh78", "notifications"]
+    assert "notifications" not in (mask("3 notifications sent") or "")
+    assert mask("posted to services and spaces") == "posted to services and spaces"

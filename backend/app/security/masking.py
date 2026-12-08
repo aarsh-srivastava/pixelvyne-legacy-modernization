@@ -4,7 +4,7 @@ The contract's ``redact()`` (contracts/readiness.py, jointly owned, unchanged he
 credentials by their *shape*: a ``*password*`` name given a value, ``IDENTIFIED BY``, a URL with
 a user. It cannot know a secret that appears without that shape. This module adds what the
 platform itself knows: the secret values it was configured with (database, Redis and Oracle
-passwords, the Gemini key, the alert webhook) and the ones a run was given (``secrets_in_use``),
+passwords, the Gemini key, the alert webhook's tokens) and the ones a run was given (``secrets_in_use``),
 and masks them in any form they may take on the way out:
 
 * exactly, and in any letter case;
@@ -28,7 +28,7 @@ import re
 from collections.abc import Iterable, Iterator
 from functools import lru_cache
 from typing import Any
-from urllib.parse import quote, quote_plus, unquote, urlsplit
+from urllib.parse import parse_qsl, quote, quote_plus, unquote, urlsplit
 
 from app.contracts.readiness import REDACTED, redact
 
@@ -72,12 +72,39 @@ def configured_secrets() -> list[str]:
     for name in ("APP_DATABASE_URL", "TARGET_DATABASE_URL", "REDIS_URL"):
         if pw := _url_password(str(getattr(settings, name, "") or "")):
             values.append(pw)
-    for name in ("ORACLE_PASSWORD", "GEMINI_API_KEY", "ALERT_WEBHOOK_URL"):
+    for name in ("ORACLE_PASSWORD", "GEMINI_API_KEY"):
         if value := str(getattr(settings, name, "") or ""):
             values.append(value)
-            if name == "ALERT_WEBHOOK_URL":
-                values += [part for part in urlsplit(value).path.split("/") if len(part) >= MIN_SECRET]
+    if webhook := str(getattr(settings, "ALERT_WEBHOOK_URL", "") or ""):
+        values += webhook_secrets(webhook)
     return values
+
+
+#: Path words of the incoming-webhook URLs we support (Slack, Microsoft Teams, Google Chat). They are
+#: the same for everyone, so they are not secret and are never masked on their own. Only these: any
+#: other path part or query value of MIN_SECRET+ characters is treated as a token, even an ordinary
+#: word (privacy first, Aarsh's review of 8 Dec: a custom webhook's word such as "notifications" may
+#: then be masked in other texts too, rather than risk leaving a lower-case token unmasked).
+_WEBHOOK_PUBLIC_PARTS = frozenset({"services", "webhookb2", "incomingwebhook", "webhooks", "messages", "spaces"})
+
+
+def webhook_secrets(url: str) -> list[str]:
+    """The secret parts of an incoming-webhook URL: its tokens, not its scheme, host or path words.
+
+    The whole URL is deliberately not a secret: its 8-character fragments include ``https://``, the
+    host and words such as ``services``, which would then be masked in every text (Patch 8 review,
+    8 Dec). What is secret: every path part and query value of at least MIN_SECRET characters that
+    is not one of the known path words above (whatever its letters), and a password in the URL."""
+    try:
+        parts = urlsplit(url)
+    except ValueError:
+        return []
+    pieces = [p for p in parts.path.split("/") if p] + [v for _, v in parse_qsl(parts.query)]
+    found = [p for p in pieces
+             if len(p) >= MIN_SECRET and p.lower() not in _WEBHOOK_PUBLIC_PARTS]
+    if password := _url_password(url):
+        found.append(password)
+    return found
 
 
 @contextlib.contextmanager

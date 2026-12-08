@@ -48,13 +48,27 @@ UNPROVEN = ("The check reported the fix as verified without a passing test run o
 F = FixVerificationRecord
 
 
+NO_TESTS = ("The fix ran no test, so nothing showed that it works; it was not recorded as verified. "
+            "The object needs a test before a fix can be verified: ask an engineer to add one or review "
+            "the fix by hand.")
+
+
 def fix_passed(fix: Any) -> bool:
-    """A verified verdict is only stored with the fix's own passing test run behind it."""
+    """A verified verdict is only stored with the fix's own passing test run behind it: at least one
+    test, and every test passed. A run of zero tests proves nothing (Patch 8 review, 8 Dec)."""
     from app.contracts import ObjectStatus, status_for_repair
 
-    if fix is None or fix.final_validation is None or fix.final_validation.failed:
+    validation = None if fix is None else fix.final_validation
+    if validation is None or validation.failed or not validation.tests:
+        return False
+    if validation.passed != len(validation.tests):
         return False
     return status_for_repair(fix) in (ObjectStatus.PASSED, ObjectStatus.PASSED_NEEDS_REVIEW)
+
+
+def _unproven_reason(fix: Any) -> str:
+    validation = None if fix is None else fix.final_validation
+    return NO_TESTS if validation is not None and not validation.tests else UNPROVEN
 
 
 class FixNotAccepted(ValueError):
@@ -171,7 +185,7 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
                 outcome = {"status": "failed", "error": message}
             else:
                 if checked.status.value.startswith("verified") and not fix_passed(checked.fix):
-                    outcome = {"status": "failed", "error": UNPROVEN}
+                    outcome = {"status": "failed", "error": _unproven_reason(checked.fix)}
                 else:
                     outcome = {"status": "done", "verdict": checked.status.value, "reason": checked.reason,
                                "result": {"fix": checked.fix.model_dump(mode="json") if checked.fix else None,
