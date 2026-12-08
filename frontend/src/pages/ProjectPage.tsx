@@ -1,12 +1,14 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import { api, ApiError } from '../api'
-import { Badge, Empty, ErrorBox } from '../components/ui'
+import { Badge, Empty, ErrorBox, ReadOnly } from '../components/ui'
+import { useCanWrite } from '../session'
 import { bytes, when } from '../format'
 import { go, href } from '../router'
 import { statusLabel } from '../status'
 import type { ObjectStatus, Project, RunSummary, SourceFileInfo } from '../types'
 
 export function ProjectPage({ projectId }: { projectId: string }) {
+  const canWrite = useCanWrite()
   const [project, setProject] = useState<Project | null>(null)
   const [files, setFiles] = useState<SourceFileInfo[]>([])
   const [runs, setRuns] = useState<RunSummary[]>([])
@@ -71,11 +73,12 @@ export function ProjectPage({ projectId }: { projectId: string }) {
       <h1>{project.name}</h1>
       <ErrorBox message={error} />
       {notice ? <div className="notice" role="status">{notice}</div> : null}
+      {canWrite ? null : <ReadOnly />}
 
       <div className="grid-2">
         <div className="card">
           <h2>1. Source files</h2>
-          <div className={dragging ? 'dropzone dragging' : 'dropzone'}
+          {canWrite ? <div className={dragging ? 'dropzone dragging' : 'dropzone'}
                onDragOver={(e) => { e.preventDefault(); setDragging(true) }}
                onDragLeave={() => setDragging(false)}
                onDrop={(e) => { e.preventDefault(); setDragging(false); upload(Array.from(e.dataTransfer.files)) }}>
@@ -86,7 +89,7 @@ export function ProjectPage({ projectId }: { projectId: string }) {
                      onChange={(e) => upload(Array.from(e.target.files ?? []))} disabled={busy !== null} />
             </label>
             <p className="muted small">Uploading a file with the same name replaces it.</p>
-          </div>
+          </div> : null}
           {files.length === 0 ? <Empty>No files uploaded yet.</Empty> : (
             <table className="table compact">
               <thead><tr><th>File</th><th>Size</th><th>Uploaded</th></tr></thead>
@@ -103,12 +106,12 @@ export function ProjectPage({ projectId }: { projectId: string }) {
             database, and tests it against Oracle's answers. The files are frozen into the run when it starts.</p>
           {active ? (
             <p>A run is already {active.status}: <a href={href.run(active.id)}>follow it</a>.</p>
-          ) : (
+          ) : canWrite ? (
             <button onClick={start} disabled={busy !== null || files.length === 0}>
               {busy === 'start' ? 'Starting…' : 'Start migration'}
             </button>
-          )}
-          {files.length === 0 ? <p className="muted small">Upload the files first.</p> : null}
+          ) : null}
+          {files.length === 0 && canWrite ? <p className="muted small">Upload the files first.</p> : null}
         </div>
       </div>
 
