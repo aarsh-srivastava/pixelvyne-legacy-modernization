@@ -116,3 +116,13 @@ button.link.light { color: #fff; }
 .login input { min-width: 0; width: 100%; }
 .grid-form { display: grid; grid-template-columns: max-content 1fr; gap: 0.5rem 1rem; align-items: center; max-width: 40rem; }
 .grid-form h2 { grid-column: 1 / -1; }
+
+/* Live QA, 7 Dec: long names and wide tables must not push the page sideways on narrow screens.
+   Only names, ids and reasons may break inside a word; short words ("procedure") never do. */
+h1, .crumbs, .table td a, .table td .mono, .why { overflow-wrap: anywhere; }
+.card { overflow-x: auto; }
+@media (max-width: 640px) {
+  .topbar { flex-wrap: wrap; }
+  .card .table { min-width: 40rem; }   /* keeps its columns readable and scrolls inside its card */
+  .table .why { min-width: 14rem; }
+}
