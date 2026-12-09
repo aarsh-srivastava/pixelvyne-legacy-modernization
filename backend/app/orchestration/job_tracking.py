@@ -13,6 +13,8 @@ def update_job(job_id: str | uuid.UUID, **fields: Any) -> None:
         job = db.get(Job, uuid.UUID(str(job_id)))
         if job is None:
             return
+        from app.security.masking import mask_deep
+
         for key, value in fields.items():
-            setattr(job, key, value)
+            setattr(job, key, mask_deep(value) if isinstance(value, (str, dict, list)) else value)
         db.commit()

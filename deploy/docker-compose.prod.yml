@@ -1,0 +1,82 @@
+# The hosted stack: one VM with Docker. From the repository root:
+#   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod up -d --build
+# Nothing but Caddy (80, 443) is published; the databases and Redis are on the private network.
+# The developer stack (docker-compose.yml at the root) is separate and unchanged.
+name: pixelvyne-prod
+
+x-app: &app
+  build:
+    context: ..
+    dockerfile: deploy/api.Dockerfile
+  image: pixelvyne-api:latest
+  env_file: env.prod
+  restart: unless-stopped
+  depends_on:
+    app-db: { condition: service_healthy }
+    redis: { condition: service_healthy }
+    target-db: { condition: service_healthy }
+
+services:
+  app-db:
+    image: postgres:16.6
+    environment:
+      POSTGRES_USER: pixelvyne
+      POSTGRES_PASSWORD: ${APP_DB_PASSWORD:?set APP_DB_PASSWORD in deploy/env.prod}
+      POSTGRES_DB: pixelvyne
+    volumes: [app_db:/var/lib/postgresql/data]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U pixelvyne -d pixelvyne"]
+      interval: 5s
+      retries: 30
+
+  target-db:
+    image: postgres:16.6
+    environment:
+      POSTGRES_USER: sandbox
+      POSTGRES_PASSWORD: ${TARGET_DB_PASSWORD:?set TARGET_DB_PASSWORD in deploy/env.prod}
+      POSTGRES_DB: target
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U sandbox -d target"]
+      interval: 5s
+      retries: 30
+
+  redis:
+    image: redis:7.4
+    command: ["redis-server", "--save", "", "--appendonly", "no"]
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 5s
+      retries: 30
+
+  api:
+    <<: *app
+    healthcheck:
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/v1/health', timeout=3).status == 200 else 1)"]
+      interval: 15s
+      retries: 10
+      start_period: 30s
+
+  worker:
+    <<: *app
+    command: ["celery", "-A", "app.worker:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+
+  web:
+    build:
+      context: ..
+      dockerfile: deploy/web.Dockerfile
+    image: pixelvyne-web:latest
+    environment:
+      PV_DOMAIN: ${PV_DOMAIN:?set PV_DOMAIN in deploy/env.prod}
+    ports: ["80:80", "443:443"]
+    volumes: [caddy_data:/data, caddy_config:/config]
+    restart: unless-stopped
+    depends_on:
+      api: { condition: service_healthy }
+
+volumes:
+  app_db:
+  caddy_data:
+  caddy_config:

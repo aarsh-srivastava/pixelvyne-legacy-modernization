@@ -2,7 +2,6 @@
 from app.parsers.oracle_parser import (
     extract_params,
     extract_table_references,
-    parse_sources,
     remove_comments,
     split_top_level_commas,
     extract_trigger_metadata,

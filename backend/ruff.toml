@@ -1,0 +1,14 @@
+# Lint rules for the backend and scripts (Phase 1 lint pass, 27 Nov). CI runs, from backend/:
+#     ruff check . ../scripts
+# Formatting (ruff format) is deliberately NOT enforced yet: applying it now rewrites about
+# 10,900 lines in 120 files and would conflict with every open patch. It is planned as one
+# mechanical commit after the pending merges (see the implementation plan, lint decision).
+line-length = 140   # the longest lines in contracts/ and migration_report.py, left untouched (not my files)
+target-version = "py312"
+
+[lint]
+select = ["E", "F", "W"]
+
+[lint.per-file-ignores]
+# pytest fixtures imported from conftest-style modules and then named as test parameters
+"tests/**" = ["F811"]

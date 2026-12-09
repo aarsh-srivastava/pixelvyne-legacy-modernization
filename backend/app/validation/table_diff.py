@@ -51,13 +51,40 @@ def strip(row: dict[str, Any], masked: Iterable[str] = ()) -> dict[str, Any]:
     return {k: v for k, v in row.items() if k not in skip}
 
 
+def _rank(value: Any) -> tuple:
+    """A sort key for one canonical value: NULL first, then numbers in numeric order, then text."""
+    if value is None:
+        return (0, Decimal(0), "")
+    if isinstance(value, str):
+        try:
+            number = Decimal(value)
+        except ArithmeticError:
+            return (2, Decimal(0), value)
+        if number.is_finite():          # "NaN" and "Infinity" are text here: NaN cannot be ordered
+            return (1, number, value)   # the text breaks a tie: "01" and "1" are one number, two values
+        return (2, Decimal(0), value)
+    return (2, Decimal(0), str(value))
+
+
+def _row_order(row: dict[str, Any], columns: Iterable[str] | None = None) -> tuple:
+    """Rows by key columns (or by every column), the same order on every engine and every run."""
+    names = list(columns) if columns else sorted(row)
+    return tuple((c, _rank(canon(row.get(c)))) for c in names)
+
+
 def diff_snapshots(
     table: str,
     key_columns: list[str],
     before: list[dict[str, Any]],
     after: list[dict[str, Any]],
 ) -> TableDiff | None:
-    """Rows inserted, deleted or updated between two snapshots. None if nothing changed."""
+    """Rows inserted, deleted or updated between two snapshots. None if nothing changed.
+
+    Each list is sorted by key (or by every column, without a key), so the same change is stored
+    the same way whatever order the database returned the rows in, and whatever Python's
+    per-process hash seed is. Comparison itself never depended on the order (rows are compared
+    as multisets); stored evidence and recordings did (row-order finding, decision 11).
+    """
     if key_columns:
         def key(r):
             return tuple(canon(r[c]) for c in key_columns)
@@ -80,4 +107,8 @@ def diff_snapshots(
 
     if not (inserted or deleted or updated):
         return None
+    keys = key_columns or None
+    inserted = sorted(inserted, key=lambda r: _row_order(r, keys))
+    deleted = sorted(deleted, key=lambda r: _row_order(r, keys))
+    updated = sorted(updated, key=lambda u: _row_order(u["key"]))
     return TableDiff(table=table, inserted=inserted, deleted=deleted, updated=updated)

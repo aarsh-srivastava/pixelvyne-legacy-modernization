@@ -12,7 +12,7 @@ import uuid
 from datetime import datetime
 from typing import Any
 
-from sqlalchemy import DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, Uuid, func
+from sqlalchemy import CheckConstraint, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, Uuid, func, text
 from sqlalchemy.dialects.postgresql import JSONB
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 
@@ -79,3 +79,139 @@ class Job(Base):
     updated_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), server_default=func.now(), onupdate=func.now()
     )
+
+
+#: A run in one of these states is "active": at most one per project (a partial unique index).
+ACTIVE_RUN_STATES = ("queued", "running")
+RUN_STATES = ("queued", "running", "completed", "failed", "cancelled")
+
+
+class MigrationRunRecord(Base):
+    """One migration of a project: its frozen inputs and the engine's complete result.
+
+    Not the Celery task: ``job_id`` points at the ``jobs`` row that tracks the background
+    execution (whose id is the Celery task id). A run has its own id, its own inputs and its own
+    result, so a later upload, a retry or a second run never changes it.
+
+    ``status`` is the run's lifecycle (queued, running, completed, failed, cancelled), not the
+    migration's outcome: a completed run's outcome is ``result`` (the contract's MigrationRun
+    JSON, stored whole and unchanged, tagged with ``contract_version``).
+    """
+
+    __tablename__ = "migration_runs"
+    __table_args__ = (
+        Index("ix_migration_runs_project_id", "project_id"),
+        Index("uq_migration_runs_one_active", "project_id", unique=True,
+              postgresql_where=text("status IN ('queued', 'running')")),
+        CheckConstraint("status IN ('queued', 'running', 'completed', 'failed', 'cancelled')",
+                        name="ck_migration_runs_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    project_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("projects.id", ondelete="CASCADE"))
+    job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    #: The files as they were when the run was started: [{path, sha256, size_bytes, content}].
+    inputs: Mapped[list[dict[str, Any]]] = mapped_column(JSONB)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    contract_version: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The execution that owns the run while it is running (orchestration/leases.py): only it may
+    #: finish the run, and ``heartbeat_at`` is its last sign of life.
+    lease: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+FIX_STATES = ("queued", "running", "done", "failed")
+
+
+class FixVerificationRecord(Base):
+    """One expert fix for one ticket of a completed run, and what checking it found (G10 part 2).
+
+    ``status`` is the check's lifecycle; ``verdict`` its outcome, a contract TicketStatus
+    (verified, verified_impact_incomplete, still_needs_intervention). ``code`` is the fix as
+    submitted, kept only until it is checked; ``shown_code`` is the same with credentials
+    redacted, which is what the API returns. ``result``: the redacted repair run of the fix and
+    what was re-tested.
+    """
+
+    __tablename__ = "fix_verifications"
+    __table_args__ = (
+        Index("ix_fix_verifications_run_object", "run_id", "object_id"),
+        CheckConstraint("status IN ('queued', 'running', 'done', 'failed')", name="ck_fix_verifications_status"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    run_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("migration_runs.id", ondelete="CASCADE"))
+    object_id: Mapped[str] = mapped_column(String(300))
+    ticket_id: Mapped[str] = mapped_column(String(400))
+    job_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("jobs.id", ondelete="SET NULL"), nullable=True)
+    status: Mapped[str] = mapped_column(String(20), default="queued")
+    code: Mapped[str | None] = mapped_column(Text, nullable=True)
+    shown_code: Mapped[str] = mapped_column(Text)
+    submitted_by: Mapped[str | None] = mapped_column(String(200), nullable=True)
+    verdict: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    result: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    error: Mapped[str | None] = mapped_column(Text, nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    started_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    lease: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)          # as MigrationRunRecord
+    heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+
+
+ROLES = ("viewer", "engineer", "admin")
+
+
+class User(Base):
+    """A person who can sign in. ``password_hash`` is scrypt (app/security/auth.py); the
+    password itself is never stored. ``role``: viewer (read), engineer (also upload, run,
+    submit fixes), admin (also manage users and read the audit trail)."""
+
+    __tablename__ = "users"
+    __table_args__ = (CheckConstraint("role IN ('viewer', 'engineer', 'admin')", name="ck_users_role"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    email: Mapped[str] = mapped_column(String(254), unique=True)
+    name: Mapped[str] = mapped_column(String(120))
+    role: Mapped[str] = mapped_column(String(20), default="viewer")
+    password_hash: Mapped[str] = mapped_column(String(300))
+    active: Mapped[bool] = mapped_column(default=True)
+    failed_logins: Mapped[int] = mapped_column(Integer, default=0)
+    locked_until: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+
+
+class UserSession(Base):
+    """A signed-in browser or script. Only the token's SHA-256 is stored."""
+
+    __tablename__ = "user_sessions"
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    user_id: Mapped[uuid.UUID] = mapped_column(ForeignKey("users.id", ondelete="CASCADE"), index=True)
+    token_sha256: Mapped[str] = mapped_column(String(64), unique=True)
+    created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True))
+    revoked: Mapped[bool] = mapped_column(default=False)
+
+
+class AuditEvent(Base):
+    """Who did what, when: every sign-in and every change. ``detail`` never holds code,
+    passwords or connection details."""
+
+    __tablename__ = "audit_events"
+    __table_args__ = (Index("ix_audit_events_at", "at"),)
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
+    at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    user_id: Mapped[uuid.UUID | None] = mapped_column(ForeignKey("users.id", ondelete="SET NULL"), nullable=True)
+    actor: Mapped[str] = mapped_column(String(254))           # the email (kept if the user is deleted)
+    action: Mapped[str] = mapped_column(String(60))
+    target_type: Mapped[str | None] = mapped_column(String(40), nullable=True)
+    target_id: Mapped[str | None] = mapped_column(String(300), nullable=True)
+    detail: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
+    ip: Mapped[str | None] = mapped_column(String(64), nullable=True)

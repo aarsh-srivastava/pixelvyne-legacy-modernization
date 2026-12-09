@@ -1,0 +1,4 @@
+# THIRD_PARTY_NOTICES.md is generated (scripts/generate_third_party_notices.py). Its Markdown headings
+# are underlined with exactly seven "=" signs, which `git diff --check` (CI's lint job) reports as
+# leftover merge-conflict markers. Only a marker of 32 characters counts as one in this file.
+THIRD_PARTY_NOTICES.md conflict-marker-size=32

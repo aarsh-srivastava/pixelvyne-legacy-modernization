@@ -1,0 +1,211 @@
+"""The human-fix loop (G10 part 2): an expert's fix for a ticket, checked like the engine's own.
+
+``verify_fix(run, ticket_id, fixed_code, ...)``:
+
+1. **Same input.** The sources must be the run's own (same names and sha256): a fix is
+   verified against the code the ticket was written for, never a later upload.
+   The ticket's object must still be found when those sources are read again (FixRefused if not).
+2. **Same checks.** The fix is deployed through the same restricted deployer (it must
+   create exactly the object the ticket is about, nothing else) and judged by the same
+   tests, once: a human's code gets no automatic repair.
+3. **Connected objects re-tested.** Everything that depends on the object, as G5 reaches it
+   (uses links backwards, and the writers that fire a trigger), in the run's plan order:
+   * an object that passed in the run is tested again against the fixed object;
+   * an object the failure blocked is now converted, deployed and tested by the engine's
+     own converter, as the run would have done;
+   * anything else (its own needs_human, error or readiness stop) is listed, not touched.
+4. **The verdict** is a ticket status (contract TicketStatus):
+   * ``verified``: the fix passed and every connected object re-tested passed;
+   * ``verified_impact_incomplete``: the fix passed, but the ticket says its impact
+     analysis is incomplete (dynamic SQL and the like), or a connected object could not be
+     re-tested (for example it is also blocked by another failure): someone must check what
+     the analysis cannot see;
+   * ``still_needs_intervention``: the fix was refused, did not compile, failed a test, or
+     broke a connected object.
+
+The run itself is never changed (its tickets stay ``open``: contract 0.8). The verification
+is its own record; storing it and showing it (who fixed it, when) is the API's and the
+screens' (Aarsh), and needs logins for "who".
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+
+from app.contracts import (
+    ConversionResult,
+    ConversionTool,
+    IRObject,
+    MigrationOptions,
+    MigrationRun,
+    ObjectStatus,
+    RepairRun,
+    SourceFile,
+    TargetEnvironment,
+    status_for_repair,
+)
+from app.contracts.readiness import RepairTicket, TicketStatus, redact
+from app.orchestration.repair_loop import RepairDeps
+
+#: Statuses of a connected object that mean it was deployed and worked in the run.
+_WORKED = (ObjectStatus.PASSED, ObjectStatus.PASSED_NEEDS_REVIEW)
+
+
+class FixRefused(ValueError):
+    """The fix cannot be checked at all (wrong run, wrong ticket, other sources)."""
+
+
+@dataclass
+class Retest:
+    object_id: str
+    before: str                 # its status in the run
+    after: str | None           # its status now; None when it was not re-tested
+    how: str                    # "tested again", "converted and tested", or why it was left alone
+
+
+@dataclass
+class FixVerification:
+    ticket: RepairTicket        # the run's ticket with its new status
+    status: TicketStatus
+    reason: str
+    fix: RepairRun | None
+    retested: list[Retest] = field(default_factory=list)
+    submitted_by: str | None = None
+    verified_at: datetime = field(default_factory=lambda: datetime.now(timezone.utc))
+
+
+class HumanFix:
+    """A converter that returns the human's code, deployed through the run's own deployer."""
+
+    def __init__(self, base, obj: IRObject, code: str):
+        self.base, self.obj, self.code = base, obj, code
+        self.calls = 0
+
+    def convert(self, obj, feedback=None, *, context=None, run_id=None) -> ConversionResult:
+        self.calls += 1
+        if obj.object_id != self.obj.object_id:
+            raise FixRefused(f"the fix is for {self.obj.object_id}, not {obj.object_id}")
+        target, why = self.base.target_for(obj)
+        if target is None:
+            return ConversionResult(object_id=obj.object_id, version=self.calls, tool=ConversionTool.MANUAL,
+                                    target_code=self.code, compiled_ok=False, compile_error=why,
+                                    failure_code="no_target", needs_review=True)
+        result = self.base.deployer.deploy(self.code, target)
+        return ConversionResult(object_id=obj.object_id, version=self.calls, tool=ConversionTool.MANUAL,
+                                target_code=self.code, compiled_ok=result.ok, compile_error=result.error,
+                                failure_code=None if result.ok else ("refused" if result.refused else "compile_error"),
+                                needs_review=False)
+
+
+def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: list[SourceFile],
+               env: TargetEnvironment, engine, options: MigrationOptions | None = None,
+               submitted_by: str | None = None) -> FixVerification:
+    """Check ``fixed_code`` for the ticket's object, re-test what depends on it, give a verdict.
+
+    ``engine``: the PipelineEngine the run came from (its dialect, stages and tests). Gemini
+    is never used here. Raises FixRefused when the fix cannot be checked at all."""
+    from app.orchestration.pipeline import analyse, failure_paths, plan_order
+
+    options = options or run.options.model_copy(update={"gemini": False, "gemini_request_budget": 0})
+    ticket = next((t for t in run.tickets if t.ticket_id == ticket_id), None)
+    if ticket is None:
+        raise FixRefused(f"run {run.run_id} has no ticket {ticket_id}")
+    if not fixed_code.strip():
+        raise FixRefused("the fix is empty")
+    given = sorted((s.name, s.sha256) for s in sources)
+    if given != sorted((s.name, s.sha256) for s in run.sources):
+        raise FixRefused("the sources are not the run's own (names or sha256 differ): verify against the "
+                         "upload the ticket was written for")
+
+    analysis = analyse(sources, engine.dialect)
+    objects = analysis.objects
+    by_id = {o.object_id: o for o in objects}
+    before = {o.object_id: o for o in run.objects}
+    obj = by_id.get(ticket.object_id)
+    if obj is None:   # same files, but reading them again does not find the object (e.g. parser changed)
+        raise FixRefused(f"the ticket's object {ticket.object_id} is not found when the run's sources are read "
+                         "again, so the fix cannot be checked against it; start a new run")
+    tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
+    connected = failure_paths(analysis.graph, obj.object_id)
+    plan = [o for o in plan_order(objects, analysis.graph, lambda i: tests[i]) if o.object_id in connected]
+
+    retested: list[Retest] = []
+    with engine.stages(env, objects, options, None) as stages:
+        if not hasattr(stages.converter, "target_for") or not hasattr(stages.converter, "deployer"):
+            raise FixRefused("this engine's converter cannot deploy a human fix (no target_for / deployer)")
+        fix = engine.repair_loop(RepairDeps(converter=HumanFix(stages.converter, obj, fixed_code),
+                                            validate=stages.validate, max_attempts=1), obj, tests[obj.object_id])
+        fixed = status_for_repair(fix)
+        if fixed in _WORKED:
+            broken: set[str] = set()          # connected objects that fail now: what they block stays blocked
+            for other in plan:
+                was = before.get(other.object_id)
+                was_status = was.status if was else None
+                upstream_broken = sorted(broken & set(connected_paths(connected, other.object_id)))
+                if upstream_broken:
+                    retested.append(Retest(other.object_id, _value(was_status), None,
+                                           f"not re-tested: depends on {', '.join(upstream_broken)}, which fails now"))
+                    continue
+                if was_status in _WORKED:
+                    version = (was.repair.last_deployed_version or 1) if was and was.repair else 1
+                    validation = stages.validate(other, tests[other.object_id], version)
+                    now = (ObjectStatus.PASSED if validation.status.value == "passed" and was_status is ObjectStatus.PASSED
+                           else ObjectStatus.PASSED_NEEDS_REVIEW if validation.status.value == "passed"
+                           else ObjectStatus.NEEDS_HUMAN)
+                    retested.append(Retest(other.object_id, was_status.value, now.value, "tested again"))
+                elif was is not None and was_status is ObjectStatus.NOT_CONVERTED and obj.object_id in was.blocked_by \
+                        and sorted(set(was.blocked_by) - {obj.object_id}):
+                    others = sorted(set(was.blocked_by) - {obj.object_id})
+                    retested.append(Retest(other.object_id, was_status.value, None,
+                                           f"not re-tested: still blocked by {', '.join(others)}, which this fix "
+                                           "does not change"))
+                    continue
+                elif was is not None and was_status is ObjectStatus.NOT_CONVERTED and obj.object_id in was.blocked_by:
+                    repair = engine.repair_loop(RepairDeps(converter=stages.converter, validate=stages.validate,
+                                                           max_attempts=options.max_repair_attempts),
+                                                other, tests[other.object_id])
+                    now = status_for_repair(repair)
+                    retested.append(Retest(other.object_id, was_status.value, now.value, "converted and tested"))
+                else:
+                    retested.append(Retest(other.object_id, _value(was_status), None,
+                                           f"left alone: it was {_value(was_status)} in the run for its own reasons"))
+                    continue
+                if now not in _WORKED:
+                    broken.add(other.object_id)
+
+    status, reason = _verdict(fixed, fix, retested, ticket)
+    # The record is shown and stored: no credential from the human's code in it (as for the run).
+    from app.orchestration.run_result import _redact_strings
+
+    fix = RepairRun.model_validate(_redact_strings(fix.model_dump(mode="python")))
+    return FixVerification(ticket=ticket.model_copy(update={"status": status}), status=status,
+                           reason=redact(reason), fix=fix, retested=retested, submitted_by=submitted_by)
+
+
+def connected_paths(connected: dict[str, list[str]], object_id: str) -> list[str]:
+    """The objects between the fixed one and ``object_id`` on its path (both ends excluded)."""
+    return connected.get(object_id, [])[1:-1]
+
+
+def _value(status) -> str:
+    return status.value if status is not None else "not in the run"
+
+
+def _verdict(fixed: ObjectStatus, fix: RepairRun, retested: list[Retest], ticket: RepairTicket
+             ) -> tuple[TicketStatus, str]:
+    if fixed not in _WORKED:
+        return TicketStatus.STILL_NEEDS_INTERVENTION, f"the fix did not pass: {fix.reason}"
+    failed = [r for r in retested if r.after is not None and r.after not in (s.value for s in _WORKED)]
+    if failed:
+        return (TicketStatus.STILL_NEEDS_INTERVENTION,
+                "the fix passed its tests but breaks " + ", ".join(f"{r.object_id} ({r.after})" for r in failed))
+    unchecked = [r for r in retested if r.after is None]
+    if not ticket.impact.impact_complete or unchecked:
+        why = list(ticket.impact.incomplete_reasons) + [f"{r.object_id}: {r.how}" for r in unchecked]
+        return (TicketStatus.VERIFIED_IMPACT_INCOMPLETE,
+                "the fix passed and every re-tested object passed, but not everything could be checked: "
+                + "; ".join(why))
+    return (TicketStatus.VERIFIED,
+            f"the fix passed its {len(fix.final_validation.tests) if fix.final_validation else 0} test(s) and "
+            f"{len(retested)} connected object(s) passed again")

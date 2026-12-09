@@ -1,0 +1,333 @@
+"""Build the readiness report and repair tickets (contract 0.8) from the analysis.
+
+First version, written for the contract 0.8 fixture; M1 steps C and D build on it. Nothing
+here converts, deploys or runs anything: the report comes from the parser, the dependency
+graph, references.py and features.py, and a ticket from an object's outcome plus the same
+analysis.
+
+* ``build_readiness``: one entry per object, every finding with its file line. Missing and
+  external references stop the object and everything that depends on it (G5: a dependent's
+  ``blocked_by`` names the root, not the objects in between).
+* ``build_tickets``: one ticket per needs_human outcome. Hints come from the fixed rules in
+  ``HINT_RULES`` only.
+"""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Mapping
+
+from app.contracts import (
+    SEVERITY_OF,
+    Cause,
+    CauseLabel,
+    Dependent,
+    FindingCode,
+    FiringLine,
+    Hint,
+    ImpactReference,
+    IRObject,
+    LocationBasis,
+    ObjectOutcome,
+    ObjectStatus,
+    ObjectType,
+    ReadinessFinding,
+    ReadinessObject,
+    ReadinessReport,
+    RepairTicket,
+    Reproduce,
+    Route,
+    RouteReason,
+    TicketEvidence,
+    TicketImpact,
+    TicketLocation,
+    parse_object_id,
+)
+from app.migration.features import (
+    UNKNOWN_CONSTRUCT,
+    Handling,
+    analyze_package,
+    detect_features,
+    known_names,
+    semantic_risks,
+)
+from app.parsers.dependency_analyzer import DependencyGraph
+from app.parsers.references import ObjectReferences
+from app.contracts.readiness import redact
+
+#: Unresolved-reference kinds that stop an object, and their finding codes.
+_STOPPING_KINDS = {"missing": FindingCode.UNRESOLVED_REFERENCE, "external": FindingCode.EXTERNAL_REFERENCE}
+
+
+def _file_line(location, object_line: int | None) -> int | None:
+    """The 1-based file line of an object's own line ``object_line``."""
+    if location is None or object_line is None:
+        return None
+    return location.line + object_line - 1
+
+
+def _finding(code: FindingCode, obj: IRObject, location, object_line: int | None, text: str | None,
+             detail: str, blocks: list[str] | None = None) -> ReadinessFinding:
+    line = _file_line(location, object_line)
+    return ReadinessFinding(
+        severity=SEVERITY_OF[code], code=code, object_id=obj.object_id,
+        source_file=location.file if location else obj.source_file,
+        line=line, text=redact(text) if line is not None else None, detail=redact(detail), blocks=blocks or [])
+
+
+def feature_reports(objects: list[IRObject]) -> dict[str, object]:
+    """features.py's report for each routine, view and trigger, as the converter makes it."""
+    packages = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
+                for o in objects if o.type == ObjectType.PACKAGE}
+    names = known_names(objects)
+    return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names)
+            for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
+
+
+def build_readiness(
+    objects: Iterable[IRObject],
+    routes: Mapping[str, Route],
+    graph: DependencyGraph,
+    references: Mapping[str, ObjectReferences],
+    locations: Mapping[str, object] | None = None,
+) -> ReadinessReport:
+    """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
+    ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
+    objects, locations = list(objects), locations or {}
+    by_id = {o.object_id: o for o in objects}
+    findings: list[ReadinessFinding] = []
+
+    # Missing and external references: each stops its object and everything downstream.
+    stops: dict[str, list[str]] = {}       # object_id -> its own stopping references
+    for unresolved in graph.unresolved:
+        code = _STOPPING_KINDS.get(unresolved.kind)
+        if code is None:
+            continue                           # system objects never block
+        for object_id in unresolved.referenced_by:
+            stops.setdefault(object_id, []).append(unresolved.reference)
+    downstream = {root: sorted(set(graph.downstream(root)) - {root}) for root in stops}
+    for root, refs in stops.items():
+        obj, location = by_id[root], locations.get(root)
+        kinds = {u.reference: u.kind for u in graph.unresolved}
+        for ref in sorted(refs):
+            hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
+            path = ref.split(":", 1)[1]
+            detail = (f"refers to {path}, which is in no uploaded file" if kinds[ref] == "missing"
+                      else f"requires a decision: refers to {path}, in another schema")
+            findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
+                                     hit.text if hit else None, detail, [root, *downstream[root]]))
+
+    # Constructs, from the same feature report the converter routes by.
+    for object_id, report in feature_reports(objects).items():
+        obj, location = by_id[object_id], locations.get(object_id)
+        for f in report.findings:
+            if f.handling is Handling.RULE:
+                continue
+            code = (FindingCode.UNKNOWN_CONSTRUCT if f.feature == UNKNOWN_CONSTRUCT
+                    else FindingCode.UNSUPPORTED_CONSTRUCT if f.handling is Handling.LLM
+                    else FindingCode.REVIEW_FEATURE)
+            findings.append(_finding(code, obj, location, f.line, f.text, f"{f.feature}: {f.detail}"))
+        for risk in semantic_risks(obj.source_code):
+            findings.append(_finding(FindingCode.SEMANTIC_RISK, obj, location, risk.line, risk.source_line,
+                                     risk.warning(object_id)))
+
+    # What the impact analysis cannot see (dynamic SQL), and dependency cycles.
+    for object_id, refs in references.items():
+        for reason in refs.incomplete_reasons:
+            if not reason.startswith("refers to "):
+                findings.append(_finding(FindingCode.ANALYSIS_INCOMPLETE, by_id[object_id], locations.get(object_id),
+                                         None, None, reason))
+    for cycle in graph.cycles:
+        for object_id in cycle:
+            findings.append(_finding(FindingCode.DEPENDENCY_CYCLE, by_id[object_id], locations.get(object_id),
+                                     None, None, "in a dependency cycle: " + " -> ".join([*cycle, cycle[0]])))
+
+    entries = []
+    for obj in objects:
+        roots = sorted(r for r in stops if r != obj.object_id and obj.object_id in downstream[r])
+        blocked_by = sorted(stops.get(obj.object_id, [])) + roots
+        location = locations.get(obj.object_id)
+        entries.append(ReadinessObject(
+            object_id=obj.object_id, type=obj.type, route=routes[obj.object_id],
+            source_file=obj.source_file, line=location.line if location else None,
+            can_proceed=not blocked_by, blocked_by=blocked_by))
+    return ReadinessReport.of(entries, findings)
+
+
+# ---------------------------------------------------------------- tickets
+
+def _tests_ran(outcome: ObjectOutcome) -> bool:
+    """A test run is recorded: the last validation, or an attempt that was tested."""
+    repair = outcome.repair
+    return repair is not None and (repair.last_validation is not None
+                                   or any(a.status is not None for a in repair.attempts))
+
+
+#: Fixed diagnostic rules: (rule, applies, text). Never AI-written.
+HINT_RULES = [
+    ("GEMINI_OFF",
+     lambda outcome, findings, gemini: outcome.route is Route.GEMINI and not gemini,
+     "This object takes the Gemini route and Gemini was off for this run: run it again with Gemini on "
+     "(within the request budget), or convert it by hand."),
+    ("CONNECT_BY",
+     lambda outcome, findings, gemini: any(f.detail.startswith("CONNECT_BY") for f in findings),
+     "Hierarchical query (CONNECT BY): PostgreSQL needs a WITH RECURSIVE query; LEVEL becomes a depth "
+     "column and SYS_CONNECT_BY_PATH a concatenated path column."),
+    ("NO_TEST_RAN",
+     lambda outcome, findings, gemini: not _tests_ran(outcome),
+     "No test ran on this object, so nothing shows how PostgreSQL behaves: the golden tests in reproduce "
+     "are the first thing to run after a fix."),
+]
+
+
+def _literal(value) -> str:
+    if value is None:
+        return "NULL"
+    if isinstance(value, bool):
+        return "TRUE" if value else "FALSE"
+    if isinstance(value, (int, float)):
+        return repr(value)
+    return "'" + str(value).replace("'", "''") + "'"
+
+
+def reproduce_calls(obj: IRObject, tests) -> Reproduce:
+    """The calls a test makes, as Oracle SQL and PostgreSQL SQL (no connection details)."""
+    oracle, postgres = [], []
+    for test in tests:
+        if obj.type == ObjectType.VIEW:
+            order = f" ORDER BY {', '.join(test.order_by)}" if test.order_by else ""
+            oracle.append(f"SELECT * FROM {obj.name}{order}")
+            postgres.append(f"SELECT * FROM {obj.name}{order}")
+        elif obj.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE):
+            # A package becomes a PostgreSQL schema, so payroll_pkg.net_pay has one name on both sides.
+            name = f"{obj.package}.{obj.name}" if obj.package else obj.name
+            args = ", ".join(f"{k} => {_literal(v)}" for k, v in test.inputs.items())
+            if obj.type == ObjectType.FUNCTION:
+                oracle.append(f"SELECT {name}({args}) FROM dual")
+                postgres.append(f"SELECT {name}({args})")
+            else:
+                oracle.append(f"BEGIN {name}({args}); END;")
+                postgres.append(f"CALL {name}({args})")
+        elif obj.type == ObjectType.TRIGGER and test.action:
+            oracle.append(test.action)
+            postgres.append(test.action)
+    # Built from the test's inputs only (never its fixture rows); credentials are blanked.
+    return Reproduce(oracle_sql=[redact(q) for q in oracle], postgres_sql=[redact(q) for q in postgres])
+
+
+def _firing_lines(trigger_id: str, references, by_id) -> list[FiringLine]:
+    """The lines in other objects whose writes fire this trigger (references.py's fires links)."""
+    lines = []
+    for owner, refs in sorted(references.items()):
+        for ref in refs.references:
+            if ref.kind == "fires" and ref.target == trigger_id and owner != trigger_id:
+                source = by_id[owner].source_code.splitlines()
+                text = " ".join(source[ref.line - 1].split()) if ref.line <= len(source) else ref.text
+                lines.append(FiringLine(object_id=owner, line=ref.line, file_line=ref.file_line, text=redact(text)))
+    # A write inside a package member is found on the member and again on the whole package body.
+    # The member's entry is the precise one (its own line and file line); the package's is dropped
+    # (review of 25 Nov). A write in the package's own initialisation section has no member, so it stays.
+    # Matched by count, not just by text: the package body lists every write in it, its members'
+    # first and its initialisation section's last, so for each statement it drops as many copies as
+    # its members hold and keeps the rest (an identical write in the initialisation section stays).
+    from collections import Counter
+    member_writes = Counter((f.text, by_id[f.object_id].package) for f in lines
+                            if by_id[f.object_id].type != ObjectType.PACKAGE and by_id[f.object_id].package)
+    kept = []
+    for f in sorted(lines, key=lambda f: (f.object_id, f.line)):
+        key = (f.text, by_id[f.object_id].name)
+        if by_id[f.object_id].type == ObjectType.PACKAGE and member_writes[key] > 0:
+            member_writes[key] -= 1
+            continue
+        kept.append(f)
+    order = {id(f): i for i, f in enumerate(lines)}
+    return sorted(kept, key=lambda f: order[id(f)])
+
+
+def _signature(obj: IRObject | None) -> str | None:
+    if obj is None or obj.type not in (ObjectType.FUNCTION, ObjectType.PROCEDURE):
+        return None
+    params = ", ".join(f"{p.name} {p.mode.value} {p.oracle_type}" for p in obj.params)
+    returns = f" RETURN {obj.return_type}" if obj.return_type else ""
+    return f"{obj.name}({params}){returns}"
+
+
+def build_tickets(
+    *,
+    run_id: str,
+    outcomes: list[ObjectOutcome],
+    objects: Iterable[IRObject],
+    readiness: ReadinessReport,
+    graph: DependencyGraph,
+    references: Mapping[str, ObjectReferences],
+    tests_for,
+    gemini: bool,
+) -> list[RepairTicket]:
+    """One open ticket per needs_human outcome. ``tests_for(object_id)`` gives its golden tests."""
+    by_id = {o.object_id: o for o in objects}
+    statuses = {o.object_id: o.status for o in outcomes}
+    tickets = []
+    for outcome in outcomes:
+        if outcome.status is not ObjectStatus.NEEDS_HUMAN:
+            continue
+        obj, entry = by_id[outcome.object_id], readiness.entry(outcome.object_id)
+        findings = readiness.findings_for(outcome.object_id)
+        refs = references.get(outcome.object_id)
+
+        # Where: the failing statement is not mapped back yet (M1), so the first finding with a
+        # line, else the CREATE line; the basis says which.
+        lined = next((f for f in findings if f.line is not None), None)
+        if lined is not None:
+            file_line, basis, text = lined.line, LocationBasis.FINDING, lined.text
+        else:
+            file_line, basis = entry.line, LocationBasis.CREATE_LINE
+            text = " ".join(obj.source_code.splitlines()[0].split())
+        object_line = file_line - entry.line + 1
+
+        attempts = outcome.repair.attempts if outcome.repair else []
+        last = attempts[-1] if attempts else None
+        last_error = (last.compile_error or last.feedback_summary) if last else None
+        tests = tests_for(outcome.object_id)
+        failing = set(last.failing_tests) if last else set()
+
+        on_line = refs.on_line(object_line) if refs else ()
+        upstream = sorted({link.target for link in graph.links if link.source == outcome.object_id}
+                          | {d for d in obj.depends_on if d.startswith("unresolved:")})
+        # Linked objects: what it uses (unresolved, suspected when that failed too, else related)
+        # and what its failure blocks (blocked). Nothing is confirmed without evidence.
+        blocks = sorted(o.object_id for o in outcomes if outcome.object_id in o.blocked_by)
+        causes = []
+        for linked in upstream:
+            if parse_object_id(linked).kind == "unresolved":
+                label = CauseLabel.UNRESOLVED
+            elif statuses.get(linked) in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR):
+                label = CauseLabel.SUSPECTED
+            else:
+                label = CauseLabel.RELATED
+            causes.append(Cause(object_id=linked, label=label))
+        causes += [Cause(object_id=b, label=CauseLabel.BLOCKED) for b in blocks if b not in upstream]
+
+        tickets.append(RepairTicket(
+            ticket_id=f"{run_id}/{outcome.object_id}", object_id=outcome.object_id,
+            location=TicketLocation(source_file=entry.source_file, file_line=file_line, object_line=object_line,
+                                    text=redact(text), basis=basis),
+            route_reason=RouteReason(route=outcome.route, reason=redact(outcome.reason),
+                                     finding_lines=sorted({f.line for f in findings if f.line is not None})),
+            evidence=TicketEvidence(attempts=len(attempts), failing_tests=list(last.failing_tests) if last else [],
+                                    last_error=redact(last_error)),
+            blocks=blocks,
+            reproduce=reproduce_calls(obj, [t for t in tests if not failing or t.test_id in failing]),
+            impact=TicketImpact(
+                references=[ImpactReference(
+                    line=r.line, file_line=r.file_line, target=r.target, kind=r.kind, text=redact(r.text),
+                    target_status=statuses.get(r.target), target_signature=_signature(by_id.get(r.target)))
+                    for r in on_line],
+                fired_by=_firing_lines(outcome.object_id, references, by_id),
+                dependents=[Dependent(object_id=d, distance=n)
+                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
+                impact_complete=refs.impact_complete if refs else True,
+                incomplete_reasons=[redact(r) for r in refs.incomplete_reasons] if refs else []),
+            causes=causes,
+            hints=[Hint(rule=rule, text=text) for rule, applies, text in HINT_RULES
+                   if applies(outcome, findings, gemini)],
+        ))
+    return tickets

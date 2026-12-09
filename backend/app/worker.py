@@ -5,8 +5,15 @@ Started by docker-compose as:
 """
 
 from celery import Celery
+from celery.signals import setup_logging as celery_setup_logging
 
 from app.config import settings
+from app.observability import setup_logging
+
+
+@celery_setup_logging.connect
+def _logging(**_kwargs) -> None:   # the worker logs like the API: redacted, JSON outside development
+    setup_logging()
 
 celery_app = Celery(
     "pixelvyne",

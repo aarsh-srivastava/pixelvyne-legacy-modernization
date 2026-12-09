@@ -1,0 +1,101 @@
+# CI: the gate every PR must pass before review (work-division plan, rule 6).
+#   backend   the full suite on Python 3.12 and 3.13 against PostgreSQL 16, with PV_REQUIRE_DB=1 so a
+#             database test can never skip silently; then the offline run (database tests must skip)
+#   lint      ruff check, and git diff --check on the PR's changes
+#   frontend  type check, eslint, component tests, production build
+# No secrets are used: no Gemini, no Oracle (recorded answers only), throwaway databases.
+name: ci
+
+on:
+  pull_request:
+  push:
+    branches: [main, "feature/**"]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  backend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python: ["3.12", "3.13"]
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: pvci
+          POSTGRES_PASSWORD: pvci
+          POSTGRES_DB: postgres
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd "pg_isready -U pvci" --health-interval 5s --health-timeout 5s --health-retries 20
+    env:
+      PV_ENV: development
+      PYTHONDONTWRITEBYTECODE: "1"
+    defaults:
+      run:
+        working-directory: backend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python }}
+          cache: pip
+          cache-dependency-path: backend/requirements.txt
+      - name: Install
+        run: python -m pip install -r requirements.txt
+      - name: Suite with PostgreSQL required
+        env:
+          PV_TEST_ADMIN_URL: postgresql://pvci:pvci@localhost:5432/postgres
+          PV_REQUIRE_DB: "1"
+        run: python -m pytest -q -p no:cacheprovider
+      - name: Suite offline (database tests skip, everything else passes)
+        env:
+          PV_TEST_ADMIN_URL: postgresql://offline:offline-not-a-db@127.0.0.1:1/none
+        run: python -m pytest -q -p no:cacheprovider
+
+  lint:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+      - name: ruff check
+        run: |
+          python -m pip install ruff==0.16.9
+          cd backend && ruff check . ../scripts --config ruff.toml
+      - name: No whitespace errors in the change
+        if: github.event_name == 'pull_request'
+        run: git diff --check "origin/${{ github.base_ref }}...HEAD"
+
+  frontend:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    defaults:
+      run:
+        working-directory: frontend
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+          cache: npm
+          cache-dependency-path: frontend/package-lock.json
+      - run: npm ci
+      - name: Type check and lint
+        run: npx tsc -b && npm run lint
+      - name: Component tests
+        run: npm test
+      - name: Production build
+        run: npm run build

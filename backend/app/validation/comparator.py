@@ -18,10 +18,12 @@ Rules:
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Callable
 from decimal import Decimal
 from typing import Any
 
 from app.contracts.models import (
+    ExecutionError,
     ExecutionResult,
     FieldDiff,
     TableDiff,
@@ -29,7 +31,7 @@ from app.contracts.models import (
     TestOutcome,
     TestStatus,
 )
-from app.validation.errors import categorize, is_harness_error
+from app.validation.errors import HARNESS, categorize, is_harness_error
 from app.validation.table_diff import canon, canon_row, strip
 
 _MISSING = object()
@@ -152,14 +154,25 @@ def compare(
     *,
     ordered_rows: bool = False,
     masked_columns: dict[str, set[str]] | None = None,
+    categorize_source: Callable[[ExecutionError | None], str | None] | None = None,
 ) -> TestOutcome:
+    """``categorize_source``: the source dialect's error classifier (decision 14); None is
+    Oracle's, exactly as before."""
     diffs: list[FieldDiff] = []
     status = TestStatus.PASSED
+    if categorize_source is None:
+        def categorize_source(error):
+            return categorize("oracle", error)
 
-    if is_harness_error("oracle", source.error) or is_harness_error("postgres", target.error):
+    def harness(side: str, error) -> bool:
+        if side == "source":
+            return categorize_source(error) == HARNESS
+        return is_harness_error("postgres", error)
+
+    if harness("source", source.error) or harness("target", target.error):
         status = TestStatus.ERROR
         for side, res in (("source", source), ("target", target)):
-            if res.error and is_harness_error(res.engine, res.error):
+            if res.error and harness(side, res.error):
                 diffs.append(FieldDiff(
                     path=f"harness.{side}",
                     source_value=res.error.message if side == "source" else None,
@@ -167,7 +180,7 @@ def compare(
                     kind="error",
                 ))
     elif source.error or target.error:
-        src_cat, tgt_cat = categorize("oracle", source.error), categorize("postgres", target.error)
+        src_cat, tgt_cat = categorize_source(source.error), categorize("postgres", target.error)
         if src_cat != tgt_cat:
             diffs.append(FieldDiff(path="error", source_value=src_cat, target_value=tgt_cat, kind="error"))
     else:
