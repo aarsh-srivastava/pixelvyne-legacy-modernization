@@ -50,7 +50,7 @@ from app.contracts import (
     TargetEnvironment,
     parse_object_id,
 )
-from app.migration.compat import COMPAT_SCHEMA, PATH_CHECK_FUNCTION
+from app.migration.compat import COMPAT_SCHEMA, HELPERS
 from app.migration.features import mask_oracle
 from app.migration.plsql_translator import translate_type
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
@@ -60,9 +60,11 @@ TARGET_SCHEMA = "public"   # phase 1 (D8): the sample's tables live in public un
 
 # ---------------------------------------------------------------- F1 pre-flight (moved unchanged)
 
-#: The one routine pv_deployer may find but not own: the platform helper (step 7d), exactly this
-#: signature and admin-owned. Anything else in pv_compat, or any other overload, still counts.
-PLATFORM_HELPER_ARGTYPES = "25 16"   # (text, boolean) as pg_proc.proargtypes
+#: The routines pv_deployer may find but not own: the platform helpers (step 7d, and R14's loop
+#: check), exactly these signatures and admin-owned. Anything else in pv_compat, or any other
+#: overload, still counts.
+PLATFORM_HELPER_ARGTYPES = "25 16"   # connect_by_path_checked(text, boolean) as pg_proc.proargtypes
+_HELPER_KEYS = [f"{name}:{argtypes}" for name, _signature, argtypes, _kind in HELPERS]
 
 
 def foreign_routines(conn) -> list[str]:
@@ -75,8 +77,8 @@ def foreign_routines(conn) -> list[str]:
         "SELECT n.nspname || '.' || p.proname || '(' || oidvectortypes(p.proargtypes) || ')' "
         "  FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_roles r ON r.oid = p.proowner "
         " WHERE n.nspname NOT IN ('pg_catalog', 'information_schema') AND r.rolname <> 'pv_deployer' "
-        "   AND NOT (n.nspname = %s AND p.proname = %s AND p.proargtypes = %s::oidvector AND r.rolsuper)",
-        (COMPAT_SCHEMA, PATH_CHECK_FUNCTION, PLATFORM_HELPER_ARGTYPES),
+        "   AND NOT (n.nspname = %s AND p.proname || ':' || p.proargtypes::text = ANY(%s) AND r.rolsuper)",
+        (COMPAT_SCHEMA, _HELPER_KEYS),
     ).fetchall()
     found = [r[0] for r in rows]
     views = conn.execute(
@@ -147,23 +149,24 @@ def preflight(deployer, runner, *, database: str, tables: list[str], sequences: 
             if lacking:
                 problems.append(f"{role} lacks rights on {kind}(s) {'; '.join(lacking)}: {ROLES_HINT}")
 
-        helper = deployer.execute(
-            "SELECT p.oid, r.rolname, r.rolsuper FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
-            "JOIN pg_roles r ON r.oid = p.proowner "
-            "WHERE n.nspname = %s AND p.proname = %s AND p.proargtypes = '25 16'::oidvector",
-            (COMPAT_SCHEMA, PATH_CHECK_FUNCTION)).fetchone()
-        if helper is None:
-            problems.append(f"{COMPAT_SCHEMA}.{PATH_CHECK_FUNCTION}(text, boolean) is not installed: {ROLES_HINT}")
-        else:
+        for name, signature, argtypes, _kind in HELPERS:
+            helper = deployer.execute(
+                "SELECT p.oid, r.rolname, r.rolsuper FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace "
+                "JOIN pg_roles r ON r.oid = p.proowner "
+                "WHERE n.nspname = %s AND p.proname = %s AND p.proargtypes = %s::oidvector",
+                (COMPAT_SCHEMA, name, argtypes)).fetchone()
+            if helper is None:
+                problems.append(f"{COMPAT_SCHEMA}.{signature} is not installed: {ROLES_HINT}")
+                continue
             if not helper[2]:   # admin-owned by design; the two restricted roles are never superusers
-                problems.append(f"{COMPAT_SCHEMA}.{PATH_CHECK_FUNCTION} is owned by {helper[1]}, not by the admin "
+                problems.append(f"{COMPAT_SCHEMA}.{name} is owned by {helper[1]}, not by the admin "
                                 f"that ran setup: {ROLES_HINT}")
             for role in (DEPLOYER_ROLE, RUNNER_ROLE):
                 usable = deployer.execute(
                     "SELECT has_schema_privilege(%s, %s, 'USAGE') AND has_function_privilege(%s, %s, 'EXECUTE')",
                     (role, COMPAT_SCHEMA, role, helper[0])).fetchone()[0]
                 if not usable:
-                    problems.append(f"{role} cannot use {COMPAT_SCHEMA}.{PATH_CHECK_FUNCTION}: {ROLES_HINT}")
+                    problems.append(f"{role} cannot use {COMPAT_SCHEMA}.{name}: {ROLES_HINT}")
     finally:
         deployer.rollback()
         runner.rollback()
