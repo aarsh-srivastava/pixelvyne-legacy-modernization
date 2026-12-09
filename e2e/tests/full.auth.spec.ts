@@ -1,5 +1,5 @@
 import fs from 'node:fs'
-import { test, expect, uploadSamples, startRunAndWait, shot, unique, cardScrollProblems } from './helpers'
+import { test, expect, uploadSamples, startRunAndWait, shot, unique, cardScrollProblems, fillSecret } from './helpers'
 import type { Page } from '@playwright/test'
 import { FULL_URL, testUsers } from './env'
 
@@ -11,7 +11,7 @@ async function signIn(page: Page, who: keyof typeof USERS) {
   await page.goto('/#/')
   await expect(page.getByRole('heading', { name: 'Sign in' })).toBeVisible()
   await page.getByLabel('Email').fill(USERS[who].email)
-  await page.getByLabel('Password').fill(USERS[who].password)
+  await fillSecret(page.getByLabel('Password'), USERS[who].password)
   await page.getByRole('button', { name: 'Sign in' }).click()
   await expect(page.getByRole('heading', { level: 1, name: 'Projects' })).toBeVisible()
 }
@@ -113,7 +113,7 @@ test.describe('full chain: sign-in', () => {
     const pw = 'Qa-' + Math.random().toString(36).slice(2) + Math.random().toString(36).slice(2)
     await page.getByLabel('Email').fill(email)
     await page.getByLabel('Name').fill('QA lockout user')
-    await page.getByLabel('First password (12+ characters)').fill(pw)
+    await fillSecret(page.getByLabel('First password (12+ characters)'), pw)
     await page.getByRole('button', { name: 'Add user' }).click()
     await expect(page.getByRole('cell', { name: email })).toBeVisible()
     await shot(page, info, 'A07-users', false)

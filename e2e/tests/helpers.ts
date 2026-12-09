@@ -1,4 +1,4 @@
-import { test as base, expect, type Page, type TestInfo } from '@playwright/test'
+import { test as base, expect, type Locator, type Page, type TestInfo } from '@playwright/test'
 import path from 'node:path'
 import { SAMPLES, sampleFiles } from './env'
 
@@ -23,6 +23,19 @@ export const test = base.extend<{ log: Log }>({
   },
 })
 export { expect }
+
+/**
+ * Types a secret (a test password) without it reaching the report. Playwright puts the value of
+ * locator.fill() in the step title, so the HTML report would keep every password typed with it.
+ * This sets the value through the input's native setter and fires the input event React listens to.
+ */
+export async function fillSecret(field: Locator, value: string) {
+  await field.evaluate((el, secret) => {
+    const input = el as HTMLInputElement
+    Object.getOwnPropertyDescriptor(HTMLInputElement.prototype, 'value')?.set?.call(input, secret)
+    input.dispatchEvent(new Event('input', { bubbles: true }))
+  }, value)
+}
 
 export async function createProject(page: Page, name: string) {
   await page.goto('/#/')
