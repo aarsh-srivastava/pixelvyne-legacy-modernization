@@ -139,6 +139,20 @@ OUTSIDE_R14 = {
     "quoted_name": 'SELECT "emp_id" FROM employees START WITH manager_id IS NULL CONNECT BY PRIOR emp_id = manager_id',
     "duplicate_output": "SELECT emp_id, manager_id AS emp_id FROM employees START WITH manager_id IS NULL "
                         "CONNECT BY PRIOR emp_id = manager_id",
+    # Names R14 cannot write unquoted in PostgreSQL (# is legal in Oracle only), and R14's own pv_ prefix:
+    # outside R14, reported as before, never a crash or SQL that cannot deploy (self-review of PR #20).
+    "hash_in_keys": "SELECT emp#, LEVEL AS d FROM employees START WITH mgr# IS NULL CONNECT BY PRIOR emp# = mgr#",
+    "hash_in_select_list": "SELECT emp#, LEVEL AS d FROM employees START WITH manager_id IS NULL "
+                           "CONNECT BY PRIOR emp_id = manager_id",
+    "hash_in_table": "SELECT emp_id FROM emp#s START WITH manager_id IS NULL CONNECT BY PRIOR emp_id = manager_id",
+    "hash_in_alias": "SELECT emp_id AS id#, LEVEL AS d FROM employees START WITH manager_id IS NULL "
+                     "CONNECT BY PRIOR emp_id = manager_id",
+    "pv_prefixed_column": "SELECT pv_depth, LEVEL AS d FROM employees START WITH manager_id IS NULL "
+                          "CONNECT BY PRIOR emp_id = manager_id",
+    "pv_prefixed_alias": "SELECT emp_id, LEVEL AS pv_path FROM employees START WITH manager_id IS NULL "
+                         "CONNECT BY PRIOR emp_id = manager_id",
+    "pv_prefixed_table_alias": "SELECT pv_c.emp_id FROM employees pv_c START WITH pv_c.manager_id IS NULL "
+                               "CONNECT BY PRIOR pv_c.emp_id = pv_c.manager_id",
 }
 
 
@@ -198,6 +212,7 @@ from tests.test_compat_7d import (  # noqa: E402
     NO_PATH,
     REFERENCE_VIEW,
     SAMPLE,
+    INSERT_914,
     SCENARIOS,
     _sample_database,
     run_h3,
@@ -301,10 +316,37 @@ def test_db_without_a_loop_the_rows_equal_the_7d_reference_design(db):
     "SELECT count(*) FROM team_102",
     "SELECT * FROM team_102 WHERE emp_id = 102",
     "SELECT depth FROM team_102 WHERE depth = 1",
-], ids=["one-column", "count", "filtered", "no-path"])
+    "SELECT emp_id FROM team_102 WHERE emp_id = 999999",
+], ids=["one-column", "count", "filtered", "no-path", "filtered-to-no-row"])
 def test_db_a_reachable_loop_refuses_every_query_with_pv002(db, query):
     assert _query(db["runner"], query)[0] == "rows"                         # control: no loop, rows
     assert _query(db["runner"], query, MAKE_LOOP) == ("error", CYCLE_SQLSTATE)
+
+
+def test_db_a_separator_refuses_a_path_query_even_when_the_filter_keeps_no_row(db):
+    """Self-review of PR #20: the PV001 check sits in the select list, so a filter that keeps no row could
+    in principle skip it. PostgreSQL computes the window over the whole hierarchy first, so it still raises.
+    Oracle's zero-row case was not recorded; H3.3 and H3.8 (filtered to one row) refuse for the whole
+    hierarchy, and this keeps PostgreSQL on that side. A query without the path still answers (no rows)."""
+    scenario = SCENARIOS["H3.1"]
+    insert = (INSERT_914, (scenario["name"], scenario["manager_id"]))
+    for sql, expected in (("SELECT reporting_line FROM org_chart WHERE emp_id = 999999", ("error", "PV001")),
+                          ("SELECT emp_id FROM org_chart WHERE emp_id = 999999", ("rows", []))):
+        try:
+            db["runner"].execute(*insert)
+            got = ("rows", db["runner"].execute(sql).fetchall())
+        except psycopg.Error as exc:
+            got = ("error", exc.sqlstate)
+        finally:
+            db["runner"].rollback()
+        assert got == expected, (sql, got)
+
+
+def test_a_name_the_translator_cannot_parse_never_crashes_it():
+    """Before the self-review fix, '#' in START WITH raised sqlglot's ParseError out of translate_sql."""
+    for sql in (OUTSIDE_R14["hash_in_keys"], "SELECT a#, LEVEL AS d FROM t START WITH b# = 'x#' CONNECT BY PRIOR a# = b#"):
+        result = translate_sql(sql)
+        assert not result.successful and any("CONNECT BY" in p for p in result.unsupported_features)
 
 
 def test_db_a_loop_the_start_rows_cannot_reach_raises_nothing(db):

@@ -395,6 +395,16 @@ class _R14Shape:
     separator: str | None
 
 
+#: A name R14 may write unquoted in PostgreSQL. Oracle also allows # in names, which PostgreSQL does not;
+#: and pv_ is R14's own prefix for the CTE's helper columns (pv_depth, pv_path, ...). Any other name keeps
+#: the query outside R14, so it is reported as before instead of producing SQL that cannot deploy.
+_R14_NAME = re.compile(r"^[a-z_][a-z0-9_$]*$")
+
+
+def _r14_name_ok(name: str) -> bool:
+    return bool(_R14_NAME.match(name)) and not name.startswith("pv_")
+
+
 #: Oracle pseudo-columns and value keywords that SQLGlot parses as plain column names. None of them
 #: is a column of the table, so R14 refuses them wherever it expects one.
 _R14_PSEUDO = frozenset({
@@ -412,7 +422,7 @@ def _r14_column(node: exp.Expression, names: set[str]) -> str | None:
         return None
     if node.table and node.table.lower() not in names:
         return None
-    return ident.name.lower()
+    return ident.name.lower() if _r14_name_ok(ident.name.lower()) else None
 
 
 def _r14_shape(tree: exp.Expression) -> tuple[_R14Shape | None, str]:
@@ -432,6 +442,9 @@ def _r14_shape(tree: exp.Expression) -> tuple[_R14Shape | None, str]:
         return None, "not exactly one table"
     if any(isinstance(part, exp.Identifier) and part.quoted for part in source.parts):
         return None, "quoted table name"
+    if not all(_r14_name_ok(part.name.lower()) for part in source.parts) or (
+            source.alias and not _r14_name_ok(source.alias.lower())):
+        return None, "a table name or alias PostgreSQL cannot take unquoted"
     table = ".".join(part.name for part in source.parts).lower()
     names = {source.name.lower(), *( [source.alias.lower()] if source.alias else [] )}
 
@@ -467,6 +480,8 @@ def _r14_shape(tree: exp.Expression) -> tuple[_R14Shape | None, str]:
         if isinstance(item, exp.Alias) and (not isinstance(item.args.get("alias"), exp.Identifier)
                                             or item.args["alias"].quoted):
             return None, "quoted column alias"
+        if alias is not None and not _r14_name_ok(alias):
+            return None, "a column alias PostgreSQL cannot take unquoted"
         node = item.this if isinstance(item, exp.Alias) else item
         if isinstance(node, exp.Column) and node.name.upper() == "LEVEL" and not node.table:
             if alias is None:
@@ -529,7 +544,10 @@ def _r14(tree: exp.Expression, ctx: _Context) -> tuple[str | None, list[str]]:
     )
     if not start.successful:
         return None, [f"R14: START WITH condition: {problem}" for problem in start.unsupported_features]
-    start_sql = _pg(start.target_sql).args["where"].this.sql(dialect="postgres")
+    try:
+        start_sql = _pg(start.target_sql).args["where"].this.sql(dialect="postgres")
+    except sqlglot.errors.ParseError:   # never crash the translator: outside R14, reported as before
+        return None, []
 
     carried = []
     for _kind, column, _alias in shape.outputs:
