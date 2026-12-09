@@ -12,6 +12,7 @@ from tests.target_pg import (  # noqa: F401  (fixtures)
     DEPLOYER_PASSWORD,
     RUNNER_PASSWORD,
     admin,
+    admin_role,
     deployer_conn,
     runner_conn,
     scratch_db,
@@ -31,6 +32,15 @@ def assert_denied(conn, statement: str) -> None:
         conn.rollback()
         conn.autocommit = False
     assert info.value.sqlstate == "42501", f"{statement!r} failed with {info.value.sqlstate}: {info.value}"
+
+
+def _roles(statement: str, admin_role: str) -> str:
+    """Fill in real role names: {admin} is the superuser that set the database up, {deployer}/{runner} the roles.
+
+    SET ROLE must name a role that EXISTS, or PostgreSQL answers 22023 ("role does not exist") instead of
+    checking the privilege, and the test would prove nothing. The admin's name differs per environment.
+    """
+    return statement.format(admin=f'"{admin_role}"', deployer=DEPLOYER_ROLE, runner=RUNNER_ROLE)
 
 
 # --- role attributes --------------------------------------------------------------
@@ -88,11 +98,13 @@ def test_runner_can_read_and_write_rows_and_use_sequences(runner_conn):
     "CREATE TRIGGER t AFTER UPDATE ON employees FOR EACH ROW EXECUTE FUNCTION suppress_redundant_updates_trigger()",
     "SELECT pg_read_file('/etc/passwd')",
     "COPY employees TO PROGRAM 'id'",
-    "SET ROLE sandbox",
+    "SET ROLE {admin}",
+    "SET ROLE {deployer}",
+    "SET SESSION AUTHORIZATION {admin}",
     "SELECT * FROM pg_authid",
 ])
-def test_runner_cannot(runner_conn, statement):
-    assert_denied(runner_conn, statement)
+def test_runner_cannot(runner_conn, admin_role, statement):
+    assert_denied(runner_conn, _roles(statement, admin_role))
 
 
 # --- pv_deployer: creates and owns converted objects, cannot touch the data ---------
@@ -120,10 +132,22 @@ def test_deployer_can_create_routines_views_schemas_and_triggers(deployer_conn):
     "SELECT nextval('salary_audit_seq')",
     "SELECT pg_read_file('/etc/passwd')",
     "CREATE DATABASE other",
-    "SET ROLE sandbox",
+    "SET ROLE {admin}",
+    "SET ROLE {runner}",
+    "SET SESSION AUTHORIZATION {admin}",
 ])
-def test_deployer_cannot(deployer_conn, statement):
-    assert_denied(deployer_conn, statement)
+def test_deployer_cannot(deployer_conn, admin_role, statement):
+    assert_denied(deployer_conn, _roles(statement, admin_role))
+
+
+@pytest.mark.parametrize("role", [DEPLOYER_ROLE, RUNNER_ROLE])
+def test_the_roles_named_in_set_role_exist_so_the_denial_is_real(admin, admin_role, role):
+    """Guard: every role the SET ROLE checks name exists, and the admin is a superuser. If one did not exist,
+    PostgreSQL would refuse with 22023 for the wrong reason (this is what broke in CI with "sandbox")."""
+    names = {r[0] for r in admin.execute("SELECT rolname FROM pg_roles WHERE rolname = ANY(%s)",
+                                         ([admin_role, role],)).fetchall()}
+    assert names == {admin_role, role}
+    assert admin.execute("SELECT rolsuper FROM pg_roles WHERE rolname = %s", (admin_role,)).fetchone()[0]
 
 
 # --- the split works together ------------------------------------------------------

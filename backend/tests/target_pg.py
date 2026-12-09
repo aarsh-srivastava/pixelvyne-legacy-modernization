@@ -84,6 +84,20 @@ def admin(scratch_db):
         yield conn
 
 
+@pytest.fixture(scope="module")
+def admin_role(scratch_db) -> str:
+    """The superuser that set this database up (its name differs: "sandbox" locally, "pvci" in CI).
+
+    Tests that check a restricted role cannot become the admin must name THIS role: a hard-coded name that does
+    not exist makes PostgreSQL refuse with 22023 ("role does not exist") before it checks the privilege at all.
+    """
+    with _admin_connect(scratch_db) as conn:
+        name, superuser = conn.execute(
+            "SELECT current_user, rolsuper FROM pg_roles WHERE rolname = current_user").fetchone()
+    assert superuser, f"PV_TEST_ADMIN_URL must connect as a superuser, not {name}"
+    return name
+
+
 @pytest.fixture
 def deployer_conn(scratch_db):
     with connect_as(scratch_db, DEPLOYER_ROLE) as conn:
