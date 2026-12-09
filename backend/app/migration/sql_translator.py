@@ -170,7 +170,34 @@ def _check(tree: exp.Expression, ctx: _Context) -> list[str]:
         if name in ctx.known_functions or name in ctx.function_renames:
             continue
         problems.append(f"Function {name}() has no PostgreSQL rule and is not a known routine.")
+    problems.extend(_reserved_columns(tree))
     return problems
+
+
+#: PostgreSQL reserved words that Oracle reads the same way (a value, never a column): left alone.
+_SAME_IN_ORACLE = frozenset({"current_date", "current_timestamp", "localtimestamp", "user", "null", "true", "false"})
+
+
+def _reserved_columns(tree: exp.Expression) -> list[str]:
+    """A plain column whose name PostgreSQL reserves cannot be written unquoted: either the SQL fails
+    to deploy, or worse, PostgreSQL reads the name as its own value. LOCALTIME, CURRENT_ROLE,
+    CURRENT_SCHEMA, CURRENT_CATALOG, SESSION_USER and SYSTEM_USER are ordinary column names in Oracle,
+    but PostgreSQL returns the clock or the user name instead of the column, without an error. Oracle
+    has no CURRENT_TIME or CURRENT_USER either (it has USER), so SQLGlot's CurrentTime and CurrentUser
+    are columns too. Reported, never emitted."""
+    names = set()
+    for column in tree.find_all(exp.Column):
+        ident = column.this
+        if isinstance(ident, exp.Identifier) and not ident.quoted and not column.table:
+            name = ident.name.lower()
+            if name in POSTGRES_RESERVED and name not in _SAME_IN_ORACLE:
+                names.add(name)
+    if tree.find(exp.CurrentTime):
+        names.add("current_time")
+    if tree.find(exp.CurrentUser):   # Oracle has USER, not CURRENT_USER: a column there, a value here
+        names.add("current_user")
+    return [f"Column {name}: its name is reserved in PostgreSQL, which would read it as a key word or its own "
+            f"value, not the column; quote or rename the column." for name in sorted(names)]
 
 
 # --- R9: top-N ROWNUM ----------------------------------------------------------------
@@ -486,6 +513,8 @@ def _r14_shape(tree: exp.Expression) -> tuple[_R14Shape | None, str]:
     for node in start.walk():
         if isinstance(node, (exp.Prior, exp.Subquery, exp.Select, exp.Connect)):
             return None, "START WITH uses PRIOR or a subquery"
+        if isinstance(node, (exp.CurrentTime, exp.CurrentUser)):   # columns in Oracle, reserved in PostgreSQL
+            return None, "START WITH uses current_time or current_user"
         if isinstance(node, exp.Column):
             if node.name.upper() in ("LEVEL", "ROWNUM", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE"):
                 return None, f"START WITH uses {node.name.upper()}"
