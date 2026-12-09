@@ -9,20 +9,31 @@ Translation is a commodity; **verified functional equivalence is the product.**
 
 ## Roadmap
 
+Status on 9 Dec 2026. "Done" means merged into `main`; "In review" means a draft pull request that is not merged yet.
+
+**Built and working end to end (on the sample Oracle system, with recorded Oracle answers):**
+
 | Step | What | Status |
 | --- | --- | --- |
-| 1 | Machine prerequisites | on your laptops |
-| 2 | Repository and Git setup | done |
-| 3 | Stage contracts (`backend/app/contracts/`) | done |
-| 4 | Docker Compose: app-db, target-db, Oracle, Redis, api, worker | done |
-| 5 | Platform DB with Alembic (projects, source files, jobs) | done |
-| 6 | Celery + Redis jobs, tracked in app-db | done |
-| 7 | Sample legacy system with planted traps (`samples/oracle/`) | done |
-| 8 | Ingestion → IR → conversion (SQLGlot, Gemini) | upload done; IR + conversion next |
-| 9 | Validation: harness, comparator, test generation | next |
-| 10 | LangGraph workflow, human checkpoints, repair loop | |
-| 11 | React dashboard | |
-| 12 | Integration, demo script, deck | |
+| 1–7 | Prerequisites, repository, contracts, Docker Compose, platform database, Celery jobs, sample system with planted traps | Done |
+| 8 | Ingestion, parsing, dependency order, feature detection, input safety (duplicates, missing references, allow-list) | Done |
+| 9 | Conversion: SQL and PL/SQL rules, Gemini fallback (off unless a key is set), least-privilege deployer | Done |
+| 10 | Validation: Oracle-vs-PostgreSQL harness, golden tests, recorded edge cases, generated tests for any object (M2) | Done |
+| 11 | Repair loop, readiness report, repair tickets, human fixes checked like the engine's own | Done |
+| 12 | One pipeline entry point (M1), API and worker, migration report, web app with sign-in and roles | Done |
+
+**In review:** frontend polish (breadcrumbs, mobile layout, role-aware buttons, new look), stricter checks for human fixes, a portable browser test suite (`e2e/`), and a deterministic rule for one shape of `CONNECT BY` (R14, first milestone).
+
+**Next (planned, not built):**
+
+| Milestone | What | Needs |
+| --- | --- | --- |
+| M3 | Tables and sequences created from Oracle DDL, data copied, row counts and checksums matched; later, reading directly from a live Oracle database | Design review; live Oracle for the data copy |
+| Pilot | A first real Oracle system, with live Oracle and Gemini runs | Approval, a pilot system, hosting |
+| Wider corpus | A larger, realistic sample beyond the 7-file system | After M3 |
+| Acceptance | One end-to-end run on the pilot system, accepted | All of the above |
+
+Until M3, the target tables are prepared separately (`samples/postgres/01_schema.sql`), and runs convert and test the code objects: functions, procedures, views and triggers.
 
 ## Quick start
 
