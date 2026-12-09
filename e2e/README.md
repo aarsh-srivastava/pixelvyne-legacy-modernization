@@ -20,6 +20,17 @@ npm test                            # both projects; or: npm run test:demo / npm
 npm run list                        # load every test file without running anything (quick setup check)
 ```
 
+On Windows (PowerShell), set the variables first, then run the same commands:
+
+```powershell
+cd e2e
+npm ci
+npx playwright install chromium
+$env:PV_E2E_USERS_FILE = "C:\path\outside\the\repo\test_users.json"
+$env:PV_FIXES_APPLIED = "1"          # only when the frontend includes patches 09-11
+npm test
+```
+
 Results land in `results/`, which git ignores:
 - `results/html` is the report;
 - `results/results.json` is the raw results;
