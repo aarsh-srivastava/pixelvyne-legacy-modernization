@@ -133,14 +133,14 @@ test.describe.serial('demo: core migration journey', () => {
     await expect(page.locator('.card', { hasText: 'Run history' }).locator('tbody tr')).toHaveCount(1)
   })
 
-  test('J11 [KNOWN BUG] run-page breadcrumb should name the project', async ({ page }, info) => {
+  test('J11 run-page breadcrumb names the project (fixed by patch 09; unset PV_FIXES_APPLIED expects the old bug)', async ({ page }, info) => {
     test.fail(!process.env.PV_FIXES_APPLIED, 'RunPage.tsx:39 hard-codes the word "project" in the breadcrumb')
     await page.goto(`/#/runs/${runId}`)
     await shot(page, info, 'J11-breadcrumb', false)
     await expect(page.locator('p.crumbs')).toContainText(name)
   })
 
-  test('J12 [KNOWN BUG] ticket-page breadcrumb should name the project', async ({ page }) => {
+  test('J12 ticket-page breadcrumb names the project (fixed by patch 09; unset PV_FIXES_APPLIED expects the old bug)', async ({ page }) => {
     test.fail(!process.env.PV_FIXES_APPLIED, 'TicketPage.tsx hard-codes "project" and "run" in the breadcrumb')
     await page.goto(`/#/runs/${runId}/tickets`)
     await page.locator('table.table tbody tr a').first().click()
