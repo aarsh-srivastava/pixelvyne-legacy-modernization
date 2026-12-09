@@ -27,7 +27,7 @@ from app.migration.compat import (
     compat_report,
 )
 from app.migration.features import CONNECT_BY_PATH_HINT, Handling, detect_features
-from app.migration.sql_translator import connect_by_rule_applies, translate_sql
+from app.migration.sql_translator import POSTGRES_RESERVED, connect_by_rule_applies, translate_sql
 from app.validation.errors import ORACLE_CATEGORIES, POSTGRES_CATEGORIES, categorize
 from app.validation.golden_tests import MASKED_COLUMNS, ORG_CHART, golden_tests_for
 
@@ -162,6 +162,62 @@ def test_every_other_shape_is_still_reported_not_converted(shape):
     assert not result.successful
     assert any("CONNECT BY" in problem for problem in result.unsupported_features), result.unsupported_features
     assert not connect_by_rule_applies(f"CREATE OR REPLACE VIEW v AS {OUTSIDE_R14[shape]};")
+
+
+#: Every place R14 takes a name from the source ({w}: the name under test). Cross-check of PR #20.
+NAME_POSITIONS = {
+    "column": "SELECT {w}, LEVEL AS d FROM emp START WITH mgr IS NULL CONNECT BY PRIOR id = mgr",
+    "alias": "SELECT id AS {w}, LEVEL AS d FROM emp START WITH mgr IS NULL CONNECT BY PRIOR id = mgr",
+    "key": "SELECT id, LEVEL AS d FROM emp START WITH {w} IS NULL CONNECT BY PRIOR id = {w}",
+    "start_column": "SELECT id, LEVEL AS d FROM emp START WITH {w} = 1 CONNECT BY PRIOR id = mgr",
+    "table": "SELECT id, LEVEL AS d FROM {w} START WITH mgr IS NULL CONNECT BY PRIOR id = mgr",
+    "table_alias": "SELECT {w}.id, LEVEL AS d FROM emp {w} START WITH {w}.mgr IS NULL CONNECT BY PRIOR {w}.id = {w}.mgr",
+    "path_column": "SELECT id, SYS_CONNECT_BY_PATH({w}, '/') AS p FROM emp START WITH mgr IS NULL "
+                   "CONNECT BY PRIOR id = mgr",
+}
+#: Value key words R14 reads as values, not names (START WITH hire_date < SYSDATE): not refused there.
+VALUE_WORDS = {"current_date", "current_time", "current_timestamp", "current_user", "false", "localtime",
+               "localtimestamp", "null", "session_user", "true", "user", "current_role", "current_catalog",
+               "current_schema", "system_user"}
+
+
+#: "SELECT all, x" and "SELECT as, x" are not valid Oracle (both words are reserved there too); SQLGlot reads
+#: them as "SELECT x", on main as here (a parser leniency outside R14, reported separately), so no name is
+#: accepted: the word is dropped before R14 sees the query.
+SWALLOWED = {"all", "as"}
+
+
+@pytest.mark.parametrize("position", sorted(NAME_POSITIONS))
+@pytest.mark.parametrize("word", ["limit", "order", "window", "analyze", "offset", "table", "both", "verbose"])
+def test_a_postgresql_reserved_word_as_a_name_stays_outside_r14(position, word):
+    """Unquoted, a reserved word cannot name a table or column in PostgreSQL: R14 must not claim it."""
+    query = NAME_POSITIONS[position].format(w=word)
+    result = translate_sql(query)
+    assert not result.successful, result.target_sql
+    assert not connect_by_rule_applies(f"CREATE OR REPLACE VIEW v AS {query};")
+
+
+@pytest.mark.parametrize("word", ["prior", "dual", "sysdate", "rownum", "nvl"])
+def test_an_oracle_only_word_as_a_name_stays_outside_r14(word):
+    for position in ("alias", "table", "column"):
+        query = NAME_POSITIONS[position].format(w=word)
+        assert not translate_sql(query).successful
+        assert not connect_by_rule_applies(f"CREATE OR REPLACE VIEW v AS {query};")
+
+
+def test_the_view_check_and_the_translator_agree_on_every_reserved_word_in_every_position():
+    """connect_by_rule_applies() says yes exactly when translate_sql() produces SQL (no type context)."""
+    disagree = []
+    for word in sorted(POSTGRES_RESERVED | {"prior", "dual"}):
+        for position, template in NAME_POSITIONS.items():
+            query = template.format(w=word)
+            if connect_by_rule_applies(f"CREATE OR REPLACE VIEW v AS {query};") != translate_sql(query).successful:
+                disagree.append((word, position))
+            elif word not in VALUE_WORDS and translate_sql(query).successful:
+                if position == "column" and word in SWALLOWED:
+                    continue
+                disagree.append((word, position, "reserved name accepted"))
+    assert disagree == []
 
 
 def test_a_path_over_a_number_or_date_column_is_a_translator_gap():
@@ -347,6 +403,14 @@ def test_a_name_the_translator_cannot_parse_never_crashes_it():
     for sql in (OUTSIDE_R14["hash_in_keys"], "SELECT a#, LEVEL AS d FROM t START WITH b# = 'x#' CONNECT BY PRIOR a# = b#"):
         result = translate_sql(sql)
         assert not result.successful and any("CONNECT BY" in p for p in result.unsupported_features)
+
+
+def test_db_the_reserved_list_is_the_servers_own(db):
+    """POSTGRES_RESERVED must equal this server's reserved key words (categories R and T), so a PostgreSQL
+    version that adds one fails here instead of producing views that cannot deploy."""
+    rows = db["runner"].execute("SELECT word FROM pg_get_keywords() WHERE catcode IN ('R', 'T')").fetchall()
+    db["runner"].rollback()
+    assert {r[0] for r in rows} == POSTGRES_RESERVED
 
 
 def test_db_a_loop_the_start_rows_cannot_reach_raises_nothing(db):

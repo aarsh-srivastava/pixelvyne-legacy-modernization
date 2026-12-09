@@ -401,8 +401,32 @@ class _R14Shape:
 _R14_NAME = re.compile(r"^[a-z_][a-z0-9_$]*$")
 
 
+#: PostgreSQL 16's reserved key words (pg_get_keywords() categories R and T): unquoted, none of them can
+#: name a table or column, so R14 leaves the query outside its shape (cross-check of PR #20; a sweep of
+#: all 471 key words in every R14 name position found exactly these refused). A database test compares
+#: this list with the server's own, so a PostgreSQL upgrade that changes it fails loudly.
+POSTGRES_RESERVED = frozenset({
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
+    "binary", "both", "case", "cast", "check", "collate", "collation", "column", "concurrently",
+    "constraint", "create", "cross", "current_catalog", "current_date", "current_role",
+    "current_schema", "current_time", "current_timestamp", "current_user", "default", "deferrable",
+    "desc", "distinct", "do", "else", "end", "except", "false", "fetch", "for", "foreign", "freeze",
+    "from", "full", "grant", "group", "having", "ilike", "in", "initially", "inner", "intersect",
+    "into", "is", "isnull", "join", "lateral", "leading", "left", "like", "limit", "localtime",
+    "localtimestamp", "natural", "not", "notnull", "null", "offset", "on", "only", "or", "order",
+    "outer", "overlaps", "placing", "primary", "references", "returning", "right", "select",
+    "session_user", "similar", "some", "symmetric", "system_user", "table", "tablesample", "then",
+    "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "verbose", "when",
+    "where", "window", "with",
+})
+
+
 def _r14_name_ok(name: str) -> bool:
-    return bool(_R14_NAME.match(name)) and not name.startswith("pv_")
+    """A name R14 can write unquoted: PostgreSQL-safe characters, not reserved, not R14's own pv_ prefix,
+    and not an Oracle-only name the translator's final check refuses (PRIOR, DUAL, SYSDATE, ...), so that
+    connect_by_rule_applies() and translate_sql() always agree."""
+    return (bool(_R14_NAME.match(name)) and not name.startswith("pv_") and name not in POSTGRES_RESERVED
+            and not _ORACLE_LEFTOVERS.search(name))
 
 
 #: Oracle pseudo-columns and value keywords that SQLGlot parses as plain column names. None of them
@@ -527,6 +551,12 @@ def _r14(tree: exp.Expression, ctx: _Context) -> tuple[str | None, list[str]]:
       calls ``connect_by_no_cycle``, which raises PV002. A loop not reachable from the START WITH
       rows is never visited, in Oracle or here, so it raises nothing.
     * A NULL value adds the separator alone to the path (Oracle treats NULL as '').
+
+    Unverified, so not claimed (review of PR #20): a CHAR(n) path column. PostgreSQL drops a char(n)
+    value's trailing blanks when it becomes text; Oracle is believed to keep them in SYS_CONNECT_BY_PATH,
+    which has not been recorded. R14 has no CHAR type information to refuse such a column, so the path of
+    a CHAR(n) column may differ from Oracle's. M2 must not route views to R14 until this is resolved or
+    accepted by Aarsh. VARCHAR2 columns (the sample's org_chart) are not affected.
     """
     if not tree.find(exp.Connect):
         return None, []
