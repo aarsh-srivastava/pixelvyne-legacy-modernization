@@ -22,6 +22,7 @@ from tests.test_pipeline_engine import FakeStages, run
 
 ROOT = Path(__file__).resolve().parents[2]
 SAMPLE_DIR = ROOT / "samples" / "oracle"
+SAMPLE_2_DIR = ROOT / "samples" / "oracle_orders"   # sample 2: checked once it is in the repository
 FIXTURE = Path(__file__).parent / "fixtures" / "migration_run_sample.json"
 
 CALLS = {
@@ -99,10 +100,12 @@ def test_a_call_to_something_not_uploaded_still_goes_to_review():
     assert route is Route.REVIEW
 
 
-@pytest.mark.parametrize("files", [CALLS, "sample"], ids=["calls", "sample 1"])
+@pytest.mark.parametrize("files", [CALLS, SAMPLE_DIR, SAMPLE_2_DIR], ids=["calls", "sample 1", "sample 2"])
 def test_routes_for_agrees_with_the_converter_for_every_object(files):
-    if files == "sample":
-        files = {p.name: p.read_text() for p in sorted(SAMPLE_DIR.glob("*.sql"))}
+    if isinstance(files, Path):
+        if not any(files.glob("*.sql")):
+            pytest.skip(f"{files.name} is not in this checkout yet")
+        files = {p.name: p.read_text() for p in sorted(files.glob("*.sql"))}
     objects = _objects(files)
     routes = routes_for(objects)
     assert {k: v for k, v in routes.items() if k in _converter_routes(objects)} == _converter_routes(objects)
