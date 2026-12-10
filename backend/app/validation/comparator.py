@@ -84,13 +84,15 @@ def values_equal(a: Any, b: Any) -> bool:
     return typed(a) == typed(b)
 
 
-#: Oracle prefixes an application error's text with its code ("ORA-20010: Order 5001 is not NEW").
-_ORACLE_PREFIX = re.compile(r"^\s*ORA-\d{5}:\s*")
+#: Oracle prefixes an application error's text with its code and one space ("ORA-20010: Order 5001
+#: is not NEW"). Only the application-error range (ORA-20000..ORA-20999) is removed, and nothing else
+#: is normalised: both runners already trim the message they record, so any other difference is real.
+_APPLICATION_PREFIX = re.compile(r"^ORA-20\d{3}: ")
 
 
 def application_message(error: ExecutionError | None) -> str:
     """The text of an application error, the same way on both engines (H2)."""
-    return _ORACLE_PREFIX.sub("", (error.message if error else "") or "").strip()
+    return _APPLICATION_PREFIX.sub("", (error.message if error else "") or "", count=1)
 
 
 def _compare_value(path: str, src: Any, tgt: Any, diffs: list[FieldDiff]) -> None:

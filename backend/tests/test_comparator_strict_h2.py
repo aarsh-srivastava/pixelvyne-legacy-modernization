@@ -141,10 +141,19 @@ def test_a_category_mismatch_is_reported_as_before():
     assert [(d.path, d.source_value, d.target_value) for d in out.diffs] == [("error", "user_raised", "no_data_found")]
 
 
-def test_application_message_strips_only_a_leading_code():
-    assert application_message(ExecutionError(code="ORA-20010", message=" ORA-20010:  Order is not NEW ")) == "Order is not NEW"
+def test_application_message_strips_only_a_leading_application_error_code():
+    assert application_message(ExecutionError(code="ORA-20010", message="ORA-20010: Order is not NEW")) == "Order is not NEW"
     assert application_message(ExecutionError(code="P0001", message="see ORA-20010: later")) == "see ORA-20010: later"
+    assert application_message(ExecutionError(code="ORA-01403", message="ORA-01403: no data found")) == \
+        "ORA-01403: no data found"                     # not an application error: left as it is
+    assert application_message(ExecutionError(code="ORA-20010", message="ORA-20010:  two spaces")) == " two spaces"
     assert application_message(None) == ""
+
+
+def test_messages_differing_only_in_whitespace_are_different():
+    out = outcome(app_error("oracle", "ORA-20010", "ORA-20010: Order 5001 is not NEW"),
+                  app_error("postgres", "P0001", "Order 5001 is not NEW "))
+    assert out.status is TestStatus.FAILED
 
 
 # ------------------------------------------------------------------ guard: update-diff labels unchanged
