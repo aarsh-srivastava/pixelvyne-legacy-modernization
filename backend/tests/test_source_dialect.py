@@ -108,6 +108,9 @@ def test_the_oracle_session_connects_with_the_environment_and_closes():
         def __exit__(self, *exc):
             seen["closed"] = True
 
+        def __setattr__(self, name, value):
+            seen[name] = value
+
     class Driver:
         @staticmethod
         def connect(**kw):
@@ -118,7 +121,9 @@ def test_the_oracle_session_connects_with_the_environment_and_closes():
                             deployer_url="postgresql://d:d@h/t", runner_url="postgresql://r:r@h/t", database_name="t")
     with OracleDialect(driver=Driver).source_session(env) as run:
         assert callable(run)
-    assert seen == {"user": "u", "password": "p", "dsn": "db:1521/X", "closed": True}
+    # P0: a 10 s connect limit and a 60 s limit on every round-trip (python-oracledb units: s, ms)
+    assert seen == {"user": "u", "password": "p", "dsn": "db:1521/X", "tcp_connect_timeout": 10,
+                    "call_timeout": 60_000, "closed": True}
 
 
 def test_migrate_cli_accepts_only_the_oracle_dialect():

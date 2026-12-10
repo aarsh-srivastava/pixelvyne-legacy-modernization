@@ -53,6 +53,8 @@ REDELIVERED_MESSAGE = ("The worker stopped during this run and the task was deli
 M = MigrationRunRecord
 
 EngineFn = Callable[..., MigrationRun]
+#: Engine refusals whose message is shown as written: they name settings, never values.
+SHOWN_REFUSALS = ("DemoModeRefused", "LiveRunRefused")
 
 
 class RunRefused(ValueError):
@@ -201,14 +203,15 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
                 admin_url: str | None = None, pv_env: str | None = None) -> str:
     """Run a queued run to its end (the Celery task's body). Returns the run's final status.
 
-    ``engine`` defaults to the demo engine; tests pass a fake. Never raises for the run's own
+    ``engine`` defaults to the engine PV_ENGINE chooses (live_engine.run_configured_engine: the demo
+    in development, the live engine when set); tests pass a fake. Never raises for the run's own
     failures: they become status "failed" with a message safe to show (type only for crashes)."""
     from app.config import settings
 
     from app.security.masking import secrets_in_use
 
     if engine is None:
-        from app.orchestration.demo_engine import run_demo_migration as engine
+        from app.orchestration.live_engine import run_configured_engine as engine
     with secrets_in_use(admin_url or settings.TARGET_DATABASE_URL), SessionLocal() as db:
         run = db.get(MigrationRunRecord, uuid.UUID(str(run_id)))
         if run is None:
@@ -237,7 +240,7 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
                 outcome = {"status": "failed", "error": f"The input cannot be migrated: {exc}"}
             except Exception as exc:  # noqa: BLE001 - a crash is the run's outcome, never the worker's
                 log.warning("migration run %s stopped: %s", run.id, describe(exc))
-                message = str(exc) if exc.__class__.__name__ == "DemoModeRefused" else \
+                message = str(exc) if exc.__class__.__name__ in SHOWN_REFUSALS else \
                     f"The run stopped unexpectedly ({type(exc).__name__}). Nothing was kept; start a new run."
                 outcome = {"status": "failed", "error": message}
             else:

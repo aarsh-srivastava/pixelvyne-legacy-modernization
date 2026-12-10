@@ -37,11 +37,32 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
 * Upgrade: `git pull`, then the same `up -d --build`. Alembic migrates the database at start.
   Take a backup first.
 
+## Live Oracle runs (PV_ENGINE=live)
+
+The worker can run the real pipeline instead of the demo: `PV_ENGINE=live` in `deploy/env.prod`
+(the same pipeline as `scripts/migrate.py`). Before turning it on:
+
+* **Non-production Oracle only.** During tests the original procedures, functions and triggers run
+  on Oracle. Each call is rolled back, but sequence draws, autonomous transactions and anything the
+  code does outside the database are not. `ORACLE_DSN` must point to a copy of the customer's
+  Oracle, never to production. `PV_ORACLE_NON_PRODUCTION=true` is your confirmation of that; live
+  runs are refused without it.
+* **Prepare the target first.** Create `pv_deployer` and `pv_runner` with
+  `scripts/setup_target_roles.py`, and the tables the code needs (until M3 creates them). Set
+  `TARGET_DEPLOYER_URL`, `TARGET_RUNNER_URL` and `TARGET_DATABASE_NAME`. If tables are missing,
+  the run reports them and deploys nothing.
+* **One live run at a time per target database.** A second one is refused at once; start it again
+  when the first has finished. The lock is released when a run ends, fails or its worker stops.
+* **Time limits.** Oracle: 10 s to connect, 60 s per call (a stuck call fails that test, and the
+  object needs a person). PostgreSQL roles: 30 s per statement. A whole run: 15 minutes.
+* **Not yet:** fix checks on live runs (refused with an explanation), Gemini (off), creating
+  tables or copying data (M3).
+
 ## What this stack is not (yet)
 
 * **Development mode.** `PV_ENV=development` runs migrations with the demo engine: the sample
-  system, Oracle's recorded answers, Gemini off. That is checkpoint 1. A customer's live Oracle
-  needs live Oracle mode, which waits for its approval; Gemini needs its own approval and key.
+  system, Oracle's recorded answers, Gemini off. That is checkpoint 1. Live Oracle runs are
+  described above; Gemini needs its own approval and key.
 * **One server.** No high availability; production v1 adds monitoring, tested restores and
   upgrades without downtime (plan, Phase 3).
 * **Not yet run.** These files were checked here (Caddy's own validator, the Caddyfile serving
