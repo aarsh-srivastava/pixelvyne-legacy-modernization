@@ -1,6 +1,7 @@
 """Projects and legacy source upload."""
 
 import uuid
+from collections import Counter
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from sqlalchemy import func, select
@@ -81,6 +82,15 @@ def upload_files(
             extracted.extend(extract_files(upload.filename or "", data, limit))
         except UploadError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+
+    # Two files of one upload with the same path (a.sql and ./a.sql in a ZIP, or one file chosen
+    # twice) would be saved one over the other, and the first one's objects silently lost.
+    repeated = sorted(path for path, count in Counter(item.path for item in extracted).items() if count > 1)
+    if repeated:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"These paths appear more than once in this upload: {', '.join(repeated)}. Nothing was saved.",
+        )
 
     existing = {
         f.path: f
