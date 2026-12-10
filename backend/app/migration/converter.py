@@ -93,6 +93,7 @@ from app.migration.features import (
     FeatureReport,
     Handling,
     analyze_package,
+    column_types,
     detect_features,
     known_names,
     semantic_risks,
@@ -160,6 +161,7 @@ class OracleToPostgresConverter:
             if o.type == ObjectType.PACKAGE
         }
         self._names = known_names(objects)
+        self._columns = column_types(objects)
 
     # --- the contract ------------------------------------------------------------------
 
@@ -202,7 +204,7 @@ class OracleToPostgresConverter:
             ))
 
         report = detect_features(obj.source_code, package=obj.package, packages=self._packages,
-                                 names=self._names)
+                                 names=self._names, columns=self._columns)
         if report.handling is Handling.REVIEW:
             return self._result(obj, version, error=report.review_reason(), needs_review=True,
                                 failure="review_required")

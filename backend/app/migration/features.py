@@ -482,6 +482,7 @@ def detect_features(
     package: str | None = None,
     packages: Mapping[str, PackageSymbols] | None = None,
     names: Iterable[str] | None = None,
+    columns: Mapping[str, str] | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -490,7 +491,8 @@ def detect_features(
     ``names`` are the names of the uploaded objects (see ``known_names``): a call to one
     of them is not an unknown construct. Without ``names`` every call to a function that
     is not built in, declared here or a package member is reported as unknown (PR 1, G3:
-    the allow-list fails closed).
+    the allow-list fails closed). ``columns`` are the uploaded tables' column types (see
+    ``column_types``); with them, CHAR(n) padding risks are found (F2, ``CHAR_PADDING``).
 
     Each finding carries the line of its first occurrence in ``source``.
     """
@@ -530,6 +532,7 @@ def detect_features(
         if match:
             report.add(feature, Handling.REVIEW, detail, *where(match))
 
+    _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)
     return report
@@ -546,6 +549,83 @@ def known_names(objects: Iterable) -> set[str]:
         schema = obj.object_id.split(":", 1)[1].split(".")[0]
         found.add(schema.lower())
     return found
+
+
+def column_types(objects: Iterable) -> dict[str, str]:
+    """``{"table.column": Oracle type}`` from the uploaded tables' DDL, for ``detect_features``."""
+    from app.migration.plsql_translator import column_types_from_ddl
+
+    return column_types_from_ddl(o.source_code for o in objects if getattr(o.type, "value", o.type) == "table")
+
+
+# --- F2: CHAR(n) blank padding (found by the Orders & Inventory sample, 9 Dec) -----------------
+# Oracle keeps a CHAR(n) value padded with blanks to n. LENGTH counts the padding, and a CHAR
+# compared with a VARCHAR2 value uses non-padded comparison ('AB  ' <> 'AB'). PostgreSQL's char(n)
+# ignores trailing blanks in both (length 2, 'AB' = 'AB'). So these uses go to review with a
+# reason that says why. Detection only: nothing is rewritten.
+_CHAR_TYPE = re.compile(r"^N?CHAR(?:\s*\(\s*(\d+)(?:\s+(?:BYTE|CHAR))?\s*\))?$", re.I)
+_VARCHAR_TYPE = re.compile(r"^N?VARCHAR2?\b", re.I)
+_TYPE_DECL = re.compile(
+    r"(?:^|[(,;]|\bIS\b|\bAS\b|\bDECLARE\b)\s*"
+    r"(?!(?:DECLARE|BEGIN|END|IS|AS|RETURN|CURSOR|TYPE|SUBTYPE|PRAGMA|FUNCTION|PROCEDURE)\b)"
+    r"([A-Za-z_][\w$#]*)\s+(?:CONSTANT\s+)?"
+    r"(?:IN\s+OUT\s+|IN\s+|OUT\s+)?(?:NOCOPY\s+)?"
+    r"([A-Za-z_][\w$#]*(?:\s*\.\s*[A-Za-z_][\w$#]*\s*%\s*TYPE)?(?:\s*\(\s*\d+(?:\s+(?:BYTE|CHAR))?\s*\))?)",
+    re.I | re.M)
+_REF = r"(?:[A-Za-z_][\w$#]*\s*\.\s*)?[A-Za-z_][\w$#]*"
+_LENGTH_OF = re.compile(rf"\b(LENGTHB?)\s*\(\s*({_REF})\s*\)", re.I)
+_COMPARISON = re.compile(rf"(?<![\w$#.])({_REF})\s*(=|<>|!=|\^=)(?!>)\s*({_REF})(?![\w$#]|\s*[(.])", re.I)
+
+
+def _kind(oracle_type: str) -> tuple[str, str] | None:
+    """('char', 'CHAR(n)') or ('varchar', ...) for a type written in Oracle, else None."""
+    text = " ".join(oracle_type.split())
+    char = _CHAR_TYPE.match(text)
+    if char:
+        return "char", f"CHAR({char.group(1) or 1})"
+    if _VARCHAR_TYPE.match(text):
+        return "varchar", text.upper()
+    return None
+
+
+def _char_padding(masked: str, report: FeatureReport, columns: Mapping[str, str] | None) -> None:
+    if columns is None:  # caller without table context: unchanged behaviour
+        return
+    qualified = {key.lower(): kind for key, t in columns.items() if (kind := _kind(t))}
+    by_name: dict[str, set[tuple[str, str]]] = {}
+    for key, kind in qualified.items():
+        by_name.setdefault(key.rsplit(".", 1)[-1], set()).add(kind)
+    # A bare column name counts only if it has the same kind in every table that has it.
+    bare = {name: next(iter(kinds)) for name, kinds in by_name.items() if len({k for k, _ in kinds}) == 1
+            and len(kinds) == 1}
+    local: dict[str, tuple[str, str] | None] = {}
+    for match in _TYPE_DECL.finditer(masked):
+        name, written = match.group(1).lower(), match.group(2)
+        anchor = re.fullmatch(r"([\w$#]+\.[\w$#]+)%TYPE", re.sub(r"\s+", "", written), re.I)
+        local[name] = qualified.get(anchor.group(1).lower()) if anchor else _kind(written)
+
+    def kind_of(ref: str) -> tuple[str, str] | None:
+        ref = re.sub(r"\s+", "", ref).lower()
+        if "." in ref:
+            return qualified.get(ref) or bare.get(ref.rsplit(".", 1)[1])
+        return local[ref] if ref in local else bare.get(ref)
+
+    for match in _LENGTH_OF.finditer(masked):
+        kind = kind_of(match.group(2))
+        if kind and kind[0] == "char":
+            report.add("CHAR_PADDING", Handling.REVIEW,
+                       f"{match.group(1).upper()} of {kind[1]} value {' '.join(match.group(2).split())}: "
+                       "Oracle counts the blank padding, PostgreSQL does not",
+                       line_of(masked, match.start()), " ".join(match.group(0).split()))
+    for match in _COMPARISON.finditer(masked):
+        left, right = kind_of(match.group(1)), kind_of(match.group(3))
+        if left and right and {left[0], right[0]} == {"char", "varchar"}:
+            char_side = match.group(1) if left[0] == "char" else match.group(3)
+            char_type = left[1] if left[0] == "char" else right[1]
+            report.add("CHAR_PADDING", Handling.REVIEW,
+                       f"{char_type} value {' '.join(char_side.split())} compared with a VARCHAR2 value: Oracle "
+                       "compares without padding ('AB  ' <> 'AB'), PostgreSQL ignores trailing blanks",
+                       line_of(masked, match.start()), " ".join(match.group(0).split()))
 
 
 _WORD = re.compile(r'"[^"]*"|[A-Za-z_][\w$#]*')
