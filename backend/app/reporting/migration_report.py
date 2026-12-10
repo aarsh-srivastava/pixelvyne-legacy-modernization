@@ -44,6 +44,10 @@ OUTCOME_CLASS = {
     RepairOutcome.PASSED_NEEDS_REVIEW: "warn",
     RepairOutcome.NEEDS_HUMAN: "bad",
 }
+#: An object whose final version ran no test (M1, 10 Dec): it compiled and was deployed, but nothing
+#: compared its behaviour with Oracle, so it is never shown as equivalent or as passing validation.
+NOT_TESTED_TEXT = "Not tested: deployed only"
+NOT_TESTED_CLASS = "warn"
 TEST_TEXT = {TestStatus.PASSED: "Same", TestStatus.FAILED: "Different", TestStatus.ERROR: "Not judged"}
 TEST_CLASS = {TestStatus.PASSED: "ok", TestStatus.FAILED: "bad", TestStatus.ERROR: "warn"}
 
@@ -59,6 +63,7 @@ class ReportSummary:
     repairs: int                  # attempts after the first, across all objects
     repaired_objects: int         # equivalent only after at least one repair
     stand_in_converter: bool
+    untested: int = 0             # ended without a test: neither equivalent nor passing validation (M1)
 
     @classmethod
     def of(cls, runs: Iterable[RepairRun]) -> "ReportSummary":
@@ -66,15 +71,28 @@ class ReportSummary:
         final_tests = [t for r in runs if r.final_validation for t in r.final_validation.tests]
         return cls(
             objects=len(runs),
-            equivalent=sum(r.outcome == RepairOutcome.PASSED for r in runs),
-            needs_review=sum(r.outcome == RepairOutcome.PASSED_NEEDS_REVIEW for r in runs),
+            equivalent=sum(r.outcome == RepairOutcome.PASSED and has_tests(r) for r in runs),
+            needs_review=sum(r.outcome == RepairOutcome.PASSED_NEEDS_REVIEW and has_tests(r) for r in runs),
             needs_human=sum(r.outcome == RepairOutcome.NEEDS_HUMAN for r in runs),
             tests_total=len(final_tests),
             tests_same=sum(t.status == TestStatus.PASSED for t in final_tests),
             repairs=sum(max(len(r.attempts) - 1, 0) for r in runs),
             repaired_objects=sum(r.outcome != RepairOutcome.NEEDS_HUMAN and len(r.attempts) > 1 for r in runs),
             stand_in_converter=any(_used_stand_in(r) for r in runs),
+            untested=sum(r.outcome != RepairOutcome.NEEDS_HUMAN and not has_tests(r) for r in runs),
         )
+
+
+def has_tests(run: RepairRun) -> bool:
+    """The final version ran at least one test. Without one, no verdict says it behaves like Oracle."""
+    return run.final_validation is not None and len(run.final_validation.tests) > 0
+
+
+def verdict(run: RepairRun) -> tuple[str, str]:
+    """The verdict text and pill class. A run that ended without a test is never "Equivalent" (M1)."""
+    if run.outcome is not RepairOutcome.NEEDS_HUMAN and not has_tests(run):
+        return NOT_TESTED_TEXT, NOT_TESTED_CLASS
+    return OUTCOME_TEXT[run.outcome], OUTCOME_CLASS[run.outcome]
 
 
 def _used_stand_in(run: RepairRun) -> bool:
@@ -114,6 +132,8 @@ def _attempt_result(a: AttemptRecord) -> str:
     if not a.compiled_ok:
         return "Did not compile"
     total = a.passed + a.failed + a.errors
+    if total == 0:
+        return "Compiled; no test ran"
     text = f"{a.passed} of {total} tests the same"
     return text + (f", {a.errors} not judged" if a.errors else "")
 
@@ -121,10 +141,14 @@ def _attempt_result(a: AttemptRecord) -> str:
 # ---------------------------------------------------------------- sections
 
 def _summary_html(s: ReportSummary) -> str:
+    # "all tests match Oracle" only when tests ran and no passing object is untested (M1).
+    notes = ([f"{s.untested} not tested"] if s.untested else []) + (
+        [f"{s.needs_review} need semantic sign-off"] if s.needs_review else [])
+    passing_note = "; ".join(notes) or ("all tests match Oracle" if s.tests_total else "no test ran")
     tiles = [
-        ("Objects passing validation", f"{s.equivalent + s.needs_review} / {s.objects}",
-         f"{s.needs_review} need semantic sign-off" if s.needs_review else "all tests match Oracle"),
-        ("Tests matching Oracle", f"{s.tests_same} / {s.tests_total}", "in the final version of each object"),
+        ("Objects passing validation", f"{s.equivalent + s.needs_review} / {s.objects}", passing_note),
+        ("Tests matching Oracle", f"{s.tests_same} / {s.tests_total}",
+         "in the final version of each object" if s.tests_total else "no test ran"),
         ("Automatic repairs", str(s.repairs), f"{s.repaired_objects} objects fixed by the repair loop"),
         ("Needs a human", str(s.needs_human), "after 3 attempts, or tests could not be judged"),
     ]
@@ -145,7 +169,7 @@ def _overview_html(runs: list[RepairRun]) -> str:
             f"<td>{escape(_attempt_result(first))}</td>"
             f"<td class=num>{len(r.attempts)}</td>"
             f"<td>{escape(_attempt_result(last))}</td>"
-            f'<td><span class="pill {OUTCOME_CLASS[r.outcome]}">{escape(OUTCOME_TEXT[r.outcome])}</span></td></tr>'
+            f'<td><span class="pill {verdict(r)[1]}">{escape(verdict(r)[0])}</span></td></tr>'
         )
     return (
         '<section><h2>Objects</h2><div class="scroll"><table>'
@@ -184,6 +208,9 @@ def _evidence_html(run: RepairRun, descriptions: dict[str, str]) -> str:
     v = run.final_validation
     if v is None:
         return '<p class="muted">No tests ran: the final version did not compile.</p>'
+    if not v.tests:
+        return ('<p class="muted">No test ran for this object. It compiled and was deployed, but nothing compared '
+                "its behaviour with Oracle, so it is not shown as equivalent.</p>")
     rows = []
     for t in v.tests:
         rows.append(
@@ -221,7 +248,7 @@ def _object_html(run: RepairRun, descriptions: dict[str, str]) -> str:
     return (
         f'<section class="obj" id="{escape(_anchor(run))}">'
         f'<div class="obj-h"><h3><code>{escape(run.object_id)}</code></h3>'
-        f'<span class="pill {OUTCOME_CLASS[run.outcome]}">{escape(OUTCOME_TEXT[run.outcome])}</span></div>'
+        f'<span class="pill {verdict(run)[1]}">{escape(verdict(run)[0])}</span></div>'
         f'<p class="muted">{escape(run.reason)}</p>{_review_html(run)}'
         f"{_attempts_html(run)}{_evidence_html(run, descriptions)}{code}</section>"
     )
@@ -294,6 +321,8 @@ def render_report(
             "comparisons and the repair loop are real.</div>"
         )
     objects = "".join(_object_html(r, descriptions) for r in runs)
+    untested = (f" {summary.untested} object(s) had no test: they compiled and were deployed, but their behaviour "
+                "was not compared with Oracle, so they are marked \"Not tested\"." if summary.untested else "")
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width,initial-scale=1">'
@@ -302,7 +331,7 @@ def render_report(
         f"<h1>{escape(title)}</h1>"
         f'<p class="muted">Each object was converted, deployed to PostgreSQL and run against the same '
         f"tests as the Oracle original. Any difference was sent back to the converter, up to 3 attempts. "
-        f"An object counts as equivalent only when every test gives the same result on both databases.</p>"
+        f"An object counts as equivalent only when every test gives the same result on both databases.{untested}</p>"
         f"</header>{banner}{_summary_html(summary)}{_overview_html(runs)}"
         f"<section><h2>Evidence per object</h2><div style='display:grid;gap:14px'>{objects}</div></section>"
         f"<footer>Compared per test: return value, OUT parameters, error category (e.g. ORA-01403 = P0002 = "

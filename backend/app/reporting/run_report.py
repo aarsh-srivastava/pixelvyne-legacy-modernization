@@ -7,6 +7,9 @@ just before the page's footer. That is safe to find: render_report escapes every
 so the page has exactly one literal ``<footer>`` (checked; anything else is an error, never a
 silently wrong page). The page's stylesheet (migration_report._CSS) is reused read-only.
 
+The evidence coverage block (M1, 10 Dec) goes right after the page's header, before the tiles, at
+the page's one literal ``</header>`` (the same exactly-once check as the footer).
+
 Every text from the run goes through ``html.escape`` (tests/test_report_xss.py).
 """
 
@@ -68,6 +71,23 @@ def tickets_html(tickets) -> str:
     return f"<section><h2>Repair tickets</h2><div style='display:grid;gap:14px'>{''.join(cards)}</div></section>"
 
 
+def coverage_html(run) -> str:
+    """How many deployed objects were tested (M1): run.metrics is the one source of the numbers.
+    Objects that were not deployed are not counted; every deployed object without a test is named."""
+    deployed, validated = run.metrics.deployed, run.metrics.validated
+    untested = [o.object_id for o in run.objects if o.deployed and not o.validated]
+    if deployed == 0:
+        line = "No converted object was deployed, so no behaviour was compared with Oracle."
+    else:
+        line = f"{validated} of {deployed} deployed objects were tested (at least one test, final version)."
+    names = "".join(f"<li><code>{escape(i)}</code></li>" for i in untested)
+    warning = (
+        f"<div class='banner'><b>{len(untested)} deployed object(s) were not tested:</b><ul>{names}</ul>"
+        "They compiled and were deployed to PostgreSQL, but no test compared their behaviour with Oracle. "
+        "Compilation and deployment alone do not establish behavioural equivalence.</div>" if untested else "")
+    return f"<section class='coverage'><h2>Evidence coverage</h2><p>{escape(line)}</p>{warning}</section>"
+
+
 def outcomes_html(run) -> str:
     rows = "".join(
         f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
@@ -86,7 +106,7 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
     repairs = [o.repair for o in run.objects if o.repair]
     if repairs:
         page = render_report(repairs, descriptions=descriptions, generated_at=generated_at)
-        return _insert_before_footer(page, extra)
+        return _insert_before_footer(_insert_after_header(page, coverage_html(run)), extra)
     when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
     problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
     return (
@@ -97,6 +117,14 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
         f"<p class='muted'>No object was converted in this run.</p></header>"
         f"{'<div class=banner><b>The run did not start:</b><ul>' + problems + '</ul></div>' if problems else ''}"
         f"{extra}<footer>Contract {escape(CONTRACT_VERSION)}.</footer></main></body></html>")
+
+
+def _insert_after_header(page: str, section: str) -> str:
+    """``section`` placed right after a render_report page's header, before its tiles."""
+    if page.count("</header>") != 1:
+        raise ValueError("render_report's page no longer has exactly one </header>; run_report must be updated")
+    at = page.index("</header>") + len("</header>")
+    return page[:at] + section + page[at:]
 
 
 def _insert_before_footer(page: str, sections: str) -> str:
