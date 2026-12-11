@@ -181,7 +181,14 @@ def test_db_a_missing_sequence_right_is_reported(target):
 def test_db_a_missing_helper_is_reported(target):
     _admin(target, "DROP SCHEMA pv_compat CASCADE")
     assert problems(target) == [
-        f"pv_compat.connect_by_path_checked(text, boolean) is not installed: {SCRIPT.ROLES_HINT}"]
+        f"pv_compat.connect_by_path_checked(text, boolean) is not installed: {SCRIPT.ROLES_HINT}",
+        f"pv_compat.connect_by_no_cycle(boolean) is not installed: {SCRIPT.ROLES_HINT}"]
+
+
+def test_db_a_missing_loop_helper_alone_is_reported(target):
+    # R14 (D2 option a): a target set up before the loop helper existed is told to re-run setup.
+    _admin(target, "DROP FUNCTION pv_compat.connect_by_no_cycle(boolean)")
+    assert problems(target) == [f"pv_compat.connect_by_no_cycle(boolean) is not installed: {SCRIPT.ROLES_HINT}"]
 
 
 def test_db_a_helper_the_runner_cannot_execute_is_reported(target):

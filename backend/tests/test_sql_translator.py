@@ -163,7 +163,8 @@ def test_other_rownum_uses_stay_unsupported(sql):
 
 @pytest.mark.parametrize("sql, reason", [
     ("SELECT e.a FROM e, d WHERE e.id = d.id(+)", "(+) operator"),   # SQLGlot would make it an inner join
-    ("SELECT emp_id FROM employees START WITH manager_id IS NULL CONNECT BY PRIOR emp_id = manager_id",
+    # Outside rule R14 (NOCYCLE); R14's own shape is converted (test_r14_connect_by.py).
+    ("SELECT emp_id FROM employees START WITH manager_id IS NULL CONNECT BY NOCYCLE PRIOR emp_id = manager_id",
      "CONNECT BY"),
     ("SELECT * FROM employees@remote_db", "Database link"),
     ("SELECT TO_DATE('2026-01-01', 'YYYY-MM-DD') FROM dual", "TO_DATE"),
