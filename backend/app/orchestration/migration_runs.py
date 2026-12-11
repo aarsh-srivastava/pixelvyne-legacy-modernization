@@ -54,7 +54,7 @@ M = MigrationRunRecord
 
 EngineFn = Callable[..., MigrationRun]
 #: Engine refusals whose message is shown as written: they name settings, never values.
-SHOWN_REFUSALS = ("DemoModeRefused", "LiveRunRefused")
+SHOWN_REFUSALS = ("DemoModeRefused", "LiveRunRefused", "LiveTargetUnreachable")
 
 
 class RunRefused(ValueError):

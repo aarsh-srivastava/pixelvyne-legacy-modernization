@@ -13,12 +13,17 @@ Safety rules of the live engine (Aarsh's decisions of 10 Dec):
 * **Non-production Oracle only.** Tests execute the Oracle originals (each call is rolled back, but
   sequence draws, autonomous transactions and outside effects are not), so a live run is refused
   unless the operator confirms with ``PV_ORACLE_NON_PRODUCTION=true`` that ORACLE_DSN is a copy.
+  The worker and scripts/migrate.py both refuse without it. It is a fail-closed confirmation by the
+  operator, not a check of the database's identity.
 * **Restricted roles only.** TARGET_DEPLOYER_URL and TARGET_RUNNER_URL; no admin connection. The
   target is prepared beforehand (setup_target_roles.py, the tables): if it is not, the engine's own
   schema check reports it and nothing is deployed.
 * **One live run per target database.** Live runs share the prepared target, so a second one fails
   at once. The lock is a PostgreSQL session advisory lock held on its own connection for the whole
-  run: released when the run ends or fails, and by PostgreSQL itself if the worker dies.
+  run: released when the run ends or fails, and by PostgreSQL itself if the worker dies. The worker
+  and scripts/migrate.py take the same lock (same key, in the target database), so they exclude
+  each other too. It identifies the database the deployer URL reaches: two different databases
+  (or servers) are two targets.
 * **No secrets out.** Settings are SecretStr; refusals name settings, never values; masking covers
   the two URLs (security/masking.py).
 * **No live fix checks yet** (fix_runs.py): the demo checks a fix by replaying the whole run, which
@@ -41,6 +46,8 @@ LIVE_TARGET_SETTINGS = ("TARGET_DEPLOYER_URL", "TARGET_RUNNER_URL")
 
 NOT_CHOSEN = ("PV_ENGINE is not set. Outside development the engine must be chosen explicitly: set "
               "PV_ENGINE=live (the demo engine runs only with PV_ENV=development). Nothing was run.")
+DEMO_OUTSIDE_DEVELOPMENT = ("PV_ENGINE=demo runs only with PV_ENV=development (the sample and Oracle's recorded "
+                            "answers). Outside development set PV_ENGINE=live. Nothing was run.")
 NON_PRODUCTION = ("Live runs execute the original code on Oracle during tests, so they are allowed only against "
                   "a non-production copy of Oracle. If ORACLE_DSN is such a copy, set "
                   "PV_ORACLE_NON_PRODUCTION=true. Nothing was run.")
@@ -54,13 +61,25 @@ class LiveRunRefused(RuntimeError):
     """A live run cannot start. The message names settings, never values: it is shown to the user."""
 
 
+class LiveTargetUnreachable(LiveRunRefused):
+    """The target could not be reached to take the lock (the CLI exits 4 for it, as for any database)."""
+
+
 def engine_name(pv_env: str | None, configured: str | None) -> str:
-    """The engine to run: PV_ENGINE, else "demo" in development, else a refusal."""
-    if configured:
-        return configured
-    if pv_env == "development":
-        return "demo"
-    raise LiveRunRefused(NOT_CHOSEN)
+    """The engine to run: PV_ENGINE, else "demo" in development. The demo only ever in development."""
+    name = configured or ("demo" if pv_env == "development" else None)
+    if name is None:
+        raise LiveRunRefused(NOT_CHOSEN)
+    if name == "demo" and pv_env != "development":
+        raise LiveRunRefused(DEMO_OUTSIDE_DEVELOPMENT)
+    return name
+
+
+def confirmed_non_production(value: object) -> bool:
+    """PV_ORACLE_NON_PRODUCTION as the worker (a bool setting) or the CLI (a shell string) gives it."""
+    if isinstance(value, bool):
+        return value
+    return str(value or "").strip().lower() in {"1", "true", "yes", "on"}
 
 
 def run_configured_engine(sources: list[SourceFile], *, admin_url: str, pv_env: str | None, run_id: str,
@@ -79,7 +98,7 @@ def live_environment(settings: Any) -> TargetEnvironment:
     """The live TargetEnvironment from the settings, or a refusal naming what is missing."""
     from pydantic import ValidationError
 
-    if not settings.PV_ORACLE_NON_PRODUCTION:
+    if not confirmed_non_production(settings.PV_ORACLE_NON_PRODUCTION):
         raise LiveRunRefused(NON_PRODUCTION)
 
     def value(name: str) -> str:
@@ -112,7 +131,7 @@ def live_target_lock(env: TargetEnvironment) -> Iterator[None]:
     try:
         conn = psycopg.connect(env.deployer_url.get_secret_value(), autocommit=True, connect_timeout=10)
     except psycopg.Error:
-        raise LiveRunRefused(UNREACHABLE) from None
+        raise LiveTargetUnreachable(UNREACHABLE) from None
     try:
         if not conn.execute("SELECT pg_try_advisory_lock(%s)", (LIVE_LOCK_KEY,)).fetchone()[0]:
             raise LiveRunRefused(BUSY)

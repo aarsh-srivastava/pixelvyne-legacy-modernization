@@ -6,7 +6,15 @@ schema check, then convert, deploy, test and repair each object against live Ora
 Writes the run as JSON (contract 0.8, every object with its final status) and the HTML
 report next to it.
 
+Safety (P0, the same rules as the worker's live engine):
+* Non-production Oracle only. Tests execute the original code on Oracle, so the run is refused
+  unless PV_ORACLE_NON_PRODUCTION=true (in the shell) confirms ORACLE_DSN is a non-production copy.
+* One live run per target database: the run (and --with-generated) takes the worker's lock, so a
+  CLI run and a worker run never use the same target at once; a second one is refused.
+* Oracle time limits: ORACLE_CONNECT_TIMEOUT_SECONDS (10) and ORACLE_CALL_TIMEOUT_SECONDS (60).
+
 From the repo root on your laptop, after the same setup as run_repair.py --converter real:
+    export PV_ORACLE_NON_PRODUCTION=true            # the local Oracle container is a copy
     python scripts/seed_oracle.py
     python scripts/seed_target.py --schema-only
     python scripts/setup_target_roles.py
@@ -67,6 +75,9 @@ from app.contracts import (  # noqa: E402
 )
 from app.migration.prepared_target import PreparedTargetSchema  # noqa: E402
 from app.orchestration.dialect import dialect_for  # noqa: E402
+from app.orchestration.live_engine import (  # noqa: E402
+    LiveRunRefused, LiveTargetUnreachable, confirmed_non_production, live_target_lock,
+)
 from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
 from app.safe_errors import describe  # noqa: E402
@@ -102,6 +113,10 @@ def environment(gemini: bool) -> TargetEnvironment:
             raise ValueError(f"{'PV_ENV=' + settings.PV_ENV if settings.PV_ENV else 'PV_ENV is not set'}: "
                              f"set {', '.join(missing)} in the shell (this script never reads them from .env); "
                              "the localhost defaults are for the development sample only")
+    if not confirmed_non_production(os.getenv("PV_ORACLE_NON_PRODUCTION")):     # as the worker (P0)
+        raise ValueError("Live runs execute the original code on Oracle during tests, so they are allowed only "
+                         "against a non-production copy of Oracle. If ORACLE_DSN is such a copy, set "
+                         "PV_ORACLE_NON_PRODUCTION=true in the shell")
 
     def get(name: str) -> str:
         return os.getenv(name, HOST_DEFAULTS[name])
@@ -181,14 +196,17 @@ def run_generated_tests(sources: list[SourceFile], run: MigrationRun, env: Targe
 
     from app.validation.generic_run import run_generated, summary_lines
 
+    from app.orchestration.oracle_dialect import oracle_time_limits
+
     def oracle_connect():
         conn = oracledb.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
-                                dsn=env.oracle_dsn)
+                                dsn=env.oracle_dsn, tcp_connect_timeout=oracle_time_limits()[0])
         conn.call_timeout = 30_000
         return conn
 
     objects = analyse(sources).objects
-    with psycopg.connect(env.runner_url.get_secret_value()) as runner:
+    # Also Oracle and the shared target: the same lock as the run (P0); env passed the same safeguards.
+    with live_target_lock(env), psycopg.connect(env.runner_url.get_secret_value()) as runner:
         report = run_generated(objects, {o.object_id: o.status for o in run.objects},
                                oracle_connect=oracle_connect, postgres_runner=runner)
     names = {o.object_id: o.name for o in objects}
@@ -232,8 +250,15 @@ def main(argv: list[str] | None = None) -> int:
     try:
         print(f"Sources: {len(sources)} file(s) from {args.folder}")
         print_readiness(analyse(sources, dialect).readiness)
-        run = PipelineEngine(live_stages, dialect=dialect).run_migration(
-            sources, options, env, schema=PreparedTargetSchema(), progress=PrintProgress())
+        with live_target_lock(env):      # one live run per target: the worker's lock (P0)
+            run = PipelineEngine(live_stages, dialect=dialect).run_migration(
+                sources, options, env, schema=PreparedTargetSchema(), progress=PrintProgress())
+    except LiveTargetUnreachable as exc:     # a database unreachable: exit 4, as documented
+        print(str(exc))
+        return EXIT_FAILED
+    except LiveRunRefused as exc:            # e.g. another live run holds the target: nothing ran
+        print(str(exc))
+        return EXIT_NOT_RUN
     except MigrationInputError as exc:
         print(f"The input cannot be migrated:\n{exc}\nNothing was run.")
         return EXIT_NOT_RUN

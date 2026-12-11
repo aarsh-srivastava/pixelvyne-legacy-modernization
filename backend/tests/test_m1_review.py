@@ -18,6 +18,13 @@ import pytest
 
 from app.contracts import MigrationRun, ObjectOutcome, RunMetrics, SchemaMigrationResult
 
+
+@pytest.fixture(autouse=True)
+def _oracle_is_a_non_production_copy(monkeypatch):
+    """migrate.py refuses live runs without this confirmation (P0); these tests are not about it."""
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

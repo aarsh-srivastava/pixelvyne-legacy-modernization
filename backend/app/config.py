@@ -48,6 +48,9 @@ class Settings(BaseSettings):
     # Live runs execute the Oracle originals during tests, so they are allowed only against a
     # non-production copy of Oracle. The operator confirms ORACLE_DSN is such a copy by setting this.
     PV_ORACLE_NON_PRODUCTION: bool = False
+    # Oracle time limits of live runs (oracle_dialect): connecting, and each round-trip of a test.
+    ORACLE_CONNECT_TIMEOUT_SECONDS: float = Field(default=10, gt=0)
+    ORACLE_CALL_TIMEOUT_SECONDS: float = Field(default=60, gt=0)
 
     # Celery + cache
     REDIS_URL: str = "redis://localhost:6379/0"

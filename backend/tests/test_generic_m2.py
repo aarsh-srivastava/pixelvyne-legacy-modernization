@@ -25,6 +25,13 @@ from app.parsers.oracle_parser import parse_sources
 from app.validation import generic
 from tests.test_pipeline_engine import SAMPLE
 
+
+@pytest.fixture(autouse=True)
+def _oracle_is_a_non_production_copy(monkeypatch):
+    """migrate.py refuses live runs without this confirmation (P0); these tests are not about it."""
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+
+
 ROOT = Path(__file__).resolve().parents[2]
 OBJECTS = parse_sources(SAMPLE)
 BY_ID = {o.object_id: o for o in OBJECTS}

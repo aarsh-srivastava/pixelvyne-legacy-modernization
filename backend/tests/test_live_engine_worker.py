@@ -28,7 +28,8 @@ from pydantic import SecretStr
 from app.config import settings
 from app.orchestration import fix_runs, live_engine, migration_runs
 from app.orchestration.live_engine import (
-    BUSY, LIVE_LABEL, LIVE_LOCK_KEY, NON_PRODUCTION, NOT_CHOSEN, UNREACHABLE, LiveRunRefused, engine_name,
+    BUSY, DEMO_OUTSIDE_DEVELOPMENT, LIVE_LABEL, LIVE_LOCK_KEY, NON_PRODUCTION, NOT_CHOSEN, UNREACHABLE,
+    LiveRunRefused, engine_name,
     live_target_lock,
 )
 from app.orchestration.oracle_dialect import OracleDialect
@@ -109,6 +110,23 @@ def test_the_engine_is_pv_engine_else_demo_in_development(pv_env, configured, ex
 def test_outside_development_an_unset_engine_is_refused(pv_env):
     with pytest.raises(LiveRunRefused, match="PV_ENGINE is not set"):
         engine_name(pv_env, None)
+
+
+@pytest.mark.parametrize("pv_env", ["pilot", "production", None])
+def test_the_demo_is_refused_outside_development_even_when_chosen(pv_env):
+    with pytest.raises(LiveRunRefused) as refused:
+        engine_name(pv_env, "demo")
+    assert str(refused.value) == DEMO_OUTSIDE_DEVELOPMENT
+
+
+@pytest.mark.parametrize("pv_env", ["production", "pilot"])
+def test_a_chosen_demo_outside_development_fails_the_run_with_its_reason(api, app_db, monkeypatch, pv_env):
+    monkeypatch.setattr(settings, "PV_ENGINE", "demo")
+    ran = []
+    monkeypatch.setattr("app.orchestration.demo_engine.run_demo_migration", lambda *a, **k: ran.append(1))
+    run_id = _start(api)
+    assert _execute(run_id, pv_env=pv_env) == "failed"
+    assert _row(app_db, run_id).error == DEMO_OUTSIDE_DEVELOPMENT and not ran
 
 
 def test_the_worker_still_runs_the_demo_by_default_in_development(monkeypatch):
@@ -194,7 +212,8 @@ def test_the_worker_gives_the_same_statuses_as_the_cli(api, monkeypatch, target,
     monkeypatch.setattr(cli, "live_stages", live_stages_with(dialect=RecordedOracle()))
     for name, value in {"ORACLE_DSN": "oracle-copy:1521/X", "ORACLE_USER": "legacy", "ORACLE_PASSWORD": "x",
                         "TARGET_DEPLOYER_URL": target.deployer_url.get_secret_value(),
-                        "TARGET_RUNNER_URL": target.runner_url.get_secret_value()}.items():
+                        "TARGET_RUNNER_URL": target.runner_url.get_secret_value(),
+                        "PV_ORACLE_NON_PRODUCTION": "true"}.items():
         monkeypatch.setenv(name, value)
     folder = tmp_path / "sql"
     folder.mkdir()
@@ -340,3 +359,51 @@ def test_a_queued_fix_on_a_live_run_is_never_replayed(api, app_db, monkeypatch, 
     assert not called
     with session() as db:
         assert db.get(fix_runs.FixVerificationRecord, fix_id).error == fix_runs.LIVE_FIX_REFUSED
+
+
+# ------------------------------------------------------------------ the CLI under the same rules (11 Dec)
+
+def _cli():
+    spec = importlib.util.spec_from_file_location("migrate_cli", ROOT / "scripts" / "migrate.py")
+    cli = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(cli)
+    return cli
+
+
+def test_the_cli_and_the_worker_share_one_lock_per_target(monkeypatch, target, tmp_path, capsys):
+    """A CLI run on a target a worker run holds is refused, with nothing run."""
+    cli = _cli()
+    for name, value in {"ORACLE_DSN": "oracle-copy:1521/X", "ORACLE_USER": "legacy", "ORACLE_PASSWORD": "x",
+                        "TARGET_DEPLOYER_URL": target.deployer_url.get_secret_value(),
+                        "TARGET_RUNNER_URL": target.runner_url.get_secret_value(),
+                        "PV_ORACLE_NON_PRODUCTION": "true"}.items():
+        monkeypatch.setenv(name, value)
+    started = []
+    monkeypatch.setattr(cli, "PipelineEngine", lambda *a, **k: started.append(1))
+    folder = tmp_path / "sql"
+    folder.mkdir()
+    (folder / "f.sql").write_text(next(iter(SAMPLE.values())), encoding="utf-8")
+    with live_target_lock(target):      # a worker's live run holds the target
+        assert cli.main([str(folder), "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
+    assert BUSY in capsys.readouterr().out and not started
+
+
+def test_the_cli_refuses_without_the_non_production_confirmation(monkeypatch, tmp_path, capsys):
+    cli = _cli()
+    monkeypatch.delenv("PV_ORACLE_NON_PRODUCTION", raising=False)
+    started = []
+    monkeypatch.setattr(cli, "PipelineEngine", lambda *a, **k: started.append(1))
+    folder = tmp_path / "sql"
+    folder.mkdir()
+    (folder / "f.sql").write_text(next(iter(SAMPLE.values())), encoding="utf-8")
+    assert cli.main([str(folder), "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
+    assert "PV_ORACLE_NON_PRODUCTION=true" in capsys.readouterr().out and not started
+
+
+def test_the_oracle_limits_are_configurable(monkeypatch):
+    from app.orchestration.oracle_dialect import oracle_time_limits
+
+    assert oracle_time_limits() == (10.0, 60_000)
+    monkeypatch.setattr(settings, "ORACLE_CONNECT_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(settings, "ORACLE_CALL_TIMEOUT_SECONDS", 300)
+    assert oracle_time_limits() == (5.0, 300_000)
