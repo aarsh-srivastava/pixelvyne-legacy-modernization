@@ -81,6 +81,7 @@ export interface ObjectOutcome {
   category: string | null
   blocked_by: string[]
   repair: {
+    last_deployed_version?: number | null
     attempts: { version: number; tool: string; compiled_ok: boolean; failing_tests: string[] }[]
     final_conversion: { version: number; tool: string; target_code: string; compiled_ok: boolean } | null
     final_validation: { passed: number; failed: number; tests: TestOutcome[] } | null
@@ -136,7 +137,7 @@ export interface MigrationRun {
   engine: string
   objects: ObjectOutcome[]
   problems: string[]
-  metrics: { objects: Record<ObjectStatus, number> }
+  metrics: { objects: Record<ObjectStatus, number>; deployed?: number; validated?: number }
   readiness: { objects: ReadinessObject[]; findings: ReadinessFinding[]; can_proceed: string[]; cannot_proceed: string[] }
   tickets: Ticket[]
 }

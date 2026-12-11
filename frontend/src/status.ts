@@ -32,6 +32,7 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
       return 'info'
     case 'needs_human':
     case 'open':
+    case 'deployed_not_tested':
       return 'warn'
     case 'error':
     case 'failed':
@@ -47,4 +48,21 @@ export const STATUS_ORDER: ObjectStatus[] = ['passed', 'passed_needs_review', 'n
 export function shortName(objectId: string): string {
   const name = objectId.split(':').slice(1).join(':')
   return name.includes('.') ? name.slice(name.lastIndexOf('.') + 1) : name || objectId
+}
+
+// M1 (as the downloadable report): an object whose final version was deployed but ran no test is
+// never shown as passed. Its stored status and the counts stay as the run wrote them.
+export const NOT_TESTED_LABEL = 'deployed, not tested'
+export const NOT_TESTED_REASON = 'No test ran for this object: it compiled and was deployed, but nothing compared its ' +
+  'behaviour with Oracle. Compilation and deployment alone do not establish equivalence.'
+
+/** Deployed (a version reached PostgreSQL) without a test of the final version: run.metrics' definition. */
+export function deployedWithoutTest(o: Pick<ObjectOutcome, 'repair'>): boolean {
+  const deployed = o.repair?.last_deployed_version != null
+  return deployed && !((o.repair?.final_validation?.tests.length ?? 0) > 0)
+}
+
+/** Shown as "deployed, not tested" instead of a pass (needs human and errors keep their own words). */
+export function shownUntested(o: Pick<ObjectOutcome, 'repair' | 'status'>): boolean {
+  return deployedWithoutTest(o) && (o.status === 'passed' || o.status === 'passed_needs_review')
 }
