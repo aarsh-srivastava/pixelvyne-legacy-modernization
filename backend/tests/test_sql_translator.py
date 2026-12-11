@@ -125,6 +125,14 @@ def test_sequences():
     )
 
 
+def test_schema_qualified_sequences_preserve_schema():
+    assert ok("SELECT legacy.emp_seq.NEXTVAL FROM dual") == "SELECT NEXTVAL('legacy.emp_seq')"
+
+
+def test_quoted_schema_qualified_sequences_preserve_identifier_case():
+    assert ok('SELECT "Legacy"."EmpSeq".NEXTVAL FROM dual') == 'SELECT NEXTVAL(\'"Legacy"."EmpSeq"\')'
+
+
 def test_package_constants_and_internal_calls():
     assert ok("SELECT payroll_pkg.c_allowance, NVL(SUM(net_pay(gross_pay)), 0) FROM payroll_runs") == (
         "SELECT 2500, COALESCE(SUM(payroll_pkg.net_pay(gross_pay)), 0) FROM payroll_runs"
