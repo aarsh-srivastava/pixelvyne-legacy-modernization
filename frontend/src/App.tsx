@@ -8,6 +8,7 @@ import { Projects } from './pages/Projects'
 import { RunPage } from './pages/RunPage'
 import { TicketPage } from './pages/TicketPage'
 import { href, useRoute } from './router'
+import { UserContext } from './session'
 import type { Me } from './types'
 
 export default function App() {
@@ -43,7 +44,7 @@ export default function App() {
           </span>
         ) : null}
       </header>
-      <main className="content">
+      <main className="content"><UserContext.Provider value={user}>
         <ErrorBox message={error} />
         {me === 'signed-out' ? <Login onSignedIn={setMe} />
           : !user ? (error ? null : <p className="muted">Loading…</p>)
@@ -53,7 +54,7 @@ export default function App() {
           : route.page === 'users' && user.role === 'admin' ? <Users me={user} />
           : route.page === 'audit' && user.role === 'admin' ? <Audit />
           : <Projects />}
-      </main>
+      </UserContext.Provider></main>
     </div>
   )
 }

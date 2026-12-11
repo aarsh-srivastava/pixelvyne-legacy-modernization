@@ -1,6 +1,7 @@
 import { useCallback, useEffect, useState, type FormEvent } from 'react'
 import { api } from '../api'
-import { Badge, ErrorBox } from '../components/ui'
+import { Badge, ErrorBox, ReadOnly } from '../components/ui'
+import { useCanWrite } from '../session'
 import { when } from '../format'
 import { shortName } from '../status'
 import type { Fix, Ticket } from '../types'
@@ -15,6 +16,7 @@ const VERDICT: Record<string, string> = {
 
 /** Submit an expert fix for the ticket and follow its check (G10 part 2). */
 export function FixPanel({ runId, ticket }: { runId: string; ticket: Ticket }) {
+  const canWrite = useCanWrite()
   const [fixes, setFixes] = useState<Fix[]>([])
   const [code, setCode] = useState('')
   const [busy, setBusy] = useState(false)
@@ -54,17 +56,17 @@ export function FixPanel({ runId, ticket }: { runId: string; ticket: Ticket }) {
 
   return (
     <div className="card">
-      <h2>Submit a fix</h2>
+      <h2>{canWrite ? 'Submit a fix' : 'Fixes'}</h2>
       <p className="muted small">The PostgreSQL code that creates <span className="mono">{shortName(ticket.object_id)}</span>.
         It is deployed through the same restricted deployer and judged by the same tests; everything that depends
         on it is tested again. The run itself does not change.</p>
-      <form onSubmit={submit}>
+      {canWrite ? <form onSubmit={submit}>
         <label htmlFor="fix-code" className="sr-only">Fix code</label>
         <textarea id="fix-code" className="code-input" rows={10} value={code} spellCheck={false}
                   onChange={(e) => setCode(e.target.value)} placeholder="CREATE OR REPLACE …" />
         <div className="row"><button type="submit" disabled={busy || pending || !code.trim()}>
           {busy ? 'Submitting…' : pending ? 'Checking the last fix…' : 'Check this fix'}</button></div>
-      </form>
+      </form> : <ReadOnly />}
       <ErrorBox message={error} />
       {fixes.length ? <h3>Fixes for this ticket</h3> : null}
       {fixes.map((f) => (
