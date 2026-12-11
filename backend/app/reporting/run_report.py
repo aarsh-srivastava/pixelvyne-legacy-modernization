@@ -43,8 +43,26 @@ def readiness_html(readiness) -> str:
     stops = ", ".join(escape(_short(i)) for i in readiness.cannot_proceed) or "none"
     table = (f"<div class='scroll'><table><tr><th>Severity</th><th>Where</th><th>Finding</th></tr>{rows}</table></div>"
              if rows else "<p class='muted'>No findings: nothing in the code needs a decision before converting.</p>")
-    return (f"<section><h2>Readiness</h2><p class='muted'>{len(readiness.can_proceed)} object(s) can proceed; "
-            f"cannot proceed: {stops}.</p>{table}</section>")
+    return (f"<section><h2>Readiness</h2><p class='muted'>{len(readiness.can_proceed)} object(s) can proceed to "
+            f"conversion (nothing in the code stops them); cannot proceed: {stops}. {_open_gates(readiness)}</p>"
+            f"{table}</section>")
+
+
+#: Findings a person must act on before a result is relied on (every severity that is not a blocker:
+#: blockers already stop the object). Validator, 11 Dec: "can proceed" must not read as accepted.
+_GATES = {"requires_decision": "decision required", "review_required": "review required", "warning": "warning"}
+
+
+def _open_gates(readiness) -> str:
+    seen: dict[str, str] = {}
+    for f in readiness.findings:
+        if f.severity.value in _GATES and f.object_id in readiness.can_proceed:
+            seen.setdefault(f.object_id, _GATES[f.severity.value])
+    if not seen:
+        return "No finding needs a person's decision or review."
+    named = ", ".join(f"{escape(_short(i))} ({why})" for i, why in seen.items())
+    return (f"Proceeding is not acceptance: {len(seen)} of them have findings a person must review or accept "
+            f"before their result is relied on: {named}.")
 
 
 def tickets_html(tickets) -> str:

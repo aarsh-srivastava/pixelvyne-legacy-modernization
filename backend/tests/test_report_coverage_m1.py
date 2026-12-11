@@ -246,3 +246,33 @@ def test_the_repair_loops_own_no_test_reason_is_also_replaced_by_the_evidence_te
     run = ZERO.model_copy(update={"objects": [first.model_copy(update={"reason": honest}),
                                               *[o for o in ZERO.objects if o is not first]]})
     assert _every_object_rows(render_run_report(run))[first.object_id][0] == "deployed, not tested"
+
+
+# ------------------------------------------------------------ readiness summary (Validator, 11 Dec)
+
+def _readiness_line(html: str) -> str:
+    section = html[html.index("<h2>Readiness</h2>"):]
+    return section[section.index("<p class='muted'>") + 17:section.index("</p>")]
+
+
+def test_readiness_says_proceeding_is_not_acceptance_and_names_the_open_gates():
+    line = _readiness_line(render_run_report(SAMPLE))
+    assert line.startswith("16 object(s) can proceed to conversion (nothing in the code stops them); cannot proceed: none.")
+    assert "Proceeding is not acceptance: 2 of them have findings a person must review or accept" in line
+    assert "org_chart (review required)" in line and "monthly_payroll (warning)" in line
+
+
+def test_readiness_without_open_findings_says_so():
+    clean = SAMPLE.model_copy(update={"readiness": SAMPLE.readiness.model_copy(update={"findings": []})})
+    line = _readiness_line(render_run_report(clean))
+    assert line.endswith("No finding needs a person's decision or review.")
+
+
+def test_a_blocked_object_is_not_listed_as_an_open_gate():
+    r = SAMPLE.readiness
+    blocked = "view:legacy.org_chart"
+    readiness = r.model_copy(update={"can_proceed": [i for i in r.can_proceed if i != blocked],
+                                     "cannot_proceed": [blocked]})
+    line = _readiness_line(render_run_report(SAMPLE.model_copy(update={"readiness": readiness})))
+    assert "cannot proceed: org_chart." in line and "org_chart (review required)" not in line
+    assert "1 of them have findings" in line and "monthly_payroll (warning)" in line
