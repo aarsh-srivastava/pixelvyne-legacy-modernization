@@ -1,4 +1,4 @@
-"""Platform compatibility functions for converted code (step 7d).
+"""Platform compatibility functions for converted code (step 7d; the loop check: R14, D2 option a).
 
 Converted code is untrusted (part of it comes from Gemini), so the deployer only lets it
 create the object being converted, never a helper function of its own. Some Oracle
@@ -6,6 +6,15 @@ behaviour cannot be written in plain SQL, though: a PostgreSQL view cannot raise
 error. For that, the platform itself installs a few small, reviewed functions, once, as
 the admin, during target setup (``ensure_roles`` calls ``ensure_compat``). Converted
 code may call them; it can never create, replace or drop them.
+
+``pv_compat.connect_by_no_cycle(any_cycle boolean) RETURNS boolean`` (R14, D2 option a, 8 Dec 2026)
+
+    Returns true, or raises SQLSTATE ``PV002`` with Oracle's ORA-01436 message ("CONNECT BY
+    loop in user data") when ``any_cycle`` is true. ``errors.py`` maps ORA-01436 and PV002 to
+    ``connect_by_loop``, and nothing else to it. R14 views call it in their outer ``WHERE``
+    with ``bool_or(is_cycle) OVER ()`` from the recursive CTE's ``CYCLE`` clause: a condition
+    is never pruned, so every query of a view whose hierarchy reaches a loop refuses, as Oracle
+    does. Same installation, ownership, grants and checks as the function below.
 
 ``pv_compat.connect_by_path_checked(path text, has_separator boolean) RETURNS text``
 
@@ -85,16 +94,48 @@ END
 $fn$
 """
 
+CYCLE_CHECK_FUNCTION = "connect_by_no_cycle"
+CYCLE_CHECK_SIGNATURE = "connect_by_no_cycle(boolean)"
+CYCLE_SQLSTATE = "PV002"
+#: Oracle's ORA-01436 message.
+CYCLE_MESSAGE = "CONNECT BY loop in user data"
+
+_CYCLE_FUNCTION_SQL = f"""
+CREATE OR REPLACE FUNCTION {COMPAT_SCHEMA}.{CYCLE_CHECK_FUNCTION}(p_any_cycle boolean)
+RETURNS boolean
+LANGUAGE plpgsql
+STABLE
+SECURITY INVOKER
+SET search_path = pg_catalog, pg_temp
+AS $fn$
+BEGIN
+  IF p_any_cycle THEN
+    RAISE EXCEPTION USING ERRCODE = '{CYCLE_SQLSTATE}', MESSAGE = '{CYCLE_MESSAGE}';
+  END IF;
+  RETURN true;
+END
+$fn$
+"""
+
+#: Every platform helper: (name, signature, argument types as pg_proc.proargtypes, privilege kind).
+HELPERS = (
+    (PATH_CHECK_FUNCTION, PATH_CHECK_SIGNATURE, "25 16", "function"),
+    (CYCLE_CHECK_FUNCTION, CYCLE_CHECK_SIGNATURE, "16", "cycle_function"),
+)
+
 
 def ensure_compat(cur: psycopg.Cursor, *, deployer_role: str, runner_role: str) -> None:
-    """Install (or re-apply) the compatibility schema, its function and their grants.
+    """Install (or re-apply) the compatibility schema, its functions (``HELPERS``) and their grants.
 
     Runs on a superuser cursor inside the caller's transaction (``ensure_roles``).
-    Idempotent: the function is replaced in place and every grant is re-applied.
+    Idempotent: each function is replaced in place and every grant is re-applied.
     """
     schema = sql.Identifier(COMPAT_SCHEMA)
     deployer, runner = sql.Identifier(deployer_role), sql.Identifier(runner_role)
-    function = sql.SQL("{}.{}(text, boolean)").format(schema, sql.Identifier(PATH_CHECK_FUNCTION))
+    functions = {
+        "function": sql.SQL("{}.{}(text, boolean)").format(schema, sql.Identifier(PATH_CHECK_FUNCTION)),
+        "cycle_function": sql.SQL("{}.{}(boolean)").format(schema, sql.Identifier(CYCLE_CHECK_FUNCTION)),
+    }
 
     cur.execute("SELECT pg_get_userbyid(nspowner) FROM pg_namespace WHERE nspname = %s", (COMPAT_SCHEMA,))
     row = cur.fetchone()
@@ -109,19 +150,23 @@ def ensure_compat(cur: psycopg.Cursor, *, deployer_role: str, runner_role: str) 
         raise PermissionError(f"{COMPAT_SCHEMA} holds functions owned by other roles: {foreign}; refusing")
 
     cur.execute(_FUNCTION_SQL)
+    cur.execute(_CYCLE_FUNCTION_SQL)
 
     # Restore the complete intended privilege state, whatever was granted by hand before:
     # revoke everything from every role but the owner (CASCADE also removes grants made
     # through a grant option), then grant exactly what the two roles need.
     for grantee in ["PUBLIC", *_grantees(cur, "schema")]:
         cur.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM {} CASCADE").format(schema, _role(grantee)))
-    for grantee in ["PUBLIC", *_grantees(cur, "function")]:
-        cur.execute(sql.SQL("REVOKE ALL ON FUNCTION {} FROM {} CASCADE").format(function, _role(grantee)))
+    for kind, function in functions.items():
+        for grantee in ["PUBLIC", *_grantees(cur, kind)]:
+            cur.execute(sql.SQL("REVOKE ALL ON FUNCTION {} FROM {} CASCADE").format(function, _role(grantee)))
     cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}, {}").format(schema, deployer, runner))
-    cur.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}, {}").format(function, deployer, runner))
+    for function in functions.values():
+        cur.execute(sql.SQL("GRANT EXECUTE ON FUNCTION {} TO {}, {}").format(function, deployer, runner))
 
+    execute = {(deployer_role, "EXECUTE", False), (runner_role, "EXECUTE", False)}
     expected = {"schema": {(deployer_role, "USAGE", False), (runner_role, "USAGE", False)},
-                "function": {(deployer_role, "EXECUTE", False), (runner_role, "EXECUTE", False)}}
+                "function": execute, "cycle_function": execute}
     for kind, wanted in expected.items():
         actual = set(privilege_entries(cur, kind))
         if actual != wanted:
@@ -132,8 +177,10 @@ def ensure_compat(cur: psycopg.Cursor, *, deployer_role: str, runner_role: str) 
 _ACL = {
     "schema": "SELECT n.nspacl, n.nspowner FROM pg_namespace n WHERE n.nspname = %s",
     "function": "SELECT p.proacl, p.proowner FROM pg_proc p WHERE p.oid = %s::regprocedure",
+    "cycle_function": "SELECT p.proacl, p.proowner FROM pg_proc p WHERE p.oid = %s::regprocedure",
 }
-_ACL_ARG = {"schema": COMPAT_SCHEMA, "function": f"{COMPAT_SCHEMA}.{PATH_CHECK_SIGNATURE}"}
+_ACL_ARG = {"schema": COMPAT_SCHEMA, "function": f"{COMPAT_SCHEMA}.{PATH_CHECK_SIGNATURE}",
+            "cycle_function": f"{COMPAT_SCHEMA}.{CYCLE_CHECK_SIGNATURE}"}
 
 
 def privilege_entries(cur: psycopg.Cursor, kind: str) -> list[tuple[str, str, bool]]:
@@ -166,8 +213,8 @@ def _foreign_functions(cur: psycopg.Cursor, admin: str) -> list[str]:
     return sorted(f"{name} ({owner})" for name, owner in cur.fetchall() if owner != admin)
 
 
-def compat_report(conn: psycopg.Connection) -> dict:
-    """Facts about the installed helper, for checks and tests."""
+def compat_report(conn: psycopg.Connection, function: str = PATH_CHECK_FUNCTION) -> dict:
+    """Facts about one installed helper (by default the 7d one), for checks and tests."""
     with conn.cursor() as cur:
         cur.execute(
             """SELECT pg_get_userbyid(p.proowner), p.provolatile, p.prosecdef, l.lanname, p.proconfig,
@@ -176,11 +223,11 @@ def compat_report(conn: psycopg.Connection) -> dict:
                  JOIN pg_namespace n ON n.oid = p.pronamespace
                  JOIN pg_language l ON l.oid = p.prolang
                 WHERE n.nspname = %s AND p.proname = %s""",
-            (COMPAT_SCHEMA, PATH_CHECK_FUNCTION),
+            (COMPAT_SCHEMA, function),
         )
         row = cur.fetchone()
     if row is None:
-        raise LookupError(f"{COMPAT_SCHEMA}.{PATH_CHECK_FUNCTION} is not installed")
+        raise LookupError(f"{COMPAT_SCHEMA}.{function} is not installed")
     keys = ("owner", "volatility", "security_definer", "language", "config", "schema_owner", "schema_acl",
             "function_acl")
     return dict(zip(keys, row, strict=True))

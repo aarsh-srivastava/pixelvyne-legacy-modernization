@@ -21,6 +21,11 @@ export function ErrorBox({ message }: { message: string | null }) {
   return <div className="error-box" role="alert">{message}</div>
 }
 
+/** Shown to a viewer once per page, where the actions they cannot take would be. Wording agreed with Aarsh, 8 Dec. */
+export function ReadOnly() {
+  return <p className="notice read-only" role="note">Read-only access. This action requires the engineer role.</p>
+}
+
 export function Empty({ children }: { children: ReactNode }) {
   return <p className="empty">{children}</p>
 }
