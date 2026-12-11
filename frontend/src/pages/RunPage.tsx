@@ -1,5 +1,6 @@
 import { useEffect, useMemo, useState } from 'react'
-import { api } from '../api'
+import { api, type ApiError } from '../api'
+import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
@@ -11,6 +12,7 @@ export const POLL_MS = 1500
 export function RunPage({ runId, tab }: { runId: string; tab: string }) {
   const [run, setRun] = useState<Run | null>(null)
   const [error, setError] = useState<string | null>(null)
+  const projectName = useProjectName(run?.project_id)
 
   useEffect(() => {
     let stopped = false
@@ -25,6 +27,7 @@ export function RunPage({ runId, tab }: { runId: string; tab: string }) {
       } catch (e) {
         if (stopped) return
         setError((e as Error).message)
+        if ((e as ApiError).status === 404 || (e as ApiError).status === 422) return   // no such run: stop polling
         timer = setTimeout(poll, POLL_MS * 2)   // keep trying: the server may be restarting
       }
     }
@@ -36,7 +39,7 @@ export function RunPage({ runId, tab }: { runId: string; tab: string }) {
 
   return (
     <section>
-      <p className="crumbs"><a href={href.projects()}>Projects</a> / <a href={href.project(run.project_id)}>project</a> / run</p>
+      <p className="crumbs"><a href={href.projects()}>Projects</a> / <a href={href.project(run.project_id)}>{projectName ?? 'project'}</a> / run</p>
       <h1>Migration run <Badge status={run.status} /></h1>
       <ErrorBox message={error} />
       <dl className="facts">
