@@ -1,4 +1,5 @@
-"""Development-only scripts refuse to run unless PV_ENV=development (review of 25 Nov).
+"""Development-only scripts refuse to run unless PV_ENV=development (review of 25 Nov), and the
+scripts that run code on Oracle refuse unless PV_ORACLE_NON_PRODUCTION confirms a copy (P1, 11 Dec).
 
 seed_oracle.py and seed_target.py drop and recreate the sample objects, setup_target_roles.py
 creates roles with the sample's passwords, and check_env.py creates and drops a probe procedure,
@@ -10,6 +11,7 @@ the repository root (as the app reads it). Unset is not development.
 from __future__ import annotations
 
 import os
+import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -41,4 +43,23 @@ def require_development(script: str) -> None:
         print(f"{script} is a development-only tool (it changes the sample databases with built-in "
               f"passwords). PV_ENV is {shown}; set PV_ENV=development (shell or .env) "
               "on a development machine to run it. Nothing was changed.")
+        raise SystemExit(2)
+
+
+NON_PRODUCTION_REFUSED = (
+    "{script} runs code on Oracle, so it is allowed only against a non-production copy of Oracle. "
+    "If ORACLE_DSN is such a copy, set PV_ORACLE_NON_PRODUCTION=true in the shell. Nothing was run on Oracle.")
+
+
+def require_non_production(script: str) -> None:
+    """Stop with exit code 2, before any Oracle connection, unless the operator confirms ORACLE_DSN
+    is a non-production copy (P1): the same rule and reading as the worker's live engine and
+    scripts/migrate.py (live_engine.confirmed_non_production), from the shell as migrate.py reads
+    its live settings. An operator's confirmation, not a check of the database's identity."""
+    if str(ROOT / "backend") not in sys.path:
+        sys.path.insert(0, str(ROOT / "backend"))
+    from app.orchestration.live_engine import confirmed_non_production
+
+    if not confirmed_non_production(os.getenv("PV_ORACLE_NON_PRODUCTION")):
+        print(NON_PRODUCTION_REFUSED.format(script=script))
         raise SystemExit(2)

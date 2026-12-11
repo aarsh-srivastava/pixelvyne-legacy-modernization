@@ -295,6 +295,11 @@ def main() -> int:
         print(f"No object named '{wanted}' with golden tests. Nothing was run.")
         return EXIT_NOT_RUN
 
+    if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
+        sys.path.insert(0, str(ROOT / "scripts"))
+    from dev_only import require_non_production
+
+    require_non_production("run_repair.py")      # before any Oracle connection (P1)
     import oracledb
     import psycopg
 

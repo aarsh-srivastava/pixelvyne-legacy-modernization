@@ -139,6 +139,9 @@ def main() -> int:
     from dev_only import require_development
 
     require_development("check_env.py")
+    from dev_only import require_non_production
+
+    require_non_production("check_env.py")      # its probe creates a procedure on Oracle (P1)
     for fn in (oracle_out_param, postgres_target, postgres_app, redis_ping, empty_string_trap):
         fn()
     print("\nSummary")

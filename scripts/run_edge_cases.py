@@ -170,7 +170,12 @@ def main(argv=None) -> int:
     from app.validation.postgres_runner import run_postgres
 
     ora = oracle_version = None
-    if not args.replay:
+    if not args.replay:      # --replay never touches Oracle
+        if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
+            sys.path.insert(0, str(ROOT / "scripts"))
+        from dev_only import require_non_production
+
+        require_non_production("run_edge_cases.py")      # before any Oracle connection (P1)
         import oracledb
         ora = oracledb.connect(user=ORACLE_USER, password=ORACLE_PASSWORD, dsn=ORACLE_DSN)
         ora.call_timeout = ORACLE_CALL_TIMEOUT_MS

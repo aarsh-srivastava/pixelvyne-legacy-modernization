@@ -220,6 +220,9 @@ def main() -> int:
             print(f"{kind} {name}: {first_line(stmt)}")
         return 0
 
+    from dev_only import require_non_production
+
+    require_non_production("seed_oracle.py")      # before any connection, drop or write (P1)
     with connect() as conn:
         cur = conn.cursor()
         print("Dropping existing sample objects...")

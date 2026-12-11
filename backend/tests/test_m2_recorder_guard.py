@@ -12,6 +12,13 @@ from pathlib import Path
 
 import pytest
 
+
+@pytest.fixture(autouse=True)
+def _oracle_is_a_non_production_copy(monkeypatch):
+    """The Oracle scripts refuse without this confirmation (P1); these tests are not about it."""
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+
+
 ROOT = Path(__file__).resolve().parents[2]
 
 

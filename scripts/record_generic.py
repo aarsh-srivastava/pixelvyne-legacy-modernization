@@ -106,6 +106,11 @@ def main(argv: list[str] | None = None) -> int:
     tables = sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
     columns = generic.columns_of(objects)
 
+    if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
+        sys.path.insert(0, str(ROOT / "scripts"))
+    from dev_only import require_non_production
+
+    require_non_production("record_generic.py")      # before any Oracle connection (P1)
     import oracledb
 
     from app.validation.harness import _guarded
