@@ -18,7 +18,7 @@ import psycopg
 import pytest
 
 from app.contracts import SchemaObjectStatus, SourceFile, TargetEnvironment
-from app.schema.ddl import plan_schema
+from app.schema.ddl import UnsafeTargetSchema, check_target_schema, plan_schema
 from tests.target_pg import ADMIN_URL
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -238,3 +238,52 @@ def test_constraint_states_in_strings_or_comments_are_left_alone():
     plan = _plan("CREATE TABLE t (id NUMBER PRIMARY KEY, s VARCHAR2(20) DEFAULT 'ENABLE NOVALIDATE'); "
                  "-- DISABLE in a comment", ["table:legacy.t"])
     assert not plan.refused and plan.tables[0].columns[1].default == "'ENABLE NOVALIDATE'"
+
+
+# ---------------------------------------------------------------- the target schema name (Validator, 11 Dec)
+
+@pytest.mark.parametrize("name", [
+    "public; DROP TABLE x", 'public"', "x.y", "Public", "PUBLIC", "my schema", "", " public", "public\n",
+    "1abc", "a" * 64, "t\u00e9st", "select", "user", "pg_catalog", "pg_temp", "pg_toast", "information_schema",
+    None, 42, ["public"],
+])
+def test_an_unsafe_target_schema_is_refused_before_any_statement(name):
+    with pytest.raises(UnsafeTargetSchema):
+        check_target_schema(name)
+    with pytest.raises(UnsafeTargetSchema):
+        plan_schema(SOURCES, expected_tables=TABLES, expected_sequences=SEQUENCES, target_schema=name)
+
+
+def test_the_refusal_is_a_value_error_with_the_reason():
+    with pytest.raises(ValueError, match="not a plain lower-case identifier"):
+        check_target_schema("public; DROP TABLE x")
+    with pytest.raises(ValueError, match="reserved"):
+        check_target_schema("select")
+    with pytest.raises(ValueError, match="system schema"):
+        check_target_schema("pg_catalog")
+
+
+@pytest.mark.parametrize("name", ["public", "pv_target", "_x", "t1", "a" * 63])
+def test_a_safe_target_schema_is_used_in_every_statement(name):
+    assert check_target_schema(name) == name
+    plan = plan_schema(SOURCES, expected_tables=TABLES, expected_sequences=SEQUENCES, target_schema=name)
+    assert not plan.refused
+    assert all(f" {name}." in s for s in plan.statements)
+    assert {t.target_schema for t in plan.tables} | {s.target_schema for s in plan.sequences} == {name}
+
+
+def test_db_the_plan_creates_into_a_named_target_schema():
+    plan = plan_schema(SOURCES, expected_tables=TABLES, expected_sequences=SEQUENCES, target_schema="pv_target")
+    with _database() as (_, url):
+        with psycopg.connect(url, autocommit=True) as conn:
+            conn.execute("CREATE SCHEMA pv_target")
+        _create(url, plan.statements)
+        with psycopg.connect(url) as conn:
+            made = conn.execute(
+                "SELECT c.relkind, c.relname FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+                " WHERE n.nspname = 'pv_target' AND c.relkind IN ('r', 'S') ORDER BY 1, 2").fetchall()
+            public = conn.execute(
+                "SELECT count(*) FROM pg_class WHERE relnamespace = 'public'::regnamespace").fetchone()[0]
+    assert made == [("S", "payroll_run_seq"), ("S", "salary_audit_seq"), ("r", "departments"),
+                    ("r", "employees"), ("r", "payroll_runs"), ("r", "salary_audit")]
+    assert public == 0

@@ -44,7 +44,7 @@ from app.migration.prepared_target import OracleTable, oracle_sequences, oracle_
 from app.migration.sql_translator import POSTGRES_RESERVED
 
 #: A name written unquoted on both sides.
-_PLAIN = re.compile(r"^[a-z_][a-z0-9_]{0,62}$")
+_PLAIN = re.compile(r"[a-z_][a-z0-9_]{0,62}")
 _LITERAL = re.compile(r"^(?:'(?:[^']|'')*'|-?\d+(?:\.\d+)?|NULL)$", re.I)
 #: Defaults with a rule: the converter's own SYSDATE translation keeps Oracle DATE's second precision.
 _DEFAULTS = {
@@ -87,8 +87,33 @@ class SchemaPlan:
         self.notes.setdefault(object_id, []).append(text)
 
 
+class UnsafeTargetSchema(ValueError):
+    """The target schema name cannot be written into the plan's statements safely."""
+
+
+#: Schemas PostgreSQL keeps for itself: never a migration target.
+_SYSTEM_SCHEMAS = frozenset({"information_schema"})
+
+
+def check_target_schema(name: object) -> str:
+    """The target schema name, if it is safe to write unquoted into SQL; otherwise UnsafeTargetSchema.
+
+    The plan's statements are executed later (part 2), so the name must be a plain lower-case
+    identifier (the same rule as every other name in the plan, D6), not reserved, and not a system
+    schema (pg_*, information_schema). Nothing is quoted or escaped: an unsafe name is refused.
+    """
+    if not isinstance(name, str) or not _PLAIN.fullmatch(name):
+        raise UnsafeTargetSchema(f"target schema {name!r}: not a plain lower-case identifier "
+                                 "(letters, digits and _, starting with a letter or _, at most 63 characters)")
+    if name in POSTGRES_RESERVED:
+        raise UnsafeTargetSchema(f"target schema {name!r}: the name is reserved in PostgreSQL")
+    if name.startswith("pg_") or name in _SYSTEM_SCHEMAS:
+        raise UnsafeTargetSchema(f"target schema {name!r}: a PostgreSQL system schema, not a migration target")
+    return name
+
+
 def _name_problem(kind: str, name: str) -> str | None:
-    if not _PLAIN.match(name):
+    if not _PLAIN.fullmatch(name):
         return f"{kind} {name}: not a plain lower-case name, so it would need quoting everywhere (D6)"
     if name in POSTGRES_RESERVED:
         return f"{kind} {name}: the name is reserved in PostgreSQL, so it would need quoting everywhere (D6)"
@@ -196,7 +221,11 @@ def _plan_table(plan: SchemaPlan, object_id: str, oracle_all: dict[str, OracleTa
 
 def plan_schema(sources: Iterable[str], *, expected_tables: list[str], expected_sequences: list[str],
                 target_schema: str = "public") -> SchemaPlan:
-    """The plan for exactly the expected objects: each is planned or refused, never left out."""
+    """The plan for exactly the expected objects: each is planned or refused, never left out.
+
+    Raises UnsafeTargetSchema before anything is planned if ``target_schema`` is not a safe name.
+    """
+    target_schema = check_target_schema(target_schema)
     sources = list(sources)
     plan = SchemaPlan()
     oracle = oracle_tables(_without_constraint_states(s) for s in sources)
