@@ -4,6 +4,7 @@ import { Badge, Empty, ErrorBox } from '../components/ui'
 import { href } from '../router'
 import { shortName } from '../status'
 import { FixPanel } from './FixPanel'
+import { useProjectName } from '../useProjectName'
 import type { Run, Ticket } from '../types'
 
 export function TicketPage({ runId, objectId }: { runId: string; objectId: string }) {
@@ -23,9 +24,10 @@ export function TicketPage({ runId, objectId }: { runId: string; objectId: strin
 export function TicketView({ run, ticket }: { run: Run; ticket: Ticket }) {
   const loc = ticket.location
   const impact = ticket.impact
+  const projectName = useProjectName(run.project_id)
   return (
     <section>
-      <p className="crumbs"><a href={href.projects()}>Projects</a> / <a href={href.project(run.project_id)}>project</a>
+      <p className="crumbs"><a href={href.projects()}>Projects</a> / <a href={href.project(run.project_id)}>{projectName ?? 'project'}</a>
         {' / '}<a href={href.run(run.id, 'tickets')}>run</a> / ticket</p>
       <h1>{shortName(ticket.object_id)} <Badge status={ticket.status} /></h1>
       <p className="muted mono small">{ticket.ticket_id}</p>

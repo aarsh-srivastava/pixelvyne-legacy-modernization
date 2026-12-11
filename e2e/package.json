@@ -1,0 +1,15 @@
+{
+  "name": "pixelvyne-e2e",
+  "version": "1.0.0",
+  "description": "PixelVyne browser tests (Playwright) for the demo and full environments. QA only: not part of the app build.",
+  "scripts": {
+    "test": "playwright test",
+    "test:demo": "playwright test --project=demo-journey --project=demo-edge",
+    "test:full": "playwright test --project=full",
+    "list": "playwright test --list"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.63.0"
+  },
+  "private": true
+}
