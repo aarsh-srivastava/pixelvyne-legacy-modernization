@@ -61,6 +61,69 @@ def cases_for(object_id: str, with_edge_cases: bool = False) -> list[TestCase]:
     return cases
 
 
+def fix_check_cases(object_id: str, sources: list | None = None) -> list[TestCase]:
+    """What a human fix of ``object_id`` is judged by (org_chart Option C, 8 Dec): its golden tests plus
+    its generated cases that a fix can and must pass, golden first.
+
+    The generated cases are added only when Oracle's recording of them applies to these ``sources``:
+    the uploaded files are, text for text, the ones recorded on Oracle (edge_corpus.json's header). Any
+    other upload has no recorded answers for them, so its fix is judged by the golden tests, as before.
+    Left out even then: out-of-contract cases (their differences are reported, not fixed, without a
+    separate decision: Aarsh, 16 Nov), and known non-passes that are not translation defects (an
+    error-mapping gap is the harness's, so no fix could ever pass it). A translation defect such as
+    DEF-7c-1 stays in: a fix has to cure it."""
+    from app.validation.edge_catalogue import KNOWN_NON_PASSES
+    from app.validation.generators import generate
+
+    golden = list(golden_tests_for(object_id))
+    if sources is None or not recording_applies_to(sources):
+        return golden
+
+    def counts(case: TestCase) -> bool:
+        known = KNOWN_NON_PASSES.get(case.test_id)
+        return (case.generation is not None and case.generation.in_contract
+                and (known is None or known[0] == "translation_defect"))
+
+    return golden + [c for c in generate() if c.object_id == object_id and counts(c)]
+
+
+def recording_applies_to(sources: list) -> bool:
+    """True if ``sources`` are the files edge_corpus.json was recorded for (names and text, CRLF as LF)."""
+    import hashlib
+    import json
+
+    from app.validation import edge_corpus
+
+    if not edge_corpus.DEFAULT_CORPUS.exists():
+        return False
+    recorded = json.loads(edge_corpus.DEFAULT_CORPUS.read_text(encoding="utf-8"))["header"].get("sources") or {}
+    uploaded = {s.name: hashlib.sha256(s.text.replace("\r\n", "\n").encode()).hexdigest() for s in sources}
+    return bool(recorded) and uploaded == recorded
+
+
+def _edge_recording():
+    """Oracle's recorded answers to the generated cases (edge_corpus.json, Oracle 23.26.3, 16 Nov), and why
+    they cannot be used (None if they can). The corpus must match the current generator (version, seed,
+    budget, case set) and its own results checksum; otherwise it is never used and a generated case
+    fails closed. (Which uploads it applies to is decided by recording_applies_to.)"""
+    from app.validation import edge_corpus, generators
+
+    path = edge_corpus.DEFAULT_CORPUS
+    if not path.exists():
+        return None, f"{path.name} is not recorded"
+    corpus = edge_corpus.load(path)
+    cases = generators.generate()
+    expected = {"format": edge_corpus.CORPUS_FORMAT, "generator_version": generators.GENERATOR_VERSION,
+                "seed": generators.DEFAULT_SEED, "budget": generators.DEFAULT_BUDGET,
+                "case_set_hash": generators.case_set_hash(cases)}
+    for key, value in expected.items():
+        if corpus.header.get(key) != value:
+            return None, f"{path.name} header {key!r} differs from the current generator; re-record it on Oracle"
+    if corpus.header.get("results_sha256") != edge_corpus.results_digest(corpus.results):
+        return None, f"{path.name} results do not match their checksum (changed after recording)"
+    return corpus, None
+
+
 def _tables(objects: list[IRObject]) -> list[str]:
     return sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
 
@@ -108,14 +171,36 @@ live_stages: StagesFactory = live_stages_with()
 
 
 def recorded_validate(runner, objects: dict[str, IRObject], tables: list[str]) -> ValidateFn:
-    """Validate as harness.validate_object does, with Oracle's side from its recorded answers."""
+    """Validate as harness.validate_object does, with Oracle's side from its recorded answers: the answer
+    key (EXPECTED.md) for golden tests, and the Oracle 23 recording (edge_corpus.json) for generated
+    cases, judged as the live harness judges them. A case with no usable recorded answer is an ERROR."""
+    from app.contracts.models import ExecutionError, ExecutionResult, FieldDiff, TestOutcome
     from app.validation.answer_key import judge
+    from app.validation.comparator import compare
+    from app.validation.golden_tests import ORACLE_EXPECTED
     from app.validation.harness import _guarded
     from app.validation.postgres_runner import run_postgres
 
+    recording: list = []   # loaded on the first generated case only
+
+    def one(obj: IRObject, case: TestCase) -> TestOutcome:
+        target = _guarded("postgres", run_postgres, runner, obj, case, tables, objects)
+        if case.test_id in ORACLE_EXPECTED:
+            return judge(case, target, MASKED_COLUMNS)
+        if not recording:
+            recording.append(_edge_recording())
+        corpus, why = recording[0]
+        source = corpus.results.get(case.test_id) if corpus is not None else None
+        if source is None:
+            reason = why or f"edge_corpus.json has no Oracle answer for {case.test_id}"
+            missing = ExecutionResult(engine="oracle", test_id=case.test_id,
+                                      error=ExecutionError(code="HARNESS", message=f"no recorded Oracle answer: {reason}"))
+            return TestOutcome(test_id=case.test_id, status=TestStatus.ERROR, source=missing, target=target,
+                               diffs=[FieldDiff(path="harness.source", target_value=reason, kind="error")])
+        return compare(case, source, target, ordered_rows=bool(case.order_by), masked_columns=MASKED_COLUMNS)
+
     def validate(obj: IRObject, cases: list[TestCase], version: int) -> ValidationResult:
-        outcomes = [judge(case, _guarded("postgres", run_postgres, runner, obj, case, tables, objects), MASKED_COLUMNS)
-                    for case in cases]
+        outcomes = [one(obj, case) for case in cases]
         runner.rollback()
         passed, failed, errors = (sum(o.status is s for o in outcomes)
                                   for s in (TestStatus.PASSED, TestStatus.FAILED, TestStatus.ERROR))
