@@ -7,6 +7,9 @@ just before the page's footer. That is safe to find: render_report escapes every
 so the page has exactly one literal ``<footer>`` (checked; anything else is an error, never a
 silently wrong page). The page's stylesheet (migration_report._CSS) is reused read-only.
 
+The evidence coverage block (M1, 10 Dec) goes right after the page's header, before the tiles, at
+the page's one literal ``</header>`` (the same exactly-once check as the footer).
+
 Every text from the run goes through ``html.escape`` (tests/test_report_xss.py).
 """
 
@@ -16,7 +19,7 @@ from datetime import datetime, timezone
 from html import escape
 
 from app.contracts import CONTRACT_VERSION
-from app.reporting.migration_report import _CSS, render_report
+from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report
 
 _SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
 _STATUS_PILL = {"passed": "ok", "passed_needs_review": "warn", "needs_human": "warn", "not_converted": "", "error": "bad"}
@@ -40,8 +43,26 @@ def readiness_html(readiness) -> str:
     stops = ", ".join(escape(_short(i)) for i in readiness.cannot_proceed) or "none"
     table = (f"<div class='scroll'><table><tr><th>Severity</th><th>Where</th><th>Finding</th></tr>{rows}</table></div>"
              if rows else "<p class='muted'>No findings: nothing in the code needs a decision before converting.</p>")
-    return (f"<section><h2>Readiness</h2><p class='muted'>{len(readiness.can_proceed)} object(s) can proceed; "
-            f"cannot proceed: {stops}.</p>{table}</section>")
+    return (f"<section><h2>Readiness</h2><p class='muted'>{len(readiness.can_proceed)} object(s) can proceed to "
+            f"conversion (nothing in the code stops them); cannot proceed: {stops}. {_open_gates(readiness)}</p>"
+            f"{table}</section>")
+
+
+#: Findings a person must act on before a result is relied on (every severity that is not a blocker:
+#: blockers already stop the object). Validator, 11 Dec: "can proceed" must not read as accepted.
+_GATES = {"requires_decision": "decision required", "review_required": "review required", "warning": "warning"}
+
+
+def _open_gates(readiness) -> str:
+    seen: dict[str, str] = {}
+    for f in readiness.findings:
+        if f.severity.value in _GATES and f.object_id in readiness.can_proceed:
+            seen.setdefault(f.object_id, _GATES[f.severity.value])
+    if not seen:
+        return "No finding needs a person's decision or review."
+    named = ", ".join(f"{escape(_short(i))} ({why})" for i, why in seen.items())
+    return (f"Proceeding is not acceptance: {len(seen)} of them have findings a person must review or accept "
+            f"before their result is relied on: {named}.")
 
 
 def tickets_html(tickets) -> str:
@@ -68,12 +89,42 @@ def tickets_html(tickets) -> str:
     return f"<section><h2>Repair tickets</h2><div style='display:grid;gap:14px'>{''.join(cards)}</div></section>"
 
 
+def coverage_html(run) -> str:
+    """How many deployed objects were tested (M1): run.metrics is the one source of the numbers.
+    Objects that were not deployed are not counted; every deployed object without a test is named."""
+    deployed, validated = run.metrics.deployed, run.metrics.validated
+    untested = [o.object_id for o in run.objects if o.deployed and not o.validated]
+    if deployed == 0:
+        line = "No converted object was deployed, so no behaviour was compared with Oracle."
+    else:
+        line = f"{validated} of {deployed} deployed objects were tested (at least one test, final version)."
+    names = "".join(f"<li><code>{escape(i)}</code></li>" for i in untested)
+    warning = (
+        f"<div class='banner'><b>{len(untested)} deployed object(s) were not tested:</b><ul>{names}</ul>"
+        "They compiled and were deployed to PostgreSQL, but no test compared their behaviour with Oracle. "
+        "Compilation and deployment alone do not establish behavioural equivalence.</div>" if untested else "")
+    return f"<section class='coverage'><h2>Evidence coverage</h2><p>{escape(line)}</p>{warning}</section>"
+
+
+def _untested(o) -> bool:
+    """Deployed, and its final version ran no test (M1): never shown as passed."""
+    return o.deployed and not o.validated and o.status.value in ("passed", "passed_needs_review")
+
+
+def _status_word(o) -> str:
+    if _untested(o):
+        return "deployed, not tested"
+    if o.status.value == "not_converted" and o.blocked_by:
+        return "blocked"
+    return _STATUS_WORD.get(o.status.value, o.status.value)
+
+
 def outcomes_html(run) -> str:
     rows = "".join(
         f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
-        f"<td><span class='pill {_STATUS_PILL.get(o.status.value, '')}'>"
-        f"{escape('blocked' if o.status.value == 'not_converted' and o.blocked_by else _STATUS_WORD.get(o.status.value, o.status.value))}"
-        f"</span></td><td>{escape(o.reason or '')}</td></tr>" for o in run.objects)
+        f"<td><span class='pill {'warn' if _untested(o) else _STATUS_PILL.get(o.status.value, '')}'>"
+        f"{escape(_status_word(o))}</span></td>"
+        f"<td>{escape(NOT_TESTED_REASON if _untested(o) else (o.reason or ''))}</td></tr>" for o in run.objects)
     return (f"<section><h2>Every object</h2><div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
             f"<th>Why</th></tr>{rows}</table></div></section>")
 
@@ -86,7 +137,7 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
     repairs = [o.repair for o in run.objects if o.repair]
     if repairs:
         page = render_report(repairs, descriptions=descriptions, generated_at=generated_at)
-        return _insert_before_footer(page, extra)
+        return _insert_before_footer(_insert_after_header(page, coverage_html(run)), extra)
     when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
     problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
     return (
@@ -97,6 +148,14 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
         f"<p class='muted'>No object was converted in this run.</p></header>"
         f"{'<div class=banner><b>The run did not start:</b><ul>' + problems + '</ul></div>' if problems else ''}"
         f"{extra}<footer>Contract {escape(CONTRACT_VERSION)}.</footer></main></body></html>")
+
+
+def _insert_after_header(page: str, section: str) -> str:
+    """``section`` placed right after a render_report page's header, before its tiles."""
+    if page.count("</header>") != 1:
+        raise ValueError("render_report's page no longer has exactly one </header>; run_report must be updated")
+    at = page.index("</header>") + len("</header>")
+    return page[:at] + section + page[at:]
 
 
 def _insert_before_footer(page: str, sections: str) -> str:
