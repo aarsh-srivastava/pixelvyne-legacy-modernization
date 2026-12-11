@@ -62,6 +62,14 @@ class Finding:
     #: (PR 1, G3). Not part of a finding's identity: one finding per feature and detail.
     line: int | None = field(default=None, compare=False)
     text: str | None = field(default=None, compare=False)
+    #: What the Gemini prompt lists for this finding when it differs from ``detail`` (QA #9b): an
+    #: instruction for the model, never shown to people. Not part of a finding's identity.
+    prompt_detail: str | None = field(default=None, compare=False)
+
+    @property
+    def prompt_text(self) -> str:
+        """The line the Gemini prompt lists ("Constructs without a deterministic rule")."""
+        return self.prompt_detail or self.detail
 
     @property
     def state(self) -> str:
@@ -95,8 +103,8 @@ class FeatureReport:
         return "Unsupported: " + "; ".join(f.detail for f in review)
 
     def add(self, feature: str, handling: Handling, detail: str, line: int | None = None,
-            text: str | None = None) -> None:
-        finding = Finding(feature, handling, detail, line, text)
+            text: str | None = None, prompt_detail: str | None = None) -> None:
+        finding = Finding(feature, handling, detail, line, text, prompt_detail)
         if finding not in self.findings:
             self.findings.append(finding)
 
@@ -427,10 +435,11 @@ _PATTERNS: list[tuple[str, Handling, re.Pattern, str]] = [
      "Oracle system package (UTL_* / DBMS_*)"),
 ]
 
-#: Step 7d: how converted code reproduces ORA-30004. Appended to the CONNECT_BY finding's detail when
-#: SYS_CONNECT_BY_PATH is used, so Gemini sees it among the constructs without a rule; still one finding
-#: with the same code, so routing and Gemini eligibility are unchanged. The function is the platform's
-#: own (compat.py); converted code may call it but never create a function.
+#: Step 7d: how converted code reproduces ORA-30004. When SYS_CONNECT_BY_PATH is used, the CONNECT_BY
+#: finding's prompt line is "<detail>; <hint>", so Gemini sees it among the constructs without a rule
+#: exactly as before; still one finding with the same code, so routing and Gemini eligibility are
+#: unchanged. The function is the platform's own (compat.py); converted code may call it but never
+#: create a function. QA #9b: the hint is for Gemini only; people see CONNECT_BY_PATH_DETAIL.
 _SYS_CONNECT_BY_PATH = re.compile(r"\bSYS_CONNECT_BY_PATH\b", re.I)
 CONNECT_BY_PATH_HINT = (
     "SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE "
@@ -438,6 +447,9 @@ CONNECT_BY_PATH_HINT = (
     "pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function "
     "(it raises SQLSTATE PV001); do not create any function"
 )
+#: What people see for that finding (reasons, tickets, reports): the problem, without model instructions.
+CONNECT_BY_PATH_DETAIL = ("hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a "
+                          "value contains the separator")
 
 _SELECT_INTO = re.compile(r"\bSELECT\b(?:(?!\bFROM\b).)*?\bINTO\b", re.I | re.S)
 _ROWNUM = re.compile(r"\bROWNUM\b", re.I)
@@ -511,7 +523,9 @@ def detect_features(
         match = pattern.search(masked)
         if match:
             if feature == "CONNECT_BY" and _SYS_CONNECT_BY_PATH.search(masked):
-                detail = f"{detail}; {CONNECT_BY_PATH_HINT}"
+                report.add(feature, handling, CONNECT_BY_PATH_DETAIL, *where(match),
+                           prompt_detail=f"{detail}; {CONNECT_BY_PATH_HINT}")
+                continue
             report.add(feature, handling, detail, *where(match))
     select_into = _SELECT_INTO.search(masked)
     if select_into and any(_SELECT_INTO.search(piece) for piece in masked.split(";")):

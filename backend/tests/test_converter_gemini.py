@@ -163,7 +163,8 @@ def test_all_eight_sample_routines_stay_deterministic_with_zero_calls(objects):
 def test_without_llm_the_llm_only_message_is_unchanged(objects):
     result = make(objects, llm=False)[0].convert(objects[ORG])
     assert result.tool is ConversionTool.SQLGLOT and result.model is None and not result.needs_review
-    assert result.compile_error.startswith("No deterministic rule for:") and "step 6" in result.compile_error
+    assert result.compile_error.startswith("No deterministic rule for:")
+    assert result.compile_error.endswith("Needs the Gemini fallback.") and "step 6" not in result.compile_error  # QA #9b
 
 
 # --- T2, T10: an eligible object, success and provenance ---------------------------------

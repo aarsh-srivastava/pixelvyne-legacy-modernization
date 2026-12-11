@@ -16,6 +16,7 @@ answers.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 import uuid
@@ -39,7 +40,7 @@ from app.migration.compat import (
     PATH_SEPARATOR_SQLSTATE,
     compat_report,
 )
-from app.migration.features import CONNECT_BY_PATH_HINT, Handling, detect_features
+from app.migration.features import CONNECT_BY_PATH_DETAIL, CONNECT_BY_PATH_HINT, Handling, detect_features
 from app.migration.llm_fallback import ConversionRequest, build_prompt, eligibility
 from app.migration.postgres_deployer import DeploymentRefused, DeployTarget, plan_deployment
 from app.validation.comparator import compare
@@ -90,6 +91,9 @@ def _error(engine: str, code: str) -> ExecutionResult:
     return ExecutionResult(engine=engine, test_id="t-7d", error=ExecutionError(code=code, message="x"))
 
 
+#: org_chart's first and repair Gemini prompts in the repair-loop test below, before QA #9b (main @ 90238f3).
+FIRST_PROMPT_SHA256 = "95ae22c204a40595219ebe8ab48635172be9ab6feadbe00c68092b0dea8e4483"
+REPAIR_PROMPT_SHA256 = "c78d56f1bbf0707577cb8762033ddb2c339fa0116919bb0182ae567ccc65bac5"
 CASE = TestCase(test_id="t-7d", object_id=ORG_CHART, description="error mapping")
 
 
@@ -130,7 +134,9 @@ def test_the_hint_is_part_of_the_single_connect_by_finding():
     report = detect_features(SAMPLE[ORG_CHART].source_code)
     connect_by = [f for f in report.findings if f.feature == "CONNECT_BY"]
     assert len(connect_by) == 1 and report.features == {"CONNECT_BY"}
-    assert connect_by[0].detail == f"hierarchical query (CONNECT BY); {CONNECT_BY_PATH_HINT}"
+    # QA #9b: people see the plain detail; the Gemini prompt line keeps the hint, exactly as before
+    assert connect_by[0].detail == CONNECT_BY_PATH_DETAIL
+    assert connect_by[0].prompt_text == f"hierarchical query (CONNECT BY); {CONNECT_BY_PATH_HINT}"
     assert "pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ())" in CONNECT_BY_PATH_HINT
     assert "do not create any function" in CONNECT_BY_PATH_HINT
     gate = eligibility(report)
@@ -145,7 +151,7 @@ def test_a_connect_by_without_sys_connect_by_path_gets_no_hint():
 
 def test_the_hint_reaches_the_gemini_prompt_without_touching_llm_fallback():
     org = SAMPLE[ORG_CHART]
-    findings = tuple(f.detail for f in detect_features(org.source_code).by_handling(Handling.LLM))
+    findings = tuple(f.prompt_text for f in detect_features(org.source_code).by_handling(Handling.LLM))  # as the converter
     prompt = build_prompt(ConversionRequest(obj=org, target=VIEW_TARGET, findings=findings))
     assert f"- hierarchical query (CONNECT BY); {CONNECT_BY_PATH_HINT}" in prompt.user
 
@@ -553,4 +559,8 @@ def test_db_the_repair_loop_fixes_def_7c_1_when_the_answer_uses_the_helper():
     assert run.final_validation.passed == len(cases)
     first_prompt, repair_prompt = fake.calls[0][0], fake.calls[1][0]
     assert CONNECT_BY_PATH_HINT in first_prompt and CONNECT_BY_PATH_HINT in repair_prompt
+    # QA #9b moved the hint out of what people see; Gemini's prompts are byte-for-byte as before
+    # (SHA-256 recorded on main @ 90238f3 before the change).
+    assert hashlib.sha256(first_prompt.encode()).hexdigest() == FIRST_PROMPT_SHA256
+    assert hashlib.sha256(repair_prompt.encode()).hexdigest() == REPAIR_PROMPT_SHA256
     assert "Oracle error: ORA-30004" in repair_prompt and DEF_7C_1 in repair_prompt
