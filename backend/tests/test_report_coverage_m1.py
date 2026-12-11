@@ -200,3 +200,49 @@ def test_repaired_objects_count_only_fixes_confirmed_by_tests():
     assert ReportSummary.of([repaired(0)]).repaired_objects == 0
     assert ReportSummary.of([repaired(2)]).repaired_objects == 1
     assert "objects fixed by the repair loop and confirmed by their tests" in render_report([repaired(2)])
+
+
+# ------------------------------------------------------------ evidence-driven wording (Validator, 11 Dec)
+
+def _every_object_rows(html: str) -> dict[str, tuple[str, str]]:
+    import re
+    table = html[html.index("<h2>Every object</h2>"):]
+    return {oid: (status, why) for oid, status, why in re.findall(
+        r"<code>([^<]+)</code></td><td>[^<]*</td><td><span class='pill [a-z]*'>([^<]*)</span></td><td>([^<]*)</td>",
+        table)}
+
+
+def test_an_untested_object_never_reads_as_passed_even_with_a_stale_reason():
+    # ZERO keeps the sample's stored reasons ("All tests pass on attempt 1."), as a run made before
+    # the repair loop's honest no-test reason (L2) would: the report must go by the evidence.
+    assert any(o.reason.startswith("All tests pass") for o in ZERO.objects if o.deployed)
+    html = render_run_report(ZERO)
+    assert "All tests pass" not in html
+    rows = _every_object_rows(html)
+    for object_id in CONVERTED:
+        status, why = rows[object_id]
+        assert status == "deployed, not tested" and why.startswith("No test ran for this object")
+    assert html.count("No test ran for this object: it compiled and was deployed") == 2 * len(CONVERTED)
+
+
+def test_tested_objects_keep_their_pass_wording():
+    html = render_run_report(SAMPLE)
+    rows = _every_object_rows(html)
+    assert "deployed, not tested" not in html
+    assert rows["procedure:legacy.calc_bonus"] == ("passed", "All tests pass on attempt 1.")
+    assert rows["view:legacy.org_chart"][0] == "needs human"
+
+
+def test_mixed_coverage_marks_only_the_untested_rows():
+    rows = _every_object_rows(render_run_report(MIXED))
+    assert {o for o, (status, _) in rows.items() if status == "deployed, not tested"} == MIXED_IDS
+
+
+def test_the_repair_loops_own_no_test_reason_is_also_replaced_by_the_evidence_text():
+    from app.orchestration.repair_loop import NO_TESTS_REASON
+
+    first = next(o for o in ZERO.objects if o.deployed)
+    honest = NO_TESTS_REASON.format(version=1)
+    run = ZERO.model_copy(update={"objects": [first.model_copy(update={"reason": honest}),
+                                              *[o for o in ZERO.objects if o is not first]]})
+    assert _every_object_rows(render_run_report(run))[first.object_id][0] == "deployed, not tested"

@@ -48,6 +48,10 @@ OUTCOME_CLASS = {
 #: compared its behaviour with Oracle, so it is never shown as equivalent or as passing validation.
 NOT_TESTED_TEXT = "Not tested: deployed only"
 NOT_TESTED_CLASS = "warn"
+#: What the report says about such an object, from the evidence rather than the run's stored reason
+#: (a stored reason may predate L2 and claim "All tests pass", 11 Dec Validator review).
+NOT_TESTED_REASON = ("No test ran for this object: it compiled and was deployed, but nothing compared its "
+                     "behaviour with Oracle. Compilation and deployment alone do not establish equivalence.")
 TEST_TEXT = {TestStatus.PASSED: "Same", TestStatus.FAILED: "Different", TestStatus.ERROR: "Not judged"}
 TEST_CLASS = {TestStatus.PASSED: "ok", TestStatus.FAILED: "bad", TestStatus.ERROR: "warn"}
 
@@ -94,6 +98,13 @@ def verdict(run: RepairRun) -> tuple[str, str]:
     if run.outcome is not RepairOutcome.NEEDS_HUMAN and not has_tests(run):
         return NOT_TESTED_TEXT, NOT_TESTED_CLASS
     return OUTCOME_TEXT[run.outcome], OUTCOME_CLASS[run.outcome]
+
+
+def shown_reason(run: RepairRun) -> str:
+    """The reason the report shows: for an untested object, from the evidence (M1)."""
+    if run.outcome is not RepairOutcome.NEEDS_HUMAN and not has_tests(run):
+        return NOT_TESTED_REASON
+    return run.reason
 
 
 def _used_stand_in(run: RepairRun) -> bool:
@@ -251,7 +262,7 @@ def _object_html(run: RepairRun, descriptions: dict[str, str]) -> str:
         f'<section class="obj" id="{escape(_anchor(run))}">'
         f'<div class="obj-h"><h3><code>{escape(run.object_id)}</code></h3>'
         f'<span class="pill {verdict(run)[1]}">{escape(verdict(run)[0])}</span></div>'
-        f'<p class="muted">{escape(run.reason)}</p>{_review_html(run)}'
+        f'<p class="muted">{escape(shown_reason(run))}</p>{_review_html(run)}'
         f"{_attempts_html(run)}{_evidence_html(run, descriptions)}{code}</section>"
     )
 

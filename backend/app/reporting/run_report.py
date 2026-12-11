@@ -19,7 +19,7 @@ from datetime import datetime, timezone
 from html import escape
 
 from app.contracts import CONTRACT_VERSION
-from app.reporting.migration_report import _CSS, render_report
+from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report
 
 _SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
 _STATUS_PILL = {"passed": "ok", "passed_needs_review": "warn", "needs_human": "warn", "not_converted": "", "error": "bad"}
@@ -88,12 +88,25 @@ def coverage_html(run) -> str:
     return f"<section class='coverage'><h2>Evidence coverage</h2><p>{escape(line)}</p>{warning}</section>"
 
 
+def _untested(o) -> bool:
+    """Deployed, and its final version ran no test (M1): never shown as passed."""
+    return o.deployed and not o.validated and o.status.value in ("passed", "passed_needs_review")
+
+
+def _status_word(o) -> str:
+    if _untested(o):
+        return "deployed, not tested"
+    if o.status.value == "not_converted" and o.blocked_by:
+        return "blocked"
+    return _STATUS_WORD.get(o.status.value, o.status.value)
+
+
 def outcomes_html(run) -> str:
     rows = "".join(
         f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
-        f"<td><span class='pill {_STATUS_PILL.get(o.status.value, '')}'>"
-        f"{escape('blocked' if o.status.value == 'not_converted' and o.blocked_by else _STATUS_WORD.get(o.status.value, o.status.value))}"
-        f"</span></td><td>{escape(o.reason or '')}</td></tr>" for o in run.objects)
+        f"<td><span class='pill {'warn' if _untested(o) else _STATUS_PILL.get(o.status.value, '')}'>"
+        f"{escape(_status_word(o))}</span></td>"
+        f"<td>{escape(NOT_TESTED_REASON if _untested(o) else (o.reason or ''))}</td></tr>" for o in run.objects)
     return (f"<section><h2>Every object</h2><div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
             f"<th>Why</th></tr>{rows}</table></div></section>")
 
