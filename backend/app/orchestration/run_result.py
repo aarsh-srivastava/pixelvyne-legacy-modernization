@@ -35,7 +35,7 @@ from app.contracts import (
     status_for_schema,
 )
 from app.contracts.readiness import redact
-from app.migration.features import Handling, analyze_package, column_types, detect_features
+from app.migration.features import Handling, analyze_package, column_types, detect_features, known_names
 
 _ROUTE_BY_HANDLING = {Handling.RULE: Route.RULES, Handling.LLM: Route.GEMINI, Handling.REVIEW: Route.REVIEW}
 #: Why a package is never converted on its own (the converter's D1 decision).
@@ -43,8 +43,15 @@ PACKAGE_REASON = "Not deployed on its own: its members are converted, deployed a
 
 
 def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
-    """Each object's route, classified the way the converter classifies it (features.py)."""
+    """Each object's route, classified the way the converter classifies it (features.py).
+
+    Same context as the converter, readiness and triage: the packages and the uploaded objects'
+    names. Without the names, a call from one uploaded function to another was an "unknown
+    construct", so the route said review while the converter converted it by rules, and a passing
+    object then broke the contract (a review route cannot pass): the whole run failed (H1, 10 Dec).
+    """
     objects = list(objects)
+    names = known_names(objects)
     packages = {
         o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
         for o in objects if o.type == ObjectType.PACKAGE
@@ -58,7 +65,7 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
             routes[obj.object_id] = Route.NONE
         else:
             handling = detect_features(obj.source_code, package=obj.package, packages=packages,
-                                       columns=columns).handling
+                                       names=names, columns=columns).handling
             routes[obj.object_id] = _ROUTE_BY_HANDLING[handling]
     return routes
 

@@ -1,6 +1,7 @@
 """Projects and legacy source upload."""
 
 import uuid
+from collections import Counter
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
 from sqlalchemy import func, select
@@ -69,18 +70,46 @@ def upload_files(
     project = _project_or_404(db, project_id)
     limit = settings.MAX_UPLOAD_MB * 1_048_576
 
+    # MAX_UPLOAD_MB bounds the whole request, not just each file (audit of 10 Dec, M2): what is
+    # read is capped by what is left of the budget, so one request cannot pull more than the limit
+    # into memory, and the unpacked total of all its files is capped too.
     extracted = []
+    received = unpacked = 0
     for upload in files:
-        data = upload.file.read(limit + 1)
+        data = upload.file.read(limit - received + 1)
         if len(data) > limit:
             raise HTTPException(
                 status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
                 f"{upload.filename} is larger than {settings.MAX_UPLOAD_MB} MB",
             )
+        received += len(data)
+        if received > limit:
+            raise HTTPException(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                f"This upload is larger than {settings.MAX_UPLOAD_MB} MB in total. "
+                "Upload the files in smaller batches. Nothing was saved.",
+            )
         try:
-            extracted.extend(extract_files(upload.filename or "", data, limit))
+            files_here = extract_files(upload.filename or "", data, limit)
         except UploadError as exc:
             raise HTTPException(status.HTTP_422_UNPROCESSABLE_ENTITY, str(exc)) from exc
+        unpacked += sum(item.size_bytes for item in files_here)
+        if unpacked > limit:
+            raise HTTPException(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                f"The files in this upload add up to more than {settings.MAX_UPLOAD_MB} MB once unpacked. "
+                "Upload them in smaller batches. Nothing was saved.",
+            )
+        extracted.extend(files_here)
+
+    # Two files of one upload with the same path (a.sql and ./a.sql in a ZIP, or one file chosen
+    # twice) would be saved one over the other, and the first one's objects silently lost.
+    repeated = sorted(path for path, count in Counter(item.path for item in extracted).items() if count > 1)
+    if repeated:
+        raise HTTPException(
+            status.HTTP_422_UNPROCESSABLE_ENTITY,
+            f"These paths appear more than once in this upload: {', '.join(repeated)}. Nothing was saved.",
+        )
 
     existing = {
         f.path: f
