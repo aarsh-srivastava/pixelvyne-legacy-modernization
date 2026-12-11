@@ -24,14 +24,14 @@ Status on 11 Dec 2026. "Done" means merged into `main`; "In review" means a draf
 
 **In review:**
 
-* #33: the report shows how many deployed objects were tested, and never labels an untested object "Equivalent".
-* #34: the worker can run the live engine (`PV_ENGINE=live`) against a non-production copy of Oracle and a prepared target, one live run at a time. A real Oracle run is not approved yet.
+* Evidence coverage: the report shows how many deployed objects were tested, and never labels an untested object "Equivalent".
+* Live engine: the worker can run the live engine (`PV_ENGINE=live`) against a non-production copy of Oracle and a prepared target, one live run at a time. A real Oracle run is not approved yet.
 
 **Next (planned, not built):**
 
 | Milestone | What | Needs |
 | --- | --- | --- |
-| Live check | One opt-in run of the live engine against a non-production Oracle copy | #34 approved; coordinated with the repository owner |
+| Live check | One opt-in run of the live engine against a non-production Oracle copy | The live engine approved; coordinated with the repository owner |
 | M3 | Tables and sequences created from Oracle DDL, data copied, row counts and checksums matched; later, reading directly from a live Oracle database | Design decisions D1–D11; live Oracle for the data copy |
 | Pilot | A first real Oracle system, with live Oracle and Gemini runs | Approval, a pilot system, hosting |
 | Wider corpus | A larger, realistic sample beyond the 7-file system | After M3 |
