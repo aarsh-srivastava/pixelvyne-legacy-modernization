@@ -18,7 +18,7 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
 1. A VM (2 vCPU, 4 GB RAM, 40 GB disk is plenty for the sample) with Docker Engine and the
    compose plugin, and a DNS name pointing at it. Open ports 80 and 443 only.
 2. Clone the repository to `/opt/pixelvyne`, then `cp deploy/env.prod.example deploy/env.prod`
-   and fill in every value. Generate passwords with `openssl rand -base64 24`; the same
+   and fill in every value. Generate passwords with `openssl rand -hex 24`; the same
    password goes in `APP_DB_PASSWORD` and in `APP_DATABASE_URL` (likewise for the target).
    `chmod 600 deploy/env.prod`. It is in `.gitignore`: never commit it.
 3. Start: `docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod up -d --build`
