@@ -44,6 +44,23 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
 
 export const STATUS_ORDER: ObjectStatus[] = ['passed', 'passed_needs_review', 'needs_human', 'not_converted', 'error']
 
+/** QA #8: a run's object counts in the tiles' order, zero counts left out, any status this
+ *  screen does not know yet kept at the end. Items are joined with " · " because one agreed
+ *  label ("passed, needs sign-off") contains a comma. "—" when there is nothing to show. */
+export function summaryText(counts: Record<string, number>): string {
+  const known = STATUS_ORDER.filter((s) => counts[s])
+  const unknown = Object.keys(counts).filter((s) => counts[s] && !(STATUS_ORDER as string[]).includes(s))
+  const items = [...known, ...unknown].map(
+    (s) => `${counts[s]} ${statusLabel({ status: s as ObjectStatus, blocked_by: [] })}`)
+  return items.length ? items.join(' · ') : '—'
+}
+
+/** QA #9a: the planned route, saying so when the Gemini route was planned but Gemini never ran
+ *  (no key, a budget of 0, or the object stopped earlier). The route itself is unchanged. */
+export function routeLabel(o: Pick<ObjectOutcome, 'route' | 'gemini_calls'>): string {
+  return o.route === 'gemini' && !o.gemini_calls?.length ? 'gemini (not called)' : o.route
+}
+
 /** "procedure:legacy.calc_bonus" -> "calc_bonus" (the id stays the key everywhere). */
 export function shortName(objectId: string): string {
   const name = objectId.split(':').slice(1).join(':')

@@ -4,7 +4,7 @@ import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
-import { NOT_TESTED_LABEL, NOT_TESTED_REASON, STATUS_ORDER, deployedWithoutTest, shortName, shownUntested, statusLabel } from '../status'
+import { NOT_TESTED_LABEL, NOT_TESTED_REASON, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownUntested, statusLabel } from '../status'
 import { FINISHED, type MigrationRun, type ObjectOutcome, type Run } from '../types'
 
 export const POLL_MS = 1500
@@ -161,7 +161,7 @@ function ObjectRow({ o, run, open, hasTicket, toggle }: { o: ObjectOutcome; run:
         <td><button className="link" onClick={toggle} aria-expanded={open}>{shortName(o.object_id)}</button>
           <div className="muted small mono">{o.object_id}</div></td>
         <td>{o.type}</td>
-        <td>{o.route}</td>
+        <td>{routeLabel(o)}</td>
         <td>{shownUntested(o) ? <Badge status="deployed_not_tested">{NOT_TESTED_LABEL}</Badge>
           : <Badge status={o.status}>{statusLabel(o)}</Badge>}</td>
         <td className="why">{shownUntested(o) ? NOT_TESTED_REASON : (o.reason ?? '—')}
