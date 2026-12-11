@@ -63,8 +63,10 @@ class OracleDialect:
             import oracledb as driver
         from app.validation.oracle_runner import run_oracle
 
+        connect_seconds, call_ms = oracle_time_limits()
         with driver.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
-                            dsn=env.oracle_dsn) as conn:
+                            dsn=env.oracle_dsn, tcp_connect_timeout=connect_seconds) as conn:
+            conn.call_timeout = call_ms      # one round-trip; a hung call fails its test (never passes)
             def run(obj, case, watch_tables, objects=None):
                 return run_oracle(conn, obj, case, watch_tables, objects)
             yield run
@@ -75,6 +77,16 @@ class OracleDialect:
 
         return categorize("oracle", error)
 
+
+def oracle_time_limits() -> tuple[float, int]:
+    """Oracle time limits of live runs (P0): connecting (s) and each round-trip of a test (ms).
+
+    Settings ORACLE_CONNECT_TIMEOUT_SECONDS (10) and ORACLE_CALL_TIMEOUT_SECONDS (60). Without them a
+    stuck procedure (a loop, a lock wait) held the run until the worker's 900 s hard stop.
+    python-oracledb: ``tcp_connect_timeout`` in seconds, ``Connection.call_timeout`` in milliseconds."""
+    from app.config import settings
+
+    return float(settings.ORACLE_CONNECT_TIMEOUT_SECONDS), int(settings.ORACLE_CALL_TIMEOUT_SECONDS * 1000)
 
 #: The one Oracle dialect the engine uses by default.
 ORACLE = OracleDialect()

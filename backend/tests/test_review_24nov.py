@@ -25,6 +25,13 @@ from tests.test_generic_m2 import (
     CALC_BONUS, CASES, COLUMNS, GET_EMP_GRADE, MONTHLY_PAYROLL, OBJECTS, SAMPLE, SEED_SAMPLE,
 )
 
+
+@pytest.fixture(autouse=True)
+def _oracle_is_a_non_production_copy(monkeypatch):
+    """migrate.py refuses live runs without this confirmation (P0); these tests are not about it."""
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+
+
 FIXTURE = Path(__file__).parent / "fixtures" / "migration_run_sample.json"
 
 

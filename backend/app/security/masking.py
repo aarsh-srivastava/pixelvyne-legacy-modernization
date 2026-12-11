@@ -72,6 +72,11 @@ def configured_secrets() -> list[str]:
     for name in ("APP_DATABASE_URL", "TARGET_DATABASE_URL", "REDIS_URL"):
         if pw := _url_password(str(getattr(settings, name, "") or "")):
             values.append(pw)
+    for name in ("TARGET_DEPLOYER_URL", "TARGET_RUNNER_URL"):     # SecretStr: the live engine's roles (P0)
+        secret = getattr(settings, name, None)
+        raw = secret.get_secret_value() if hasattr(secret, "get_secret_value") else str(secret or "")
+        if pw := _url_password(raw):
+            values.append(pw)
     for name in ("ORACLE_PASSWORD", "GEMINI_API_KEY"):
         if value := str(getattr(settings, name, "") or ""):
             values.append(value)

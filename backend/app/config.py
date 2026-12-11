@@ -3,7 +3,7 @@
 from functools import lru_cache
 from typing import Literal
 
-from pydantic import Field, model_validator
+from pydantic import Field, SecretStr, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 #: Settings whose defaults below are the local development sample's (localhost, sample users and
@@ -35,6 +35,22 @@ class Settings(BaseSettings):
     ORACLE_DSN: str = "localhost:1521/FREEPDB1"
     ORACLE_USER: str = "legacy"
     ORACLE_PASSWORD: str = "legacy"
+
+    # Which engine the worker runs (P0, 10 Dec; orchestration/live_engine.py). Unset: "demo" with
+    # PV_ENV=development; anywhere else a run is refused until it is set (no silent default).
+    #   demo  the sample on a throwaway target with Oracle's recorded answers (development only)
+    #   live  the real pipeline: live Oracle and the prepared target, as scripts/migrate.py
+    PV_ENGINE: Literal["demo", "live"] | None = None
+    # The live engine's two restricted roles on the prepared target (setup_target_roles.py). No
+    # defaults: a live run is refused until both are set. Secret: they hold the roles' passwords.
+    TARGET_DEPLOYER_URL: SecretStr | None = None
+    TARGET_RUNNER_URL: SecretStr | None = None
+    # Live runs execute the Oracle originals during tests, so they are allowed only against a
+    # non-production copy of Oracle. The operator confirms ORACLE_DSN is such a copy by setting this.
+    PV_ORACLE_NON_PRODUCTION: bool = False
+    # Oracle time limits of live runs (oracle_dialect): connecting, and each round-trip of a test.
+    ORACLE_CONNECT_TIMEOUT_SECONDS: float = Field(default=10, gt=0)
+    ORACLE_CALL_TIMEOUT_SECONDS: float = Field(default=60, gt=0)
 
     # Celery + cache
     REDIS_URL: str = "redis://localhost:6379/0"

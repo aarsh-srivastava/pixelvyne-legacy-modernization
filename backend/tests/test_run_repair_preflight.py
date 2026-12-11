@@ -262,7 +262,7 @@ def test_db_the_preflight_leaves_no_transaction_open(target):
 class _NoOracle:
     @staticmethod
     def connect(**kwargs):
-        return contextlib.nullcontext(object())
+        return contextlib.nullcontext(types.SimpleNamespace())     # takes call_timeout like a connection
 
 
 @pytest.fixture

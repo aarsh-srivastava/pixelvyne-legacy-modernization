@@ -71,6 +71,18 @@ def _unproven_reason(fix: Any) -> str:
     return NO_TESTS if validation is not None and not validation.tests else UNPROVEN
 
 
+#: Fix checks on a live run (P0, Aarsh's decision 3a of 10 Dec). The demo checks a fix by replaying
+#: the whole run on a throwaway target; live, that would re-run every test on Oracle and overwrite the
+#: shared target. Refused until it has its own design.
+LIVE_FIX_REFUSED = ("Fix checks are not available yet for runs against live Oracle: checking a fix would re-run "
+                    "the whole migration on Oracle and on the shared target database. Until that has its own "
+                    "design, review this fix by hand.")
+
+
+def is_live(run: Any) -> bool:
+    return bool(run is not None and run.result and run.result.get("oracle_answers") == "live")
+
+
 class FixNotAccepted(ValueError):
     """The fix cannot be queued (the API answers with ``status`` and the message)."""
 
@@ -86,6 +98,8 @@ def submit_fix(db: Session, run_id: uuid.UUID, object_id: str, code: str,
         raise FixNotAccepted(404, "Run not found")
     if run.status != "completed" or not run.result:
         raise FixNotAccepted(409, f"Fixes are checked against a completed run; this one is {run.status}.")
+    if is_live(run):
+        raise FixNotAccepted(409, LIVE_FIX_REFUSED)
     ticket = next((t for t in run.result.get("tickets", []) if t.get("object_id") == object_id), None)
     if ticket is None:
         raise FixNotAccepted(404, f"This run has no ticket for {object_id}.")
@@ -168,6 +182,9 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
         if fix.job_id:
             update_job(fix.job_id, status="running", stage="checking the fix", progress=10)
         run = db.get(MigrationRunRecord, fix.run_id)
+        if is_live(run):     # queued before the refusal existed, or another way in: never replayed live
+            _finish(db, fix, [F.status == "running", F.lease == lease], status="failed", error=LIVE_FIX_REFUSED)
+            return fix.status
         sources = [SourceFile.of(i["path"], i["content"]) for i in run.inputs]
         outcome: dict[str, Any]
         with leases.Heartbeat(F, fix.id, lease, SessionLocal):

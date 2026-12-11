@@ -6,6 +6,7 @@ nothing here needs Oracle or PostgreSQL.
 
 from __future__ import annotations
 
+import contextlib
 import importlib.util
 import json
 import shutil
@@ -27,6 +28,9 @@ def _load():
     spec = importlib.util.spec_from_file_location("migrate_cli", ROOT / "scripts" / "migrate.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
+    # These tests' URLs reach no server, so the live-run lock is stubbed here. The real lock, CLI and
+    # worker together, is tested on PostgreSQL in test_live_engine_worker.py.
+    module.live_target_lock = lambda env: contextlib.nullcontext()
     return module
 
 
@@ -40,6 +44,7 @@ def cli(monkeypatch):
     monkeypatch.setattr(module, "PreparedTargetSchema", FakeSchemaMigrator)
     for name, value in SECRETS.items():
         monkeypatch.setenv(name, value)
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
     module.stages = stages
     return module
 
@@ -115,6 +120,7 @@ def test_connections_default_to_localhost_like_run_repair_not_to_the_docker_name
     module = _load()
     for name in module.HOST_DEFAULTS:
         monkeypatch.delenv(name, raising=False)
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
     monkeypatch.setattr(module.settings, "ORACLE_DSN", "oracle:1521/FREEPDB1")
     env = module.environment(gemini=False)
     assert env.oracle_dsn == "localhost:1521/FREEPDB1" and env.oracle_user == "legacy"
@@ -132,3 +138,35 @@ def test_a_budget_without_gemini_is_refused_before_anything_runs(cli, tmp_path, 
                      "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
     assert "with gemini on, state a request budget of at least 1" in capsys.readouterr().out
     assert cli.stages.converted == []
+
+
+# ---------------------------------------------------------------- P0: the worker's safeguards (11 Dec)
+
+@pytest.mark.parametrize("value", [None, "", "false", "0", "no", "maybe"])
+def test_a_live_run_needs_the_non_production_confirmation(cli, tmp_path, capsys, monkeypatch, value):
+    if value is None:
+        monkeypatch.delenv("PV_ORACLE_NON_PRODUCTION", raising=False)
+    else:
+        monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", value)
+    assert cli.main([str(folder(tmp_path, *SAMPLE)), "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
+    out = capsys.readouterr().out
+    assert "non-production copy of Oracle" in out and "Nothing was run." in out
+    assert cli.stages.llm == "not opened" and not (tmp_path / "out").exists()
+
+
+@pytest.mark.parametrize("value", ["true", "TRUE", "1", "yes", "on"])
+def test_the_confirmation_reads_like_the_worker_setting(cli, tmp_path, monkeypatch, value):
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", value)
+    assert cli.environment(gemini=False).oracle_dsn
+
+
+def test_a_target_in_use_by_another_live_run_is_not_run(cli, tmp_path, capsys, monkeypatch):
+    from app.orchestration.live_engine import BUSY, LiveRunRefused
+
+    @contextlib.contextmanager
+    def busy(env):
+        raise LiveRunRefused(BUSY)
+        yield
+    monkeypatch.setattr(cli, "live_target_lock", busy)
+    assert cli.main([str(folder(tmp_path, *SAMPLE)), "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
+    assert BUSY in capsys.readouterr().out and cli.stages.llm == "not opened"
