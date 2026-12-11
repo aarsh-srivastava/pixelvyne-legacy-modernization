@@ -121,3 +121,43 @@ def test_the_gate_uses_the_workers_rule(monkeypatch):
     dev_only.require_non_production("x.py")
     assert seen == ["anything"]
     assert "operator's confirmation, not a check of the database's identity" in dev_only.require_non_production.__doc__
+
+
+# ------------------------------------------------------------ run_edge_cases modes (Validator, 11 Dec)
+
+class ReachedPostgres(Exception):
+    """The script went past the Oracle gate to its PostgreSQL connection."""
+
+
+def test_run_edge_cases_replay_needs_no_confirmation_and_never_touches_oracle(oracle, monkeypatch, capsys):
+    """--replay compares PostgreSQL with the recorded corpus only: not gated, and no Oracle connection."""
+    import psycopg
+
+    monkeypatch.delenv("PV_ORACLE_NON_PRODUCTION", raising=False)
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: (_ for _ in ()).throw(ReachedPostgres()))
+    module = _load("run_edge_cases")
+    with pytest.raises(ReachedPostgres):
+        module.main(["--replay"])
+    assert oracle == [] and "runs code on Oracle" not in capsys.readouterr().out
+
+
+@pytest.mark.parametrize("value", [None, "false"])
+def test_run_edge_cases_record_is_refused_before_oracle(value, oracle, monkeypatch, capsys):
+    """--record runs every generated case on Oracle and writes the corpus: gated like the default mode."""
+    if value is None:
+        monkeypatch.delenv("PV_ORACLE_NON_PRODUCTION", raising=False)
+    else:
+        monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", value)
+    module = _load("run_edge_cases")
+    with pytest.raises(SystemExit) as stop:
+        module.main(["--record"])
+    assert stop.value.code == 2 and oracle == []
+    assert "run_edge_cases.py runs code on Oracle" in capsys.readouterr().out
+
+
+def test_run_edge_cases_record_with_the_confirmation_goes_on_to_oracle(oracle, monkeypatch):
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+    module = _load("run_edge_cases")
+    with pytest.raises(ReachedOracle):
+        module.main(["--record"])
+    assert oracle
