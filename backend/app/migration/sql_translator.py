@@ -291,7 +291,17 @@ def _rewrite(node: exp.Expression, ctx: _Context, problems: list[str]) -> exp.Ex
         return _pg(_SYSDATE_SQL)
 
     if isinstance(node, exp.Column) and node.name.upper() in ("NEXTVAL", "CURRVAL") and node.table:
-        sequence = node.table.lower()
+        # Oracle allows [schema.]sequence.NEXTVAL/CURRVAL. Preserve the schema
+        # qualifier and quoted identifier case in PostgreSQL's sequence name.
+        def _sequence_identifier(identifier: exp.Identifier) -> str:
+            value = identifier.this if identifier.args.get("quoted") else identifier.this.lower()
+            return f'"{value.replace(chr(34), chr(34) * 2)}"' if identifier.args.get("quoted") else value
+
+        sequence_parts = []
+        if node.args.get("db") is not None:
+            sequence_parts.append(_sequence_identifier(node.args["db"]))
+        sequence_parts.append(_sequence_identifier(node.args["table"]))
+        sequence = ".".join(sequence_parts)
         return exp.Anonymous(this=node.name.upper(), expressions=[exp.Literal.string(sequence)])
 
     if isinstance(node, exp.Column):
