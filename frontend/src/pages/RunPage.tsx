@@ -4,7 +4,7 @@ import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
-import { STATUS_ORDER, shortName, statusLabel } from '../status'
+import { STATUS_ORDER, routeLabel, shortName, statusLabel } from '../status'
 import { FINISHED, type MigrationRun, type ObjectOutcome, type Run } from '../types'
 
 export const POLL_MS = 1500
@@ -140,7 +140,7 @@ function ObjectRow({ o, run, open, hasTicket, toggle }: { o: ObjectOutcome; run:
         <td><button className="link" onClick={toggle} aria-expanded={open}>{shortName(o.object_id)}</button>
           <div className="muted small mono">{o.object_id}</div></td>
         <td>{o.type}</td>
-        <td>{o.route}</td>
+        <td>{routeLabel(o)}</td>
         <td><Badge status={o.status}>{statusLabel(o)}</Badge></td>
         <td className="why">{o.reason ?? '—'}
           {hasTicket ? <div><a href={href.ticket(run.id, o.object_id)}>Open ticket</a></div> : null}

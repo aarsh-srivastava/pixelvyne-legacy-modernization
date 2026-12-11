@@ -80,6 +80,7 @@ export interface ObjectOutcome {
   reason: string | null
   category: string | null
   blocked_by: string[]
+  gemini_calls?: { attempt: number }[]     // in every run's JSON; optional so older runs still type-check
   repair: {
     attempts: { version: number; tool: string; compiled_ok: boolean; failing_tests: string[] }[]
     final_conversion: { version: number; tool: string; target_code: string; compiled_ok: boolean } | null

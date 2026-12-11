@@ -4,8 +4,8 @@ import { Badge, Empty, ErrorBox, ReadOnly } from '../components/ui'
 import { useCanWrite } from '../session'
 import { bytes, when } from '../format'
 import { go, href } from '../router'
-import { statusLabel } from '../status'
-import type { ObjectStatus, Project, RunSummary, SourceFileInfo } from '../types'
+import { summaryText } from '../status'
+import type { Project, RunSummary, SourceFileInfo } from '../types'
 
 export function ProjectPage({ projectId }: { projectId: string }) {
   const canWrite = useCanWrite()
@@ -124,8 +124,7 @@ export function ProjectPage({ projectId }: { projectId: string }) {
               <tr key={r.id}>
                 <td>{when(r.created_at)}</td>
                 <td><Badge status={r.status} /></td>
-                <td>{r.summary ? Object.entries(r.summary.objects).filter(([, n]) => n)
-                  .map(([k, n]) => `${n} ${statusLabel({ status: k as ObjectStatus, blocked_by: [] })}`).join(', ') : (r.error ?? '—')}</td>
+                <td>{r.summary ? summaryText(r.summary.objects) : (r.error ?? '—')}</td>
                 <td>{r.summary ? r.summary.tickets : '—'}</td>
                 <td><a href={href.run(r.id)}>Open</a></td>
               </tr>
