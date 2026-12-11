@@ -21,10 +21,16 @@ Rules on top of SQLGlot (Stage 1 design, section 5 and decisions D2/D3):
 * R10 ``SYSDATE``: ``CAST(DATE_TRUNC('second', STATEMENT_TIMESTAMP()) AS TIMESTAMP(0))``
       (D2). Truncate, then cast: a plain cast to ``TIMESTAMP(0)`` would round up.
 * R13 Package constants and inlinable variables are replaced by their literal.
+* R14 One shape of hierarchical query (Option A, 8 Dec 2026): one table, ``START WITH``,
+      ``CONNECT BY PRIOR a = b``, optional ``LEVEL`` and one optional
+      ``SYS_CONNECT_BY_PATH(column, 'literal')``. It becomes a recursive CTE that keeps Oracle's
+      two refusals: ORA-30004 (separator in a value, via ``pv_compat.connect_by_path_checked``,
+      SQLSTATE PV001, step 7d) and ORA-01436 (a loop in the data, via the ``CYCLE`` clause and
+      ``pv_compat.connect_by_no_cycle``, SQLSTATE PV002, D2 option a). See ``_r14``.
 
 Everything SQLGlot can't render safely is reported, never emitted as if it worked:
 ``(+)`` outer joins (SQLGlot would silently drop the ``(+)`` and turn the outer
-join into an inner join), ``CONNECT BY``, database links, ``TO_DATE``, functions
+join into an inner join), ``CONNECT BY`` outside the R14 shape, database links, ``TO_DATE``, functions
 with no PostgreSQL rule, and any Oracle-only name left in the output.
 
 Context the caller (the converter) supplies, all optional:
@@ -362,6 +368,274 @@ def _apply_rules(tree: exp.Expression, ctx: _Context, problems: list[str]) -> ex
     return tree
 
 
+# --- R14: one shape of CONNECT BY -> recursive CTE (Option A) -------------------------
+
+#: Oracle's own names for the two platform helpers' errors (compat.py installs both).
+R14_PATH_CHECK = "pv_compat.connect_by_path_checked"
+R14_CYCLE_CHECK = "pv_compat.connect_by_no_cycle"
+
+# Select arguments R14 understands; any other one that is set (WHERE, a join, GROUP BY,
+# ORDER [SIBLINGS] BY, DISTINCT, ...) keeps the query outside R14.
+_R14_ARGS = {"expressions", "from_", "connect", "kind"}
+_R14_VIEW = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NO)?FORCE\s+)?(?:EDITIONABLE\s+)?VIEW\s+"
+    r"(?:[A-Za-z_][\w$#]*\s*\.\s*)?[A-Za-z_][\w$#]*\s*(?:\([^)]*\))?\s+AS\s+(.*?)[\s;/]*$",
+    re.I | re.S,
+)
+
+
+@dataclass(frozen=True)
+class _R14Shape:
+    table: str                              # as written, lower case (schema.table or table)
+    parent_key: str                         # PRIOR side: the parent row's column
+    child_key: str                          # the child row's column that points at the parent
+    start: exp.Expression                   # START WITH condition, columns unqualified
+    outputs: tuple[tuple[str, str, str | None], ...]   # (kind, column, alias); kind: column|level|path
+    path_column: str | None
+    separator: str | None
+
+
+#: A name R14 may write unquoted in PostgreSQL. Oracle also allows # in names, which PostgreSQL does not;
+#: and pv_ is R14's own prefix for the CTE's helper columns (pv_depth, pv_path, ...). Any other name keeps
+#: the query outside R14, so it is reported as before instead of producing SQL that cannot deploy.
+_R14_NAME = re.compile(r"^[a-z_][a-z0-9_$]*$")
+
+
+#: PostgreSQL 16's reserved key words (pg_get_keywords() categories R and T): unquoted, none of them can
+#: name a table or column, so R14 leaves the query outside its shape (cross-check of PR #20; a sweep of
+#: all 471 key words in every R14 name position found exactly these refused). A database test compares
+#: this list with the server's own, so a PostgreSQL upgrade that changes it fails loudly.
+POSTGRES_RESERVED = frozenset({
+    "all", "analyse", "analyze", "and", "any", "array", "as", "asc", "asymmetric", "authorization",
+    "binary", "both", "case", "cast", "check", "collate", "collation", "column", "concurrently",
+    "constraint", "create", "cross", "current_catalog", "current_date", "current_role",
+    "current_schema", "current_time", "current_timestamp", "current_user", "default", "deferrable",
+    "desc", "distinct", "do", "else", "end", "except", "false", "fetch", "for", "foreign", "freeze",
+    "from", "full", "grant", "group", "having", "ilike", "in", "initially", "inner", "intersect",
+    "into", "is", "isnull", "join", "lateral", "leading", "left", "like", "limit", "localtime",
+    "localtimestamp", "natural", "not", "notnull", "null", "offset", "on", "only", "or", "order",
+    "outer", "overlaps", "placing", "primary", "references", "returning", "right", "select",
+    "session_user", "similar", "some", "symmetric", "system_user", "table", "tablesample", "then",
+    "to", "trailing", "true", "union", "unique", "user", "using", "variadic", "verbose", "when",
+    "where", "window", "with",
+})
+
+
+def _r14_name_ok(name: str) -> bool:
+    """A name R14 can write unquoted: PostgreSQL-safe characters, not reserved, not R14's own pv_ prefix,
+    and not an Oracle-only name the translator's final check refuses (PRIOR, DUAL, SYSDATE, ...), so that
+    connect_by_rule_applies() and translate_sql() always agree."""
+    return (bool(_R14_NAME.match(name)) and not name.startswith("pv_") and name not in POSTGRES_RESERVED
+            and not _ORACLE_LEFTOVERS.search(name))
+
+
+#: Oracle pseudo-columns and value keywords that SQLGlot parses as plain column names. None of them
+#: is a column of the table, so R14 refuses them wherever it expects one.
+_R14_PSEUDO = frozenset({
+    "LEVEL", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE", "ROWNUM", "ROWID", "ORA_ROWSCN", "SYSDATE",
+    "SYSTIMESTAMP", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP", "USER", "UID", "NULL",
+})
+
+
+def _r14_column(node: exp.Expression, names: set[str]) -> str | None:
+    """A plain, unquoted column of the one table (optionally qualified by its name or alias)."""
+    if not isinstance(node, exp.Column) or node.args.get("db") or node.args.get("catalog"):
+        return None
+    ident = node.this
+    if not isinstance(ident, exp.Identifier) or ident.quoted or ident.name.upper() in _R14_PSEUDO:
+        return None
+    if node.table and node.table.lower() not in names:
+        return None
+    return ident.name.lower() if _r14_name_ok(ident.name.lower()) else None
+
+
+def _r14_shape(tree: exp.Expression) -> tuple[_R14Shape | None, str]:
+    """The R14 shape of a parsed Oracle query, or None and the reason it is outside R14."""
+    if not isinstance(tree, exp.Select):
+        return None, "not a plain SELECT"
+    extra = sorted(k for k, v in tree.args.items() if v and k not in _R14_ARGS)
+    if extra:
+        return None, f"{', '.join(extra)} beside CONNECT BY"
+    connect = tree.args["connect"]
+    if connect.args.get("nocycle"):
+        return None, "NOCYCLE"
+    if connect.args.get("start") is None:
+        return None, "no START WITH"
+    source = tree.args["from_"].this if tree.args.get("from_") else None
+    if not isinstance(source, exp.Table) or source.args.get("joins") or "@" in source.sql(dialect="oracle"):
+        return None, "not exactly one table"
+    if any(isinstance(part, exp.Identifier) and part.quoted for part in source.parts):
+        return None, "quoted table name"
+    if not all(_r14_name_ok(part.name.lower()) for part in source.parts) or (
+            source.alias and not _r14_name_ok(source.alias.lower())):
+        return None, "a table name or alias PostgreSQL cannot take unquoted"
+    table = ".".join(part.name for part in source.parts).lower()
+    names = {source.name.lower(), *( [source.alias.lower()] if source.alias else [] )}
+
+    cond = connect.args["connect"]
+    if not isinstance(cond, exp.EQ):
+        return None, "the CONNECT BY condition is not one PRIOR a = b"
+    prior, other = (cond.this, cond.expression) if isinstance(cond.this, exp.Prior) else (cond.expression, cond.this)
+    if not isinstance(prior, exp.Prior) or isinstance(other, exp.Prior):
+        return None, "the CONNECT BY condition is not one PRIOR a = b"
+    parent_key, child_key = _r14_column(prior.this, names), _r14_column(other, names)
+    if parent_key is None or child_key is None:
+        return None, "PRIOR a = b must compare two plain columns of the table"
+
+    start = connect.args["start"].copy()
+    for node in start.walk():
+        if isinstance(node, (exp.Prior, exp.Subquery, exp.Select, exp.Connect)):
+            return None, "START WITH uses PRIOR or a subquery"
+        if isinstance(node, exp.Column):
+            if node.name.upper() in ("LEVEL", "ROWNUM", "CONNECT_BY_ISLEAF", "CONNECT_BY_ISCYCLE"):
+                return None, f"START WITH uses {node.name.upper()}"
+            if node.name.upper() in _R14_PSEUDO:
+                continue   # SYSDATE, USER ...: values, translated by the SQL rules below
+            if _r14_column(node, names) is None:
+                return None, "START WITH uses a column of another table"
+            node.set("table", None)
+        if isinstance(node, exp.Anonymous) and node.name.upper().startswith(("SYS_CONNECT_BY", "CONNECT_BY")):
+            return None, "START WITH uses a hierarchical function"
+
+    outputs: list[tuple[str, str, str | None]] = []
+    path_column = separator = None
+    for item in tree.expressions:
+        alias = item.alias.lower() if isinstance(item, exp.Alias) else None
+        if isinstance(item, exp.Alias) and (not isinstance(item.args.get("alias"), exp.Identifier)
+                                            or item.args["alias"].quoted):
+            return None, "quoted column alias"
+        if alias is not None and not _r14_name_ok(alias):
+            return None, "a column alias PostgreSQL cannot take unquoted"
+        node = item.this if isinstance(item, exp.Alias) else item
+        if isinstance(node, exp.Column) and node.name.upper() == "LEVEL" and not node.table:
+            if alias is None:
+                return None, "LEVEL needs a column alias"
+            outputs.append(("level", "level", alias))
+            continue
+        if isinstance(node, exp.Anonymous) and node.name.upper() == "SYS_CONNECT_BY_PATH":
+            if path_column is not None:
+                return None, "more than one SYS_CONNECT_BY_PATH"
+            if alias is None:
+                return None, "SYS_CONNECT_BY_PATH needs a column alias"
+            args = node.expressions
+            column = _r14_column(args[0], names) if len(args) == 2 else None
+            sep = args[1] if len(args) == 2 else None
+            if column is None or not isinstance(sep, exp.Literal) or not sep.is_string or sep.this == "":
+                return None, "SYS_CONNECT_BY_PATH needs a plain column and a non-empty literal separator"
+            path_column, separator = column, sep.this
+            outputs.append(("path", column, alias))
+            continue
+        column = _r14_column(node, names)
+        if column is None:
+            return None, "a select-list item is not a plain column, LEVEL or SYS_CONNECT_BY_PATH"
+        outputs.append(("column", column, alias))
+    output_names = [alias or column for _kind, column, alias in outputs]
+    if len(set(output_names)) != len(output_names):
+        return None, "two output columns with the same name"
+    return _R14Shape(table, parent_key, child_key, start, tuple(outputs), path_column, separator), ""
+
+
+def _r14(tree: exp.Expression, ctx: _Context) -> tuple[str | None, list[str]]:
+    """R14: the recursive CTE for a query in the R14 shape; (None, []) for any other query.
+
+    Oracle behaviour kept (H3, 16 Nov; D2 option a, 8 Dec):
+
+    * ``LEVEL`` counts from 1 at the START WITH rows; the path starts with the separator.
+    * A value holding the separator makes any query that returns the path fail with ORA-30004,
+      for the whole hierarchy: the window ``bool_or(has_sep) OVER ()`` sees every row before an
+      outer filter, and ``connect_by_path_checked`` raises PV001. A query that does not return the
+      path does not evaluate the (STABLE) helper, so it succeeds, as in Oracle (decision H3-1).
+    * A loop reached from the START WITH rows makes every query of the view fail with ORA-01436:
+      the ``CYCLE`` clause stops the recursion and marks the row that closes the loop, the window
+      ``bool_or(is_cycle) OVER ()`` sees the whole hierarchy, and the outer WHERE (never pruned)
+      calls ``connect_by_no_cycle``, which raises PV002. A loop not reachable from the START WITH
+      rows is never visited, in Oracle or here, so it raises nothing.
+    * A NULL value adds the separator alone to the path (Oracle treats NULL as '').
+
+    Unverified, so not claimed (review of PR #20): a CHAR(n) path column. PostgreSQL drops a char(n)
+    value's trailing blanks when it becomes text; Oracle is believed to keep them in SYS_CONNECT_BY_PATH,
+    which has not been recorded. R14 has no CHAR type information to refuse such a column, so the path of
+    a CHAR(n) column may differ from Oracle's. M2 must not route views to R14 until this is resolved or
+    accepted by Aarsh. VARCHAR2 columns (the sample's org_chart) are not affected.
+    """
+    if not tree.find(exp.Connect):
+        return None, []
+    shape, _reason = _r14_shape(tree)
+    if shape is None:
+        return None, []
+    if shape.path_column and shape.path_column in (ctx.date_names | ctx.number_names):
+        return None, [f"SYS_CONNECT_BY_PATH over {shape.path_column}, a date or number: Oracle's implicit "
+                      "TO_CHAR format has no rule (R14 covers text columns)."]
+
+    start = translate_sql(
+        f"SELECT 1 FROM {shape.table} WHERE {shape.start.sql(dialect='oracle')}",
+        date_names=ctx.date_names, number_names=ctx.number_names, known_functions=ctx.known_functions,
+        function_renames=ctx.function_renames, constants=ctx.constants,
+    )
+    if not start.successful:
+        return None, [f"R14: START WITH condition: {problem}" for problem in start.unsupported_features]
+    try:
+        start_sql = _pg(start.target_sql).args["where"].this.sql(dialect="postgres")
+    except sqlglot.errors.ParseError:   # never crash the translator: outside R14, reported as before
+        return None, []
+
+    carried = []
+    for _kind, column, _alias in shape.outputs:
+        if _kind == "column" and column not in carried:
+            carried.append(column)
+    for column in (shape.parent_key, shape.child_key, shape.path_column):
+        if column and column not in carried:
+            carried.append(column)
+
+    base = [*carried, "1 AS pv_depth"]
+    step = [*(f"pv_c.{c}" for c in carried), "pv_p.pv_depth + 1"]
+    checked = [*carried, "pv_depth"]
+    if shape.path_column:
+        sep = "'" + shape.separator.replace("'", "''") + "'"
+        value = f"COALESCE(CAST({{t}}{shape.path_column} AS TEXT), '')"
+        has_sep = f"COALESCE(STRPOS(CAST({{t}}{shape.path_column} AS TEXT), {sep}) > 0, FALSE)"
+        base += [f"CAST({sep} || {value.format(t='')} AS TEXT) AS pv_path", f"{has_sep.format(t='')} AS pv_has_sep"]
+        step += [f"pv_p.pv_path || {sep} || {value.format(t='pv_c.')}", has_sep.format(t="pv_c.")]
+        checked += ["pv_path", "pv_has_sep"]
+
+    outputs = []
+    for kind, column, alias in shape.outputs:
+        if kind == "level":
+            outputs.append(f"pv_depth AS {alias}")
+        elif kind == "path":
+            outputs.append(f"{R14_PATH_CHECK}(pv_path, BOOL_OR(pv_has_sep) OVER ()) AS {alias}")
+        else:
+            outputs.append(f"{column} AS {alias}" if alias and alias != column else column)
+
+    sql = (
+        f"WITH RECURSIVE pv_tree AS (SELECT {', '.join(base)} FROM {shape.table} WHERE {start_sql} "
+        f"UNION ALL SELECT {', '.join(step)} FROM {shape.table} AS pv_c "
+        f"JOIN pv_tree AS pv_p ON pv_c.{shape.child_key} = pv_p.{shape.parent_key}) "
+        f"CYCLE {shape.parent_key} SET pv_is_cycle USING pv_cycle_path, "
+        f"pv_checked AS (SELECT {', '.join(checked)}, pv_is_cycle, BOOL_OR(pv_is_cycle) OVER () AS pv_any_cycle "
+        f"FROM pv_tree) "
+        f"SELECT {', '.join(outputs)} FROM pv_checked "
+        f"WHERE {R14_CYCLE_CHECK}(pv_any_cycle) AND NOT pv_is_cycle"
+    )
+    return sql, []
+
+
+def connect_by_rule_applies(view_source: str) -> bool:
+    """Whether a CREATE VIEW's query is in the R14 shape (feature detection routes it to the rules).
+
+    Syntax only: the translator can still refuse it for a type reason (a date or number path
+    column), which then shows as a translator gap, like TRUNC of an unknown type.
+    """
+    match = _R14_VIEW.match(view_source or "")
+    if not match:
+        return False
+    try:
+        tree = sqlglot.parse_one(match.group(1), read="oracle", error_level=sqlglot.ErrorLevel.RAISE)
+    except sqlglot.errors.ParseError:
+        return False
+    return tree is not None and tree.find(exp.Connect) is not None and _r14_shape(tree)[0] is not None
+
+
 def _leftovers(target_sql: str) -> list[str]:
     masked = re.sub(r"'(?:[^']|'')*'", "''", target_sql)
     names = sorted({(m.group(1) or m.group(2) or "CONNECT BY").upper() for m in _ORACLE_LEFTOVERS.finditer(masked)})
@@ -419,6 +693,17 @@ def translate_sql(
         )
 
     tree = statements[0]
+
+    # R14 replaces the whole query; outside its shape CONNECT BY is reported by _check as before.
+    r14_sql, r14_problems = _r14(tree, ctx)
+    if r14_sql is not None or r14_problems:
+        if r14_problems:
+            return TranslationResult(source_sql=source_sql, target_sql="", unsupported_features=r14_problems,
+                                     warnings=["Generated SQL is provisional and must not be deployed until "
+                                               "unsupported features are resolved."])
+        return TranslationResult(source_sql=source_sql, target_sql=r14_sql,
+                                 unsupported_features=_leftovers(r14_sql))
+
     unsupported.extend(_check(tree, ctx))
 
     # Rules first, then top-N: the LIMIT it adds is already PostgreSQL and must not be rewritten.
