@@ -61,7 +61,7 @@ class ReportSummary:
     tests_total: int
     tests_same: int
     repairs: int                  # attempts after the first, across all objects
-    repaired_objects: int         # equivalent only after at least one repair
+    repaired_objects: int         # passed only after at least one repair, confirmed by its tests (M1)
     stand_in_converter: bool
     untested: int = 0             # ended without a test: neither equivalent nor passing validation (M1)
 
@@ -77,7 +77,8 @@ class ReportSummary:
             tests_total=len(final_tests),
             tests_same=sum(t.status == TestStatus.PASSED for t in final_tests),
             repairs=sum(max(len(r.attempts) - 1, 0) for r in runs),
-            repaired_objects=sum(r.outcome != RepairOutcome.NEEDS_HUMAN and len(r.attempts) > 1 for r in runs),
+            repaired_objects=sum(r.outcome != RepairOutcome.NEEDS_HUMAN and len(r.attempts) > 1 and has_tests(r)
+                                 for r in runs),
             stand_in_converter=any(_used_stand_in(r) for r in runs),
             untested=sum(r.outcome != RepairOutcome.NEEDS_HUMAN and not has_tests(r) for r in runs),
         )
@@ -147,9 +148,10 @@ def _summary_html(s: ReportSummary) -> str:
     passing_note = "; ".join(notes) or ("all tests match Oracle" if s.tests_total else "no test ran")
     tiles = [
         ("Objects passing validation", f"{s.equivalent + s.needs_review} / {s.objects}", passing_note),
-        ("Tests matching Oracle", f"{s.tests_same} / {s.tests_total}",
-         "in the final version of each object" if s.tests_total else "no test ran"),
-        ("Automatic repairs", str(s.repairs), f"{s.repaired_objects} objects fixed by the repair loop"),
+        ("Tests matching Oracle", f"{s.tests_same} / {s.tests_total}", "in the final version of each object")
+        if s.tests_total else ("Tests matching Oracle", "Not run", "No tests executed"),
+        ("Automatic repairs", str(s.repairs),
+         f"{s.repaired_objects} objects fixed by the repair loop and confirmed by their tests"),
         ("Needs a human", str(s.needs_human), "after 3 attempts, or tests could not be judged"),
     ]
     cells = "".join(
@@ -321,17 +323,18 @@ def render_report(
             "comparisons and the repair loop are real.</div>"
         )
     objects = "".join(_object_html(r, descriptions) for r in runs)
-    untested = (f" {summary.untested} object(s) had no test: they compiled and were deployed, but their behaviour "
-                "was not compared with Oracle, so they are marked \"Not tested\"." if summary.untested else "")
+    untested = (f" In this report, {summary.untested} object(s) had no test." if summary.untested else "")
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>{escape(title)}</title><style>{_CSS}</style></head><body><main>"
         f'<header><span class="eyebrow">{escape(source_label)} · generated {escape(when)}</span>'
         f"<h1>{escape(title)}</h1>"
-        f'<p class="muted">Each object was converted, deployed to PostgreSQL and run against the same '
-        f"tests as the Oracle original. Any difference was sent back to the converter, up to 3 attempts. "
-        f"An object counts as equivalent only when every test gives the same result on both databases.{untested}</p>"
+        f'<p class="muted">Each converted object was deployed to PostgreSQL. Where behavioural tests were '
+        f"available, it was run against the same tests as the Oracle original, and any difference was sent back "
+        f"to the converter, up to 3 attempts. An object counts as equivalent only when every one of its tests "
+        f"gives the same result on both databases. An object without tests is marked \"Not tested\": "
+        f"compilation and deployment alone do not establish equivalence.{untested}</p>"
         f"</header>{banner}{_summary_html(summary)}{_overview_html(runs)}"
         f"<section><h2>Evidence per object</h2><div style='display:grid;gap:14px'>{objects}</div></section>"
         f"<footer>Compared per test: return value, OUT parameters, error category (e.g. ORA-01403 = P0002 = "

@@ -53,7 +53,7 @@ MIXED = _run(untested=MIXED_IDS)
 def test_sample_run_is_fully_covered_and_keeps_its_verdicts():
     html = render_run_report(SAMPLE)
     assert "8 of 8 deployed objects were tested (at least one test, final version)." in html
-    assert "were not tested" not in html and "Not tested" not in html
+    assert "were not tested" not in html and "Not tested: deployed only" not in html
     assert html.count(">Equivalent<") == 14                 # 7 objects, overview and card: unchanged
     assert "Validation passed — semantic sign-off required" in html
 
@@ -165,3 +165,38 @@ def test_an_untested_sign_off_object_is_not_tested_either():
 def test_needs_human_keeps_its_verdict_without_tests():
     run = _repair(RepairOutcome.NEEDS_HUMAN, 0)
     assert verdict(run) == ("Needs a human", "bad")
+
+
+# ------------------------------------------------------------ Validator follow-ups (11 Dec)
+
+BLANKET_CLAIM = "Each object was converted, deployed to PostgreSQL and run against the same"
+
+
+def test_the_introduction_never_claims_every_object_was_tested():
+    for run in (SAMPLE, ZERO, MIXED):
+        html = render_run_report(run)
+        assert BLANKET_CLAIM not in html
+        assert "Where behavioural tests were available" in html
+        assert "compilation and deployment alone do not establish equivalence" in html
+    assert "In this report, 8 object(s) had no test." in render_run_report(ZERO)
+    assert "had no test" not in render_run_report(SAMPLE)
+
+
+def _tile(html: str, key: str) -> tuple[str, str]:
+    import re
+    return re.search(rf'<span class="k">{key}</span><span class="v">([^<]*)</span><span class="s">([^<]*)</span>',
+                     html).groups()
+
+
+def test_no_tests_is_not_run_rather_than_zero_of_zero():
+    assert _tile(render_run_report(ZERO), "Tests matching Oracle") == ("Not run", "No tests executed")
+    assert _tile(render_run_report(SAMPLE), "Tests matching Oracle") == ("28 / 28", "in the final version of each object")
+
+
+def test_repaired_objects_count_only_fixes_confirmed_by_tests():
+    def repaired(n_tests):
+        run = _repair(RepairOutcome.PASSED, n_tests)
+        return run.model_copy(update={"attempts": [run.attempts[0], run.attempts[0].model_copy(update={"attempt": 2})]})
+    assert ReportSummary.of([repaired(0)]).repaired_objects == 0
+    assert ReportSummary.of([repaired(2)]).repaired_objects == 1
+    assert "objects fixed by the repair loop and confirmed by their tests" in render_report([repaired(2)])
