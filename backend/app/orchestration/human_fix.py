@@ -30,6 +30,7 @@ screens' (Aarsh), and needs logins for "who".
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -100,7 +101,8 @@ class HumanFix:
 
 def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: list[SourceFile],
                env: TargetEnvironment, engine, options: MigrationOptions | None = None,
-               submitted_by: str | None = None) -> FixVerification:
+               submitted_by: str | None = None,
+               fixed_object_cases: Callable[[str], list] | None = None) -> FixVerification:
     """Check ``fixed_code`` for the ticket's object, re-test what depends on it, give a verdict.
 
     ``engine``: the PipelineEngine the run came from (its dialect, stages and tests). Gemini
@@ -127,6 +129,8 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
         raise FixRefused(f"the ticket's object {ticket.object_id} is not found when the run's sources are read "
                          "again, so the fix cannot be checked against it; start a new run")
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
+    if fixed_object_cases is not None:   # the fix itself is judged by more than the run used (Option C);
+        tests[obj.object_id] = fixed_object_cases(obj.object_id)   # objects re-tested keep the run's tests
     connected = failure_paths(analysis.graph, obj.object_id)
     plan = [o for o in plan_order(objects, analysis.graph, lambda i: tests[i]) if o.object_id in connected]
 
