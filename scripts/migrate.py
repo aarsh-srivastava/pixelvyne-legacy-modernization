@@ -183,6 +183,20 @@ def write_outputs(run: MigrationRun, out_dir: Path) -> list[Path]:
     return written
 
 
+def oracle_connector(env: TargetEnvironment, driver):
+    """Oracle connections for --with-generated, with the same limits as the run (P0): the settings
+    ORACLE_CONNECT_TIMEOUT_SECONDS and ORACLE_CALL_TIMEOUT_SECONDS (10 s, 60 s)."""
+    from app.orchestration.oracle_dialect import oracle_time_limits
+
+    def connect():
+        connect_seconds, call_ms = oracle_time_limits()
+        conn = driver.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
+                              dsn=env.oracle_dsn, tcp_connect_timeout=connect_seconds)
+        conn.call_timeout = call_ms
+        return conn
+    return connect
+
+
 def run_generated_tests(sources: list[SourceFile], run: MigrationRun, env: TargetEnvironment,
                         out_dir: Path) -> Path:
     """M2 draft: the generated tests after the run, on live Oracle and the deployed conversion.
@@ -196,14 +210,7 @@ def run_generated_tests(sources: list[SourceFile], run: MigrationRun, env: Targe
 
     from app.validation.generic_run import run_generated, summary_lines
 
-    from app.orchestration.oracle_dialect import oracle_time_limits
-
-    def oracle_connect():
-        conn = oracledb.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
-                                dsn=env.oracle_dsn, tcp_connect_timeout=oracle_time_limits()[0])
-        conn.call_timeout = 30_000
-        return conn
-
+    oracle_connect = oracle_connector(env, oracledb)
     objects = analyse(sources).objects
     # Also Oracle and the shared target: the same lock as the run (P0); env passed the same safeguards.
     with live_target_lock(env), psycopg.connect(env.runner_url.get_secret_value()) as runner:

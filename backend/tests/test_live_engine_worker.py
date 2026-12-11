@@ -407,3 +407,30 @@ def test_the_oracle_limits_are_configurable(monkeypatch):
     monkeypatch.setattr(settings, "ORACLE_CONNECT_TIMEOUT_SECONDS", 5)
     monkeypatch.setattr(settings, "ORACLE_CALL_TIMEOUT_SECONDS", 300)
     assert oracle_time_limits() == (5.0, 300_000)
+
+
+def test_the_clis_generated_tests_use_the_same_oracle_limits(monkeypatch):
+    """--with-generated connects to Oracle itself: the run's limits, not a fixed 30 s (Validator, 11 Dec)."""
+    from app.contracts import TargetEnvironment
+
+    cli = _cli()
+    seen = {}
+
+    class Conn:
+        def __setattr__(self, name, value):
+            seen[name] = value
+
+    class Driver:
+        @staticmethod
+        def connect(**kw):
+            seen.update(kw)
+            return Conn()
+
+    env = TargetEnvironment(oracle_dsn="copy:1521/X", oracle_user="u", oracle_password="p",
+                            deployer_url="postgresql://d:d@h/t", runner_url="postgresql://r:r@h/t", database_name="t")
+    cli.oracle_connector(env, Driver)()
+    assert (seen["tcp_connect_timeout"], seen["call_timeout"]) == (10.0, 60_000)
+    monkeypatch.setattr(settings, "ORACLE_CONNECT_TIMEOUT_SECONDS", 5)
+    monkeypatch.setattr(settings, "ORACLE_CALL_TIMEOUT_SECONDS", 120)
+    cli.oracle_connector(env, Driver)()
+    assert (seen["tcp_connect_timeout"], seen["call_timeout"]) == (5.0, 120_000)
