@@ -82,6 +82,7 @@ export interface ObjectOutcome {
   blocked_by: string[]
   gemini_calls?: { attempt: number }[]     // in every run's JSON; optional so older runs still type-check
   repair: {
+    last_deployed_version?: number | null
     attempts: { version: number; tool: string; compiled_ok: boolean; failing_tests: string[] }[]
     final_conversion: { version: number; tool: string; target_code: string; compiled_ok: boolean } | null
     final_validation: { passed: number; failed: number; tests: TestOutcome[] } | null
@@ -137,7 +138,7 @@ export interface MigrationRun {
   engine: string
   objects: ObjectOutcome[]
   problems: string[]
-  metrics: { objects: Record<ObjectStatus, number> }
+  metrics: { objects: Record<ObjectStatus, number>; deployed?: number; validated?: number }
   readiness: { objects: ReadinessObject[]; findings: ReadinessFinding[]; can_proceed: string[]; cannot_proceed: string[] }
   tickets: Ticket[]
 }

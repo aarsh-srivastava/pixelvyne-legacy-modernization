@@ -4,7 +4,7 @@ import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
-import { STATUS_ORDER, routeLabel, shortName, statusLabel } from '../status'
+import { NOT_TESTED_LABEL, NOT_TESTED_REASON, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownUntested, statusLabel } from '../status'
 import { FINISHED, type MigrationRun, type ObjectOutcome, type Run } from '../types'
 
 export const POLL_MS = 1500
@@ -90,6 +90,7 @@ function Result({ run, result, tab }: { run: Run; result: MigrationRun; tab: str
           </div>
         ))}
       </div>
+      <Coverage result={result} />
       <div className="downloads">
         <a className="button" href={`${reportBase(run.id)}html`} download>Download report (HTML)</a>
         <a className="button secondary" href={`${reportBase(run.id)}json`} download>Download run (JSON)</a>
@@ -98,6 +99,26 @@ function Result({ run, result, tab }: { run: Run; result: MigrationRun; tab: str
       {tab === 'readiness' ? <Readiness result={result} /> : tab === 'tickets' ? <Tickets run={run} result={result} />
         : <Objects run={run} result={result} />}
     </>
+  )
+}
+
+/** M1: how many deployed objects were tested, from run.metrics (as the downloadable report). */
+function Coverage({ result }: { result: MigrationRun }) {
+  const { deployed, validated } = result.metrics
+  if (deployed === undefined || validated === undefined || !result.objects.some((o) => o.repair)) return null
+  const untested = result.objects.filter(deployedWithoutTest)
+  return (
+    <div className="card" aria-label="Evidence coverage">
+      <h2>Evidence coverage</h2>
+      <p>{deployed === 0 ? 'No converted object was deployed, so no behaviour was compared with Oracle.'
+        : `${validated} of ${deployed} deployed objects were tested (at least one test, final version).`}</p>
+      {untested.length ? (
+        <div className="notice" role="note"><strong>{untested.length} deployed object(s) were not tested: </strong>
+          {untested.map((o) => shortName(o.object_id)).join(', ')}. They compiled and were deployed to PostgreSQL,
+          but no test compared their behaviour with Oracle. Compilation and deployment alone do not establish
+          behavioural equivalence.</div>
+      ) : null}
+    </div>
   )
 }
 
@@ -141,8 +162,9 @@ function ObjectRow({ o, run, open, hasTicket, toggle }: { o: ObjectOutcome; run:
           <div className="muted small mono">{o.object_id}</div></td>
         <td>{o.type}</td>
         <td>{routeLabel(o)}</td>
-        <td><Badge status={o.status}>{statusLabel(o)}</Badge></td>
-        <td className="why">{o.reason ?? '—'}
+        <td>{shownUntested(o) ? <Badge status="deployed_not_tested">{NOT_TESTED_LABEL}</Badge>
+          : <Badge status={o.status}>{statusLabel(o)}</Badge>}</td>
+        <td className="why">{shownUntested(o) ? NOT_TESTED_REASON : (o.reason ?? '—')}
           {hasTicket ? <div><a href={href.ticket(run.id, o.object_id)}>Open ticket</a></div> : null}
           {o.blocked_by.length ? <div className="muted small">blocked by {o.blocked_by.map(shortName).join(', ')}</div> : null}
         </td>
