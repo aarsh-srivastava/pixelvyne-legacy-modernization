@@ -59,6 +59,10 @@ Then, from your laptop:
 python -m venv .venv && source .venv/bin/activate      # Windows: .venv\Scripts\activate
 pip install oracledb "psycopg[binary]" redis
 
+# The scripts that run code on Oracle refuse unless you confirm it is a non-production copy
+# (the local Oracle container is one). Windows PowerShell: $env:PV_ORACLE_NON_PRODUCTION="true"
+export PV_ORACLE_NON_PRODUCTION=true
+
 python scripts/check_env.py      # Oracle OUT-param call, both Postgres DBs, Redis, '' vs NULL demo
 python scripts/seed_oracle.py    # load (or reset) the sample legacy system into Oracle
 python scripts/smoke_api.py      # health -> project -> ZIP upload -> files -> Celery job
