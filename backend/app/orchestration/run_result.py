@@ -35,7 +35,7 @@ from app.contracts import (
     status_for_schema,
 )
 from app.contracts.readiness import redact
-from app.migration.features import Handling, analyze_package, detect_features, known_names
+from app.migration.features import Handling, analyze_package, column_types, detect_features, known_names
 
 _ROUTE_BY_HANDLING = {Handling.RULE: Route.RULES, Handling.LLM: Route.GEMINI, Handling.REVIEW: Route.REVIEW}
 #: Why a package is never converted on its own (the converter's D1 decision).
@@ -56,6 +56,7 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
         o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
         for o in objects if o.type == ObjectType.PACKAGE
     }
+    columns = column_types(objects)
     routes = {}
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
@@ -64,7 +65,7 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
             routes[obj.object_id] = Route.NONE
         else:
             handling = detect_features(obj.source_code, package=obj.package, packages=packages,
-                                       names=names).handling
+                                       names=names, columns=columns).handling
             routes[obj.object_id] = _ROUTE_BY_HANDLING[handling]
     return routes
 
