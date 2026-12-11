@@ -6,7 +6,10 @@ Safety rules (uploads are untrusted):
   * only known SQL/PL-SQL extensions are accepted;
   * ZIP entries with absolute paths or '..' are rejected (path traversal);
   * total extracted size is capped, and entries are read with a hard limit,
-    so a ZIP bomb cannot exhaust memory.
+    so a ZIP bomb cannot exhaust memory;
+  * an empty script (no bytes, a byte-order mark alone, or only whitespace) is refused, and a ZIP
+    holding one is refused whole: re-uploading a path replaces its content, so an empty file
+    must never get as far as the save (QA 7 Dec, #7).
 """
 
 from __future__ import annotations
@@ -45,7 +48,10 @@ def extract_files(filename: str, data: bytes, max_total_bytes: int) -> list[Extr
     _check_extension(name)
     if len(data) > max_total_bytes:
         raise UploadError(f"{name} is larger than the {max_total_bytes // 1_048_576} MB limit.")
-    return [_make_file(name, data)]
+    file = _make_file(name, data)
+    if _is_empty(file):
+        raise UploadError(f"{name} is empty: there is nothing to migrate.")
+    return [file]
 
 
 def _extract_zip(data: bytes, max_total_bytes: int) -> list[ExtractedFile]:
@@ -55,6 +61,7 @@ def _extract_zip(data: bytes, max_total_bytes: int) -> list[ExtractedFile]:
         raise UploadError("The ZIP file is corrupt or not a ZIP.") from exc
 
     files: list[ExtractedFile] = []
+    empty: list[str] = []
     total = 0
     with archive:
         for info in archive.infolist():
@@ -74,8 +81,13 @@ def _extract_zip(data: bytes, max_total_bytes: int) -> list[ExtractedFile]:
                     f"ZIP contents exceed the {max_total_bytes // 1_048_576} MB limit."
                 )
             total += len(raw)
-            files.append(_make_file(path, raw))
+            file = _make_file(path, raw)
+            if _is_empty(file):
+                empty.append(path)
+            files.append(file)
 
+    if empty:
+        raise UploadError(f"The ZIP contains empty SQL files: {', '.join(empty)}. Nothing was saved.")
     if not files:
         raise UploadError(
             "The ZIP contains no SQL files. Accepted: " + ", ".join(sorted(ALLOWED_EXTENSIONS))
@@ -107,6 +119,12 @@ def _make_file(path: str, raw: bytes) -> ExtractedFile:
         size_bytes=len(raw),
         sha256=hashlib.sha256(raw).hexdigest(),
     )
+
+
+def _is_empty(file: ExtractedFile) -> bool:
+    """No bytes, a UTF-8 byte-order mark alone, or only whitespace. A script holding only comments
+    is not empty: it may be a deliberate header, and is accepted."""
+    return not file.content.strip()
 
 
 def _decode(raw: bytes) -> str:

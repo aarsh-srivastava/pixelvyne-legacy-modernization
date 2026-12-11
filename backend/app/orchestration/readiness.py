@@ -46,6 +46,7 @@ from app.migration.features import (
     UNKNOWN_CONSTRUCT,
     Handling,
     analyze_package,
+    column_types,
     detect_features,
     known_names,
     semantic_risks,
@@ -79,7 +80,9 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     packages = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
                 for o in objects if o.type == ObjectType.PACKAGE}
     names = known_names(objects)
-    return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names)
+    columns = column_types(objects)
+    return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names,
+                                         columns=columns)
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
