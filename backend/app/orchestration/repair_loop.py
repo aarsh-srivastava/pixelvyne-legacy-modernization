@@ -297,6 +297,17 @@ def build_repair_graph(deps: RepairDeps):
         return update
 
     def finish_passed(state: RepairState) -> RepairState:
+        validation = state.get("validation")
+        if validation is not None and not validation.tests:
+            # Nothing failed, but nothing ran either: the object has no tests (a real upload has
+            # no golden tests). status_for_repair already makes this passed_needs_review; the
+            # reason must not claim evidence that does not exist (audit of 10 Dec, L2).
+            # Only the reason changes: the outcome stays what it was (passed_needs_review when the
+            # converter asked for sign-off, e.g. every Gemini attempt).
+            outcome = (RepairOutcome.PASSED_NEEDS_REVIEW if state["conversion"].needs_review
+                       else RepairOutcome.PASSED)
+            return {"outcome": outcome, "category": None,
+                    "reason": NO_TESTS_REASON.format(version=state["conversion"].version)}
         if state["conversion"].needs_review:
             return {"outcome": RepairOutcome.PASSED_NEEDS_REVIEW, "category": None,
                     "reason": "All tests pass; the converter flagged this object for human sign-off."}
@@ -354,6 +365,11 @@ def build_repair_graph(deps: RepairDeps):
     graph.add_edge("finish_passed", END)
     graph.add_edge("finish_human", END)
     return graph.compile()
+
+
+#: The reason when the final version compiled and deployed but no test ran (audit of 10 Dec, L2).
+NO_TESTS_REASON = ("No test ran for this object: v{version} compiled and deployed, but nothing showed that it "
+                   "behaves like the original. It needs sign-off.")
 
 
 def run_repair_loop(deps: RepairDeps, obj: IRObject, cases: list[TestCase], *,

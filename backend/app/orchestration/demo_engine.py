@@ -27,7 +27,7 @@ from app.contracts import MigrationOptions, MigrationRun, ProgressSink, SourceFi
 from app.migration.prepared_target import PreparedTargetSchema
 from app.migration.target_roles import ensure_roles
 from app.orchestration.pipeline import PipelineEngine
-from app.orchestration.stages import recorded_stages
+from app.orchestration.stages import fix_check_cases, recorded_stages
 
 SAMPLE_TARGET = Path(__file__).with_name("sample_target")
 TARGET_FILES = ("01_schema.sql", "02_seed_data.sql")
@@ -113,5 +113,8 @@ def verify_demo_fix(sources: list[SourceFile], *, run_id: str, ticket_id: str, f
     with sample_target(admin_url) as env:
         engine = demo_engine()
         replay = engine.run_migration(sources, MigrationOptions(), env, schema=PreparedTargetSchema(), run_id=run_id)
+        # Option C (8 Dec): the fix is judged by its object's golden tests and the generated cases recorded
+        # on Oracle (fix_check_cases); the replayed run and the objects re-tested keep the run's tests.
         return verify_fix(replay, ticket_id, fixed_code, sources=sources, env=env, engine=engine,
-                          submitted_by=submitted_by)
+                          submitted_by=submitted_by,
+                          fixed_object_cases=lambda object_id: fix_check_cases(object_id, sources))

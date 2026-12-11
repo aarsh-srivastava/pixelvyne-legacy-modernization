@@ -364,6 +364,11 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
     identifier = r'(?:"[^"]+"|[\w$#]+)'
     qualified_name = rf'{identifier}(?:\s*\.\s*{identifier})?'
 
+    # SELECT ... FOR UPDATE [NOWAIT | WAIT n | SKIP LOCKED] locks rows; it writes no table, and the
+    # word after UPDATE is not a table name (F1: "nowait", "wait", "skip" were read as tables).
+    # A compound trigger's "FOR UPDATE ON t" is left alone: UPDATE ON is never a write below.
+    dml_source = re.sub(r"\bFOR\s+UPDATE\b(?!\s+ON\b)", "FOR LOCK", source, flags=re.IGNORECASE)
+
     # Tables referenced by FROM and JOIN.
     read_patterns = [
         re.compile(
@@ -372,6 +377,13 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
         ),
         re.compile(
             rf"\bJOIN\s+({qualified_name})",
+            re.IGNORECASE,
+        ),
+        # The source table of MERGE INTO t [alias] USING source [alias]. A USING (subquery)
+        # does not match here; its tables are found by FROM and JOIN. Only after MERGE INTO,
+        # so EXECUTE IMMEDIATE ... USING binds and JOIN ... USING (col) are never tables (F1).
+        re.compile(
+            rf"\bMERGE\s+INTO\s+{qualified_name}(?:\s+(?!USING\b){identifier})?\s+USING\s+({qualified_name})",
             re.IGNORECASE,
         ),
     ]
@@ -383,8 +395,9 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
         # Normal UPDATE: UPDATE employees SET ...
         re.compile(
             # Not a trigger's UPDATE OF / UPDATE ON / UPDATE OR (reserved words, never
-            # table names; v10 read ON and OR as tables, v11).
-            rf"\bUPDATE\s+(?!(?:OF|ON|OR)\b)({qualified_name})",
+            # table names; v10 read ON and OR as tables, v11), nor MERGE's
+            # WHEN MATCHED THEN UPDATE SET (SET is reserved; F1 read it as a table).
+            rf"\bUPDATE\s+(?!(?:OF|ON|OR|SET)\b)({qualified_name})",
             re.IGNORECASE,
         ),
 
@@ -412,7 +425,7 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
             reads.add(name_of(match.group(1)))
 
     for pattern in write_patterns:
-        for match in pattern.finditer(source):
+        for match in pattern.finditer(dml_source):
             writes.add(name_of(match.group(1)))
 
     return sorted(reads), sorted(writes)
