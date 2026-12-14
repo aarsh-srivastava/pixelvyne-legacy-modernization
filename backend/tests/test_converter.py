@@ -123,7 +123,9 @@ def test_llm_only_constructs_are_not_converted(objects):
     deployer = FakeDeployer()
     result = converter_with(objects, deployer).convert(objects["view:legacy.org_chart"])
     assert not result.compiled_ok and not result.needs_review
-    assert "CONNECT BY" in result.compile_error and "step 6" in result.compile_error
+    # QA #9b: says Gemini is needed, without the internal plan step
+    assert "CONNECT BY" in result.compile_error and "Needs the Gemini fallback." in result.compile_error
+    assert "step 6" not in result.compile_error
     assert deployer.calls == [] and result.target_code == ""
 
 
@@ -167,7 +169,8 @@ def test_repair_attempts_wait_for_gemini_without_touching_the_database(objects):
     feedback = FailureReport(object_id=calc.object_id, attempt=1, failing_tests=[], summary="cb-02: 24000 vs 6000")
     retry = converter.convert(calc, feedback)
     assert retry.version == 2 and not retry.compiled_ok
-    assert "step 6" in retry.compile_error and "cb-02: 24000 vs 6000" in retry.compile_error
+    assert "Repair needs the Gemini fallback" in retry.compile_error and "cb-02: 24000 vs 6000" in retry.compile_error
+    assert "step 6" not in retry.compile_error      # QA #9b
     assert len(deployer.calls) == 1
 
 

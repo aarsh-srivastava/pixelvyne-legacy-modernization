@@ -118,7 +118,7 @@ from app.migration.postgres_deployer import DeployResult, DeployTarget, Postgres
 from app.migration.sql_translator import translate_sql
 
 ROUTINES = (ObjectType.FUNCTION, ObjectType.PROCEDURE, ObjectType.TRIGGER)
-GEMINI_STEP = "the Gemini fallback (Stage 2, step 6)"
+GEMINI_STEP = "the Gemini fallback"     # user-facing (QA #9b): no internal plan step
 #: Objects whose signatures are useful to Gemini; tables are described by column types.
 SIGNATURE_KINDS = (ObjectType.FUNCTION, ObjectType.PROCEDURE, ObjectType.SEQUENCE, ObjectType.VIEW)
 
@@ -374,7 +374,7 @@ class OracleToPostgresConverter:
         return ConversionRequest(
             obj=obj,
             target=target,
-            findings=tuple(f.detail for f in report.by_handling(Handling.LLM)),
+            findings=tuple(f.prompt_text for f in report.by_handling(Handling.LLM)),   # QA #9b
             dependencies=tuple(
                 self.objects[ref] for ref in obj.depends_on
                 if ref in self.objects and self.objects[ref].type in SIGNATURE_KINDS

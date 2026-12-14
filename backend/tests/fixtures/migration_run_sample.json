@@ -77,7 +77,7 @@
       {
         "object_id": "table:legacy.departments",
         "status": "present",
-        "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+        "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.departments",
           "target_schema": "public",
@@ -110,7 +110,7 @@
       {
         "object_id": "table:legacy.employees",
         "status": "present",
-        "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+        "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.employees",
           "target_schema": "public",
@@ -215,7 +215,7 @@
       {
         "object_id": "table:legacy.payroll_runs",
         "status": "present",
-        "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+        "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.payroll_runs",
           "target_schema": "public",
@@ -288,7 +288,7 @@
       {
         "object_id": "table:legacy.salary_audit",
         "status": "present",
-        "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+        "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.salary_audit",
           "target_schema": "public",
@@ -349,7 +349,7 @@
       {
         "object_id": "sequence:legacy.payroll_run_seq",
         "status": "present",
-        "reason": "present in public.payroll_run_seq with the options of the Oracle DDL and the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+        "reason": "present in public.payroll_run_seq with the options of the Oracle DDL and the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "sequence:legacy.payroll_run_seq",
           "target_schema": "public",
@@ -366,7 +366,7 @@
       {
         "object_id": "sequence:legacy.salary_audit_seq",
         "status": "present",
-        "reason": "present in public.salary_audit_seq with the options of the Oracle DDL and the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+        "reason": "present in public.salary_audit_seq with the options of the Oracle DDL and the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "sequence:legacy.salary_audit_seq",
           "target_schema": "public",
@@ -2519,7 +2519,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.payroll_run_seq with the options of the Oracle DDL and the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+      "reason": "present in public.payroll_run_seq with the options of the Oracle DDL and the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2531,7 +2531,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.salary_audit_seq with the options of the Oracle DDL and the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+      "reason": "present in public.salary_audit_seq with the options of the Oracle DDL and the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2543,7 +2543,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+      "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2555,7 +2555,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+      "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2567,7 +2567,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+      "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2579,7 +2579,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights setup_target_roles.py grants; prepared before the run, not migrated by it",
+      "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -3010,20 +3010,20 @@
       "source_file": "07_views.sql",
       "route": "gemini",
       "status": "needs_human",
-      "reason": "Stopped at attempt 1 (unsupported): No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6).",
+      "reason": "Stopped at attempt 1 (unsupported): No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a value contains the separator. Needs the Gemini fallback.",
       "category": "unsupported",
       "blocked_by": [],
       "repair": {
         "object_id": "view:legacy.org_chart",
         "outcome": "needs_human",
-        "reason": "Stopped at attempt 1 (unsupported): No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6).",
+        "reason": "Stopped at attempt 1 (unsupported): No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a value contains the separator. Needs the Gemini fallback.",
         "attempts": [
           {
             "attempt": 1,
             "version": 1,
             "tool": "sqlglot",
             "compiled_ok": false,
-            "compile_error": "No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6).",
+            "compile_error": "No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a value contains the separator. Needs the Gemini fallback.",
             "failure_code": "needs_gemini",
             "category": "unsupported",
             "model": null,
@@ -3042,7 +3042,7 @@
           "tool": "sqlglot",
           "target_code": "",
           "compiled_ok": false,
-          "compile_error": "No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6).",
+          "compile_error": "No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a value contains the separator. Needs the Gemini fallback.",
           "warnings": [],
           "needs_review": false,
           "model": null,
@@ -3296,7 +3296,7 @@
         "source_file": "07_views.sql",
         "line": 9,
         "text": "SYS_CONNECT_BY_PATH",
-        "detail": "CONNECT_BY: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function",
+        "detail": "CONNECT_BY: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a value contains the separator",
         "blocks": []
       }
     ],
@@ -3334,7 +3334,7 @@
       },
       "route_reason": {
         "route": "gemini",
-        "reason": "Stopped at attempt 1 (unsupported): No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6).",
+        "reason": "Stopped at attempt 1 (unsupported): No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a value contains the separator. Needs the Gemini fallback.",
         "finding_lines": [
           9
         ]
@@ -3342,7 +3342,7 @@
       "evidence": {
         "attempts": 1,
         "failing_tests": [],
-        "last_error": "No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must raise like ORA-30004 when a value contains the separator: in the recursive CTE carry has_sep = strpos(value, separator) > 0 for each row, and return the path from the outer SELECT as pv_compat.connect_by_path_checked(path, bool_or(has_sep) OVER ()). The platform provides that function (it raises SQLSTATE PV001); do not create any function. Needs the Gemini fallback (Stage 2, step 6)."
+        "last_error": "No deterministic rule for: hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a value contains the separator. Needs the Gemini fallback."
       },
       "blocks": [],
       "reproduce": {
