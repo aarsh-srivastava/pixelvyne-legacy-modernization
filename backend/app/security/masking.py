@@ -216,21 +216,85 @@ def is_sensitive_key(key: str) -> bool:
 #: Only the name and its separator are matched, so a name that is not sensitive never swallows the
 #: text after it ("failed: secret=..." still finds "secret").
 _NAME_SEP = re.compile(r"\b(?P<name>[A-Za-z_][\w.-]*)(?P<sep>[\"']?\s*(?::(?!=)|=(?!=))\s*)")
-#: The value given to a sensitive name: an Authorization scheme word kept, then the value quoted or bare.
+#: The value given to a sensitive name: a known scheme word kept, then the value quoted or bare.
 _KEYED_VALUE = re.compile(r"(?P<scheme>(?:bearer|basic|token|digest)\s+)?"
                           r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;&'\"<>(){}\[\]]+)", re.IGNORECASE)
-#: A value already masked (with or without its scheme word): left as it is, so masking twice changes nothing.
-_ALREADY = re.compile(r"(?:(?:bearer|basic|token|digest)\s+)?[\"']?" + re.escape(REDACTED), re.IGNORECASE)
-#: A bearer token anywhere ("Bearer eyJ..."), whatever names it.
-_BEARER = re.compile(r"\b(bearer\s+)(?!" + re.escape(REDACTED) + r")[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+#: An Authorization value, whatever its scheme (Bearer, Basic, OAuth, Negotiate, NTLM, Digest, AWS4-...):
+#: quoted, or bare. A bare value on a header line runs to the end of the line, quotes included (Digest's
+#: username="u", realm="r", ...); when the header itself sits inside a quoted string ('Authorization: x'),
+#: it stops at that string's closing quote. Its first word is kept as the scheme when more follows;
+#: everything after it is the credential.
+_AUTH_VALUE = re.compile(r"(?P<q>[\"'])(?P<quoted>[^\"'\r\n]*)(?P=q)|(?P<bare>[^\r\n]+)")
+_SCHEME = re.compile(r"(?P<scheme>[A-Za-z][\w.-]*\s+)(?=\S)")
+#: A value already masked (after any scheme word): left as it is, so masking twice changes nothing.
+_ALREADY = re.compile(r"(?:[A-Za-z][\w.-]*\s+)?[\"']?" + re.escape(REDACTED))
+#: "Bearer <value>" anywhere, whatever names it. Written as the scheme ("Bearer", "BEARER"), any value
+#: is a credential, however short. In lower case ("bearer") it is more often a plain word, so the
+#: value must look like a token (a digit or one of ._~+/=-, mixed case, or 8 characters or more).
+#: Either way a few ordinary words after it are left alone ("Bearer token missing", "bearer of").
+_BEARER = re.compile(r"\b(?P<word>bearer)(?P<gap>\s+)(?!" + re.escape(REDACTED) + r")(?P<value>[A-Za-z0-9._~+/=-]+)",
+                     re.IGNORECASE)
+_BEARER_PLAIN_WORDS = frozenset({
+    "token", "tokens", "auth", "authentication", "authorization", "scheme", "header", "headers", "credential",
+    "credentials", "of", "the", "a", "an", "and", "or", "is", "was", "are", "to", "for", "in", "on", "with",
+    "not", "missing", "none", "null", "required", "expected", "invalid", "bond", "bonds", "instrument",
+})
+
+
+def _token_like(value: str) -> bool:
+    return (len(value) >= 8 or any(c.isdigit() or c in "._~+/=-" for c in value)
+            or (any(c.islower() for c in value) and any(c.isupper() for c in value)))
+
+
+def _bearer(m: re.Match[str]) -> str:
+    word, value = m.group("word"), m.group("value")
+    if value.lower() in _BEARER_PLAIN_WORDS:
+        return m.group(0)
+    if word == "bearer" and not _token_like(value):          # lower case: a plain word unless token-like
+        return m.group(0)
+    return f"{word}{m.group('gap')}{REDACTED}"
+
+
+def _is_authorization(name: str) -> bool:
+    words = [w for w in _WORD_SPLIT.split(_CAMEL.sub("_", name).lower()) if w]
+    return "authorization" in words or ("auth", "header") in zip(words, words[1:]) or words == ["auth"]
+
+
+def _masked_auth(value: str) -> str:
+    """An Authorization value with its scheme word kept and the credential masked."""
+    value = value.rstrip()
+    s = _SCHEME.match(value)
+    return (s.group("scheme") if s else "") + REDACTED
 
 
 def mask_keyed_text(text: str) -> str:
-    """``text`` with the values given to sensitive names (``token=...``, ``api_key: ...``) and bearer
-    tokens masked. Part of mask(); redact() keeps its own *password* and URL rules."""
+    """``text`` with the values given to sensitive names (``token=...``, ``api_key: ...``,
+    ``Authorization: <scheme> ...``) and bearer tokens masked. Part of mask(); redact() keeps its own
+    *password* and URL rules."""
     out, done = [], 0
     for m in _NAME_SEP.finditer(text):
         if m.start() < done or not is_sensitive_key(m.group("name")) or _ALREADY.match(text, m.end()):
+            continue
+        if _is_authorization(m.group("name")):
+            v = _AUTH_VALUE.match(text, m.end())
+            if v is None:
+                continue
+            if v.group("q"):
+                if not v.group("quoted").strip():
+                    continue
+                masked = v.group("q") + _masked_auth(v.group("quoted")) + v.group("q")
+                end = v.end()
+            else:
+                bare = v.group("bare")
+                opened = text[m.start() - 1] if m.start() and text[m.start() - 1] in "\"'" else ""
+                if opened and opened in bare:                 # inside a quoted string: stop at its end
+                    bare = bare[:bare.index(opened)]
+                bare = bare.rstrip()
+                if not bare:
+                    continue
+                masked, end = _masked_auth(bare), v.start() + len(bare)
+            out.append(text[done:m.end()] + masked)
+            done = end
             continue
         v = _KEYED_VALUE.match(text, m.end())
         if v is None or v.group("value").strip("\"'") in ("", REDACTED):
@@ -240,7 +304,7 @@ def mask_keyed_text(text: str) -> str:
         out.append(text[done:v.start("value")] + quote + REDACTED + quote)
         done = v.end()
     text = "".join(out) + text[done:]
-    return _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
+    return _BEARER.sub(_bearer, text)
 
 
 def _hide(value: Any) -> Any:

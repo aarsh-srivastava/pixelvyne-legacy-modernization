@@ -130,9 +130,73 @@ def test_values_given_to_sensitive_names_in_text_are_masked(text, expected):
     "IF p_token == 'x' THEN",               # a comparison
     "the token was refused",                # no value given
     "secret santa", "passed: 3, failed: 0",
-    f"Bearer {REDACTED}", "bearer short",  # already masked; too short to be a token
+    f"Bearer {REDACTED}",                   # already masked
 ])
 def test_ordinary_text_is_unchanged(text):
+    from app.security.masking import mask
+
+    assert mask(text) == text
+
+
+# ------------------------------------------------------------------ Authorization, whatever its scheme
+
+@pytest.mark.parametrize("text, expected", [
+    ("Authorization: OAuth abcdefghijklmnop", f"Authorization: OAuth {REDACTED}"),
+    ("Authorization: Negotiate YIIBhwYGKwYBBQUCoIIBezCCAXeg", f"Authorization: Negotiate {REDACTED}"),
+    ("Authorization: NTLM TlRMTVNTUAABAAAAB4IIog==", f"Authorization: NTLM {REDACTED}"),
+    ('Authorization: Digest username="u", realm="r", nonce="dcd98b", response="6629fae4"',
+     f"Authorization: Digest {REDACTED}"),
+    ("Authorization: AWS4-HMAC-SHA256 Credential=AKIDEXAMPLE/20261215, Signature=fe5f80f7",
+     f"Authorization: AWS4-HMAC-SHA256 {REDACTED}"),
+    ("Proxy-Authorization: Basic dXNlcjpwYXNz", f"Proxy-Authorization: Basic {REDACTED}"),
+    ("authorization=OAuth abc", f"authorization=OAuth {REDACTED}"),
+    ("auth_header: Custom xyz", f"auth_header: Custom {REDACTED}"),
+    ("Authorization: rawtoken123", f"Authorization: {REDACTED}"),           # no scheme: all of it
+    ("Authorization: OAuth", f"Authorization: {REDACTED}"),                 # one word: it may be the credential
+    ('{"Authorization": "OAuth abc def", "n": 1}', f'{{"Authorization": "OAuth {REDACTED}", "n": 1}}'),
+    ("headers={'Authorization: NTLM abc', 'x'}", f"headers={{'Authorization: NTLM {REDACTED}', 'x'}}"),
+    ("Authorization: OAuth abc\nstatus=401", f"Authorization: OAuth {REDACTED}\nstatus=401"),  # ends at the line
+])
+def test_an_authorization_value_keeps_its_scheme_and_loses_its_credential(text, expected):
+    from app.security.masking import mask
+
+    assert mask(text) == expected
+    assert mask(mask(text)) == expected
+
+
+def test_nothing_of_a_multi_part_credential_is_left():
+    from app.security.masking import mask
+
+    shown = mask('Authorization: Digest username="alice", realm="r", nonce="dcd98b7102dd", response="6629fae49393"')
+    for part in ("alice", "dcd98b7102dd", "6629fae49393"):
+        assert part not in shown
+
+
+# ------------------------------------------------------------------ Bearer, however short
+
+@pytest.mark.parametrize("text, expected", [
+    ("Bearer x", f"Bearer {REDACTED}"),
+    ("Bearer abc", f"Bearer {REDACTED}"),
+    ("Bearer short", f"Bearer {REDACTED}"),
+    ("BEARER a1", f"BEARER {REDACTED}"),
+    ("sent with Bearer abc.", f"sent with Bearer {REDACTED}"),
+    ("bearer a1b2", f"bearer {REDACTED}"),                 # lower case: masked when it looks like a token
+    ("bearer xY", f"bearer {REDACTED}"),
+    ("bearer abc.def", f"bearer {REDACTED}"),
+    ("bearer abcdefgh", f"bearer {REDACTED}"),
+])
+def test_a_short_bearer_credential_is_masked(text, expected):
+    from app.security.masking import mask
+
+    assert mask(text) == expected
+    assert mask(mask(text)) == expected
+
+
+@pytest.mark.parametrize("text", [
+    "the bearer of bad news", "Bearer token missing", "Bearer token required", "a bearer bond",
+    "bearer short", "the bearer is null", "Bearer null", "no bearer header",
+])
+def test_bearer_as_an_ordinary_word_is_left_alone(text):
     from app.security.masking import mask
 
     assert mask(text) == text
