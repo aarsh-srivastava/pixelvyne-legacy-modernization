@@ -20,7 +20,7 @@ from app.database.models import FixVerificationRecord
 from app.database.session import get_db
 from app.orchestration import fix_runs
 from app.security.auth import Actor, audit, current_actor
-from app.security.masking import mask, mask_deep
+from app.security.masking import mask_deep
 
 router = APIRouter(prefix="/api/v1", tags=["fixes"])
 
@@ -31,8 +31,10 @@ def _shown(fix: FixVerificationRecord) -> FixOut:
     Fix checks are masked when they are stored (fix_runs._finish; the code is kept only as its masked
     copy); a row stored before a masking rule existed is masked here too. Reading never changes it."""
     out = FixOut.model_validate(fix)
-    return out.model_copy(update={"reason": mask(out.reason), "error": mask(out.error),
-                                  "shown_code": mask(out.shown_code) or "", "result": mask_deep(out.result)})
+    # One mask_deep over the fields, so each is masked by its kind: shown_code (and any code in the
+    # result) as code, never rewritten (masking.CODE_KEYS, #40), the texts as messages.
+    shown = mask_deep(out.model_dump(include={"reason", "error", "shown_code", "result"}))
+    return out.model_copy(update={**shown, "shown_code": shown["shown_code"] or ""})
 
 
 @router.post("/runs/{run_id}/tickets/{object_id}/fixes", response_model=FixOut, status_code=status.HTTP_202_ACCEPTED)

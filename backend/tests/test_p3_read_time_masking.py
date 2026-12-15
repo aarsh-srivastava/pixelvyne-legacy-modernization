@@ -95,3 +95,14 @@ def test_older_audit_rows_are_masked_and_cleaned_on_the_way_out(api, app_db, on)
     assert "s3cretPassw0rd" not in text and "StoredPw_5521" not in text
     with session() as db:                                                             # the rows are unchanged
         assert db.query(AuditEvent).filter(AuditEvent.actor == "s3cretPassw0rd").count() == 1
+
+
+@pytest.mark.parametrize("typed, recorded", [
+    ("Nobody@Example.com ", "nobody@example.com"), ("a.b+c@sub.example.co.in", "a.b+c@sub.example.co.in"),
+    ("Hunter@2024", "(not an email address)"), ("p@ss", "(not an email address)"),
+    ("Pass@word.1", "(not an email address)"), ("correct horse battery", "(not an email address)"),
+])
+def test_only_text_that_reads_as_an_email_address_is_recorded(typed, recorded):
+    from app.api.auth import _recorded_email
+
+    assert _recorded_email(typed) == recorded

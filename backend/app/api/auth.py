@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import re
 import uuid
 from datetime import datetime
 from typing import Literal
@@ -84,13 +85,16 @@ class AuditOut(BaseModel):
 NOT_AN_EMAIL = "(not an email address)"
 
 
-def _recorded_email(typed: str) -> str:
-    """The email a failed login is recorded under: as typed (normalised) if it is shaped like the
-    accounts' emails (UserCreate's rule), else NOT_AN_EMAIL."""
-    import re
+#: An email address as people write one: a domain with a dot and a letter top-level domain. Stricter
+#: than UserCreate's rule on purpose: "Hunter@2024" is a password, not an address.
+_EMAIL = re.compile(r"[^@\s]+@[a-z0-9-]+(?:\.[a-z0-9-]+)*\.[a-z]{2,}")
 
+
+def _recorded_email(typed: str) -> str:
+    """The email a failed login is recorded under: as typed (normalised) if it reads as an email
+    address (_EMAIL), else NOT_AN_EMAIL."""
     email = auth.normal_email(typed)[:254]
-    return email if re.fullmatch(r"[^@\s]+@[^@\s]+", email) else NOT_AN_EMAIL
+    return email if _EMAIL.fullmatch(email) else NOT_AN_EMAIL
 
 
 @router.post("/auth/login", response_model=Me)
@@ -178,11 +182,11 @@ def audit_trail(limit: int = Query(100, ge=1, le=1000), db: Session = Depends(ge
     shown = []
     for row in rows:
         out = AuditOut.model_validate(row)
-        actor, detail = out.actor, out.detail
+        who, detail = out.actor, out.detail
         if out.action == "login_failed":      # rows from before _recorded_email: never show what was typed
-            actor = _recorded_email(actor) if actor != NOT_AN_EMAIL else actor
+            who = _recorded_email(who) if who != NOT_AN_EMAIL else who
             if isinstance(detail, dict) and isinstance(detail.get("email"), str) and detail["email"] != NOT_AN_EMAIL:
                 detail = {**detail, "email": _recorded_email(detail["email"])}
-        shown.append(out.model_copy(update={"actor": mask(actor) or "", "target_id": mask(out.target_id),
+        shown.append(out.model_copy(update={"actor": mask(who) or "", "target_id": mask(out.target_id),
                                             "detail": mask_deep(detail)}))
     return shown
