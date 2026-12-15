@@ -5,6 +5,8 @@
 #   frontend  type check, eslint, component tests, production build
 #   secrets   gitleaks (pinned, checksum checked) over the whole git history and the files; values are
 #             never printed (--redact); exclusions are exact fake test values in .gitleaks.toml
+#   dependencies  known vulnerabilities: pip-audit on backend/requirements.txt and npm audit on the
+#             frontend's runtime packages block; the frontend's dev tools are reported, not blocking
 # No secrets are used: no Gemini, no Oracle (recorded answers only), throwaway databases.
 name: ci
 
@@ -134,3 +136,27 @@ jobs:
             echo "::error::gitleaks did not find the planted token"; exit 1
           fi
           echo "the planted token was found, as it should be"
+
+  dependencies:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/setup-node@v4
+        with:
+          node-version: "22"
+      - name: Backend packages (pip-audit, blocking)
+        run: |
+          python -m pip install --quiet "pip-audit==2.10.1"
+          pip-audit -r backend/requirements.txt --progress-spinner off
+      - name: Frontend runtime packages (npm audit, blocking at high)
+        working-directory: frontend
+        run: npm audit --omit=dev --audit-level=high
+      - name: Frontend dev tools (npm audit, reported only)
+        # Test and build tools never reach the shipped bundle; a finding here is shown, not fatal.
+        working-directory: frontend
+        continue-on-error: true
+        run: npm audit --audit-level=high
