@@ -73,7 +73,26 @@ def extract_files(filename: str, data: bytes, max_total_bytes: int) -> list[Extr
     return [file]
 
 
+def _declared_entries(data: bytes) -> int | None:
+    """The entry count a ZIP declares in its end-of-central-directory record, read without parsing the
+    directory (zipfile.ZipFile builds an object per entry first: about 6 s and 100 MB for 180,000
+    empty entries in 15 MB). None if there is no such record (zipfile then says it is not a ZIP).
+    0xFFFF means ZIP64, which only a ZIP of over 65,535 entries or 4 GB needs: reported as such."""
+    # The record is 22 bytes plus a comment of at most 65,535 bytes, at the very end. The comment may
+    # itself contain the signature, so a candidate counts only if its comment length ends the file.
+    start, end = max(0, len(data) - 22 - 65_535), len(data)
+    while (at := data.rfind(b"PK\x05\x06", start, end)) >= 0:
+        if at + 22 <= len(data) and at + 22 + int.from_bytes(data[at + 20:at + 22], "little") == len(data):
+            disk = int.from_bytes(data[at + 8:at + 10], "little")
+            return max(disk, int.from_bytes(data[at + 10:at + 12], "little"))
+        end = at + 3                          # look further back (rfind's end is exclusive of the match)
+    return None
+
+
 def _extract_zip(data: bytes, max_total_bytes: int) -> list[ExtractedFile]:
+    declared = _declared_entries(data)
+    if declared is not None and declared > MAX_ZIP_ENTRIES:
+        raise UploadError(f"The ZIP has more than {MAX_ZIP_ENTRIES:,} entries. Upload it in smaller parts.")
     try:
         archive = zipfile.ZipFile(io.BytesIO(data))
     except zipfile.BadZipFile as exc:

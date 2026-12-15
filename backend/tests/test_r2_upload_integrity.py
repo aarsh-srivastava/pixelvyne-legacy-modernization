@@ -193,3 +193,39 @@ def test_frozen_sources_names_every_unusable_file_without_quoting_its_text():
     assert "hunter2abc" not in why
     sources, why = migration_runs.frozen_sources([{"path": "ok.sql", "content": "SELECT 1"}])
     assert why is None and [s.name for s in sources] == ["ok.sql"]
+
+
+def test_the_entry_count_is_read_before_the_zip_is_opened(monkeypatch):
+    """A ZIP declaring too many entries is refused without zipfile parsing its directory."""
+    big = _zip({f"{i}": b"" for i in range(MAX_ZIP_ENTRIES + 1)})
+
+    def never(*args, **kwargs):
+        raise AssertionError("zipfile.ZipFile was asked to parse the directory")
+    monkeypatch.setattr(zipfile, "ZipFile", never)
+    with pytest.raises(UploadError, match="more than 10,000 entries"):
+        extract_files("a.zip", big, LIMIT)
+
+
+def test_a_zip64_count_is_refused_and_a_zip_comment_does_not_hide_the_count():
+    from app.ingestion.upload import _declared_entries
+
+    small = _zip({"a.sql": SQL})
+    assert _declared_entries(small) == 1
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("a.sql", SQL)
+        z.comment = b"PK\x05\x06 looks like a record but is only a comment" + b"x" * 1000
+    assert _declared_entries(buf.getvalue()) == 1                            # the real record, not the comment's
+    with pytest.raises(UploadError, match="corrupt"):    # Python's zipfile itself is fooled by such a comment:
+        extract_files("c.zip", buf.getvalue(), LIMIT)    # refused as corrupt (422), never a server error
+    plain = io.BytesIO()
+    with zipfile.ZipFile(plain, "w") as z:
+        z.writestr("a.sql", SQL)
+        z.comment = b"an ordinary comment"
+    assert _declared_entries(plain.getvalue()) == 1 and len(extract_files("p.zip", plain.getvalue(), LIMIT)) == 1
+    forged = bytearray(small)
+    at = forged.rfind(b"PK\x05\x06")
+    struct.pack_into("<HH", forged, at + 8, 0xFFFF, 0xFFFF)                 # claims ZIP64-many entries
+    with pytest.raises(UploadError, match="more than 10,000 entries"):
+        extract_files("f.zip", bytes(forged), LIMIT)
+    assert _declared_entries(b"not a zip") is None
