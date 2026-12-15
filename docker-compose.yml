@@ -4,6 +4,9 @@ name: pixelvyne
 # scripts on this machine reach it, other devices on the network do not (the passwords below are
 # public development defaults, and the target database's user is a superuser). To publish on purpose,
 # e.g. for a VM or a second laptop on a trusted network, set PV_BIND_ADDRESS=0.0.0.0 in the shell.
+# The host ports default to 5432, 5433, 1521, 6379 and 8000; if one is taken on this machine (another
+# local PostgreSQL, say), set PV_APP_DB_PORT, PV_TARGET_DB_PORT, PV_ORACLE_PORT, PV_REDIS_PORT or
+# PV_API_PORT. Containers reach each other by service name, so only this machine's view changes.
 # The hosted stack is deploy/docker-compose.prod.yml: only Caddy is published there.
 #
 # Start-up: api and worker wait for the services they need to be healthy (not just started) and
@@ -18,7 +21,7 @@ services:
       POSTGRES_USER: pixelvyne
       POSTGRES_PASSWORD: pixelvyne
       POSTGRES_DB: pixelvyne
-    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:5432:5432"]
+    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:${PV_APP_DB_PORT:-5432}:5432"]
     volumes: [app_db_data:/var/lib/postgresql/data]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U pixelvyne -d pixelvyne"]
@@ -32,7 +35,7 @@ services:
       POSTGRES_USER: sandbox
       POSTGRES_PASSWORD: sandbox
       POSTGRES_DB: target
-    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:5433:5432"]
+    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:${PV_TARGET_DB_PORT:-5433}:5432"]
     healthcheck:
       test: ["CMD-SHELL", "pg_isready -U sandbox -d target"]
       interval: 5s
@@ -45,7 +48,7 @@ services:
       ORACLE_PASSWORD: oracle
       APP_USER: legacy
       APP_USER_PASSWORD: legacy
-    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:1521:1521"]
+    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:${PV_ORACLE_PORT:-1521}:1521"]
     volumes: [oracle_data:/opt/oracle/oradata]
     healthcheck:
       test: ["CMD", "healthcheck.sh"]
@@ -56,7 +59,7 @@ services:
 
   redis:
     image: redis:7
-    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:6379:6379"]
+    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:${PV_REDIS_PORT:-6379}:6379"]
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s
@@ -66,7 +69,7 @@ services:
     build: ./backend
     command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
     env_file: .env
-    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:8000:8000"]
+    ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:${PV_API_PORT:-8000}:8000"]
     volumes: [./backend:/code]
     restart: unless-stopped        # e.g. alembic raced a database restart: try again
     depends_on:

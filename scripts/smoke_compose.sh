@@ -2,17 +2,34 @@
 # Docker smoke test for the developer stack (PR #42): localhost-only ports, readiness, recovery.
 #
 # Run from the repository root, on a branch that has #42, with Docker running:
-#     bash scripts/smoke_compose.sh            # cleans up at the end
-#     bash scripts/smoke_compose.sh --keep     # leaves the smoke stack running
+#     bash scripts/smoke_compose.sh                       # cleans up at the end
+#     bash scripts/smoke_compose.sh --keep                # leaves the smoke stack running
+#     bash scripts/smoke_compose.sh --port-offset 10000   # host ports 15432, 15433, 11521, 16379, 18000
 # Windows: scripts/smoke_compose.ps1 does the same.
 #
 # It uses its own Compose project ("pvsmoke"): your usual containers and their data are never touched.
-# The ports are the usual ones, so stop your usual stack first (docker compose stop). At the end it
+# By default it uses the usual host ports (5432, 5433, 1521, 6379, 8000); if any is taken (your usual
+# stack, another local PostgreSQL), stop that or move all five with --port-offset. At the end it
 # removes only the pvsmoke containers and volumes (docker compose -p pvsmoke down -v).
 # No real Oracle, no Gemini: the demo engine only. The result is also written to smoke_compose_result.txt.
 set -u
 P=pvsmoke
-KEEP=0; [ "${1:-}" = "--keep" ] && KEEP=1
+KEEP=0; OFFSET=0
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --keep) KEEP=1 ;;
+    --port-offset) OFFSET="${2:-}"; shift ;;
+    *) echo "unknown option: $1"; exit 2 ;;
+  esac
+  shift
+done
+case "$OFFSET" in ''|*[!0-9]*) echo "--port-offset needs a whole number"; exit 2 ;; esac
+[ "$OFFSET" -le 50000 ] || { echo "--port-offset must be at most 50000"; exit 2; }
+# docker-compose.yml reads these (each defaults to the usual port); containers still use the usual ones.
+export PV_APP_DB_PORT=$((5432 + OFFSET)) PV_TARGET_DB_PORT=$((5433 + OFFSET)) PV_ORACLE_PORT=$((1521 + OFFSET))
+export PV_REDIS_PORT=$((6379 + OFFSET)) PV_API_PORT=$((8000 + OFFSET))
+unset PV_BIND_ADDRESS                     # the test is that the default binding is localhost
+API="http://127.0.0.1:$PV_API_PORT"
 RESULT=smoke_compose_result.txt
 : > "$RESULT"
 FAILED=0
@@ -40,8 +57,11 @@ trap cleanup EXIT
 say "PixelVyne Compose smoke test  $(date)  commit $(git rev-parse --short HEAD 2>/dev/null)"
 docker info >/dev/null 2>&1 || { fail "Docker is not running"; exit 1; }
 grep -q "health/ready" docker-compose.yml || { fail "this checkout does not have #42 (no /health/ready in docker-compose.yml)"; exit 1; }
-for port in 5432 5433 1521 6379 8000; do
-  if (exec 3<>/dev/tcp/127.0.0.1/$port) 2>/dev/null; then fail "port $port is in use: stop your usual stack (docker compose stop) and run again"; exit 1; fi
+say "host ports: app-db $PV_APP_DB_PORT, target-db $PV_TARGET_DB_PORT, oracle $PV_ORACLE_PORT, redis $PV_REDIS_PORT, api $PV_API_PORT"
+for port in $PV_APP_DB_PORT $PV_TARGET_DB_PORT $PV_ORACLE_PORT $PV_REDIS_PORT $PV_API_PORT; do
+  if (exec 3<>/dev/tcp/127.0.0.1/"$port") 2>/dev/null; then
+    fail "port $port is in use on this machine: stop what uses it, or run with --port-offset 10000"; exit 1
+  fi
 done
 if [ ! -f .env ]; then cp .env.example .env; CREATED_ENV=1; say "no .env: using a copy of .env.example (removed at the end)"; fi
 grep -q "^PV_ENV=development" .env || { fail ".env must have PV_ENV=development for this test"; exit 1; }
@@ -55,29 +75,30 @@ else
 fi
 
 say "2. ports are published on 127.0.0.1 only"
-for svc in "api 8000" "app-db 5432" "target-db 5432" "redis 6379" "oracle 1521"; do
+for svc in "api 8000 $PV_API_PORT" "app-db 5432 $PV_APP_DB_PORT" "target-db 5432 $PV_TARGET_DB_PORT" \
+           "redis 6379 $PV_REDIS_PORT" "oracle 1521 $PV_ORACLE_PORT"; do
   set -- $svc
   bound=$(dc port "$1" "$2" 2>/dev/null)
-  case "$bound" in 127.0.0.1:*) pass "$1 is published on $bound" ;; *) fail "$1 is published on '$bound'" ;; esac
+  [ "$bound" = "127.0.0.1:$3" ] && pass "$1 is published on $bound" || fail "$1 is published on '$bound' (expected 127.0.0.1:$3)"
 done
 LAN=$(hostname -I 2>/dev/null | awk '{print $1}')
 [ -z "$LAN" ] && LAN=$(ipconfig getifaddr en0 2>/dev/null || true)
 if [ -n "$LAN" ]; then
-  code=$(http "http://$LAN:8000/api/v1/health")
+  code=$(http "http://$LAN:$PV_API_PORT/api/v1/health")
   [ "$code" = "000" ] && pass "the API does not answer on the network address $LAN" || fail "the API answered $code on $LAN"
 else
   say "SKIP  no network address found for the network check"
 fi
 
 say "3. health and readiness"
-[ "$(http http://127.0.0.1:8000/api/v1/health)" = 200 ] && pass "/api/v1/health 200" || fail "/api/v1/health"
-[ "$(http http://127.0.0.1:8000/api/v1/health/ready)" = 200 ] && pass "/api/v1/health/ready 200" || fail "/api/v1/health/ready"
+[ "$(http $API/api/v1/health)" = 200 ] && pass "/api/v1/health 200" || fail "/api/v1/health"
+[ "$(http $API/api/v1/health/ready)" = 200 ] && pass "/api/v1/health/ready 200" || fail "/api/v1/health/ready"
 
 say "4. the worker runs a job"
-job=$(curl -s -X POST "http://127.0.0.1:8000/api/v1/jobs/ping?seconds=1" | sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p')
+job=$(curl -s -X POST "$API/api/v1/jobs/ping?seconds=1" | sed -n 's/.*"job_id":"\([^"]*\)".*/\1/p')
 state=""
 for _ in $(seq 1 30); do
-  state=$(curl -s "http://127.0.0.1:8000/api/v1/jobs/$job" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')
+  state=$(curl -s "$API/api/v1/jobs/$job" | sed -n 's/.*"status":"\([^"]*\)".*/\1/p')
   [ "$state" = succeeded ] && break; sleep 2
 done
 [ "$state" = succeeded ] && pass "a test job ran on the worker" || fail "the test job ended as '$state'"
@@ -85,13 +106,13 @@ done
 say "5. the API reports a database outage, and recovers without a restart"
 api_restarts=$(restarts api)
 dc stop app-db >/dev/null 2>&1
-[ "$(http http://127.0.0.1:8000/api/v1/health/ready)" = 503 ] && pass "/health/ready 503 with app-db stopped" || fail "/health/ready did not answer 503"
-[ "$(http http://127.0.0.1:8000/api/v1/health)" = 200 ] && pass "/health still 200 (liveness)" || fail "/health"
+[ "$(http $API/api/v1/health/ready)" = 503 ] && pass "/health/ready 503 with app-db stopped" || fail "/health/ready did not answer 503"
+[ "$(http $API/api/v1/health)" = 200 ] && pass "/health still 200 (liveness)" || fail "/health"
 wait_health api unhealthy 240 && pass "api turned unhealthy" || fail "api stayed $(health api)"
 dc start app-db >/dev/null 2>&1
 if wait_health app-db healthy 120 && wait_health api healthy 240; then pass "api healthy again"; else fail "api is $(health api)"; fi
 [ "$(restarts api)" = "$api_restarts" ] && pass "api recovered without restarting" || say "NOTE  api restarted $(restarts api) time(s)"
-[ "$(http http://127.0.0.1:8000/api/v1/health/ready)" = 200 ] && pass "/health/ready 200 again" || fail "/health/ready after recovery"
+[ "$(http $API/api/v1/health/ready)" = 200 ] && pass "/health/ready 200 again" || fail "/health/ready after recovery"
 
 say "6. a stopped worker is restarted"
 before=$(restarts worker)

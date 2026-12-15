@@ -39,6 +39,15 @@ def test_every_developer_port_is_published_on_localhost_unless_asked_otherwise()
             assert port.startswith(LOCAL), f"{name} publishes {port!r} on every interface"
 
 
+def test_every_developer_host_port_can_be_moved_and_defaults_to_the_usual_one():
+    services = _load(DEV)["services"]
+    expected = {"app-db": ("PV_APP_DB_PORT", 5432, 5432), "target-db": ("PV_TARGET_DB_PORT", 5433, 5432),
+                "oracle": ("PV_ORACLE_PORT", 1521, 1521), "redis": ("PV_REDIS_PORT", 6379, 6379),
+                "api": ("PV_API_PORT", 8000, 8000)}
+    for name, (variable, default, inside) in expected.items():
+        assert _ports(services[name]) == [f"{LOCAL}${{{variable}:-{default}}}:{inside}"], name
+
+
 def test_the_worker_publishes_nothing():
     assert not _load(DEV)["services"]["worker"].get("ports")
 
