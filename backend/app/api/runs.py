@@ -24,6 +24,7 @@ from app.api.schemas import RunCreated, RunInput, RunOut, RunSummary
 from app.database.models import Job, MigrationRunRecord, Project
 from app.database.session import get_db
 from app.orchestration import migration_runs as runs
+from app.orchestration.job_tracking import reconcile
 from app.security.auth import Actor, audit, current_actor
 
 router = APIRouter(prefix="/api/v1", tags=["migration runs"])
@@ -80,14 +81,25 @@ def list_runs(project_id: uuid.UUID, limit: int = Query(20, ge=1, le=100),
     return [_summary(r) for r in rows]
 
 
+def _stage_and_progress(run: MigrationRunRecord, job: Job | None) -> tuple[str | None, int]:
+    """Stage text and percent. The run is the source of truth: once it has finished they follow its
+    status (done and 100 for a completed run), whatever its job row still says."""
+    if run.status == "completed":
+        return "done", 100
+    if run.status in ("failed", "cancelled"):
+        return "stopped", job.progress if job else 0
+    return (job.stage, job.progress) if job else (None, 0)
+
+
 @router.get("/runs/{run_id}", response_model=RunOut)
 def get_run(run_id: uuid.UUID, db: Session = Depends(get_db)) -> RunOut:
     run = _run_or_404(db, run_id)
     job = db.get(Job, run.job_id) if run.job_id else None
     if job is not None:
         db.refresh(job)
-    return RunOut(**_summary(run).model_dump(), job_id=run.job_id,
-                  stage=job.stage if job else None, progress=job.progress if job else 0,
+        reconcile(db, job)                 # a job left behind by its finished run is brought into step
+    stage, progress = _stage_and_progress(run, job)
+    return RunOut(**_summary(run).model_dump(), job_id=run.job_id, stage=stage, progress=progress,
                   inputs=[RunInput(**{k: i[k] for k in ("path", "sha256", "size_bytes")}) for i in run.inputs],
                   result=run.result)
 
