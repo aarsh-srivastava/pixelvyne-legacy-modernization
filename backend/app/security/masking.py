@@ -217,14 +217,18 @@ def is_sensitive_key(key: str) -> bool:
 #: text after it ("failed: secret=..." still finds "secret").
 _NAME_SEP = re.compile(r"\b(?P<name>[A-Za-z_][\w.-]*)(?P<sep>[\"']?\s*(?::(?!=)|=(?!=))\s*)")
 #: The value given to a sensitive name: a known scheme word kept, then the value quoted or bare.
+#: A quoted value ends at the first quote of its own kind that is not escaped (\" or \' inside it stays).
+_QUOTED = r"\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'"
 _KEYED_VALUE = re.compile(r"(?P<scheme>(?:bearer|basic|token|digest)\s+)?"
-                          r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;&'\"<>(){}\[\]]+)", re.IGNORECASE)
+                          r"(?P<value>" + _QUOTED + r"|[^\s,;&'\"<>(){}\[\]]+|[\"'][^\r\n]*)", re.IGNORECASE)
+#: (The last form is a quoted value that never closes, e.g. a message cut short: the rest of the line.)
 #: An Authorization value, whatever its scheme (Bearer, Basic, OAuth, Negotiate, NTLM, Digest, AWS4-...):
 #: quoted, or bare. A bare value on a header line runs to the end of the line, quotes included (Digest's
 #: username="u", realm="r", ...); when the header itself sits inside a quoted string ('Authorization: x'),
-#: it stops at that string's closing quote. Its first word is kept as the scheme when more follows;
-#: everything after it is the credential.
-_AUTH_VALUE = re.compile(r"(?P<q>[\"'])(?P<quoted>[^\"'\r\n]*)(?P=q)|(?P<bare>[^\r\n]+)")
+#: it stops at that string's closing quote. Escaped quotes (\" \') never end a value, and a quoted value
+#: that never closes runs to the end of the line. Its first word is kept as the scheme when more
+#: follows; everything after it is the credential.
+_AUTH_VALUE = re.compile(r"(?P<quoted>" + _QUOTED + r")|(?P<bare>[^\r\n]+)")
 _SCHEME = re.compile(r"(?P<scheme>[A-Za-z][\w.-]*\s+)(?=\S)")
 #: A value already masked (after any scheme word): left as it is, so masking twice changes nothing.
 _ALREADY = re.compile(r"(?:[A-Za-z][\w.-]*\s+)?[\"']?" + re.escape(REDACTED))
@@ -260,6 +264,19 @@ def _is_authorization(name: str) -> bool:
     return "authorization" in words or ("auth", "header") in zip(words, words[1:]) or words == ["auth"]
 
 
+def _closing_quote(text: str, quote: str) -> int | None:
+    """Where ``quote`` first appears in ``text`` unescaped (a backslash escapes the next character)."""
+    i = 0
+    while i < len(text):
+        if text[i] == "\\":
+            i += 2
+            continue
+        if text[i] == quote:
+            return i
+        i += 1
+    return None
+
+
 def _masked_auth(value: str) -> str:
     """An Authorization value with its scheme word kept and the credential masked."""
     value = value.rstrip()
@@ -279,20 +296,24 @@ def mask_keyed_text(text: str) -> str:
             v = _AUTH_VALUE.match(text, m.end())
             if v is None:
                 continue
-            if v.group("q"):
-                if not v.group("quoted").strip():
+            if v.group("quoted"):
+                quote, inner = v.group("quoted")[0], v.group("quoted")[1:-1]
+                if not inner.strip():
                     continue
-                masked = v.group("q") + _masked_auth(v.group("quoted")) + v.group("q")
-                end = v.end()
+                masked, end = quote + _masked_auth(inner) + quote, v.end()
             else:
                 bare = v.group("bare")
                 opened = text[m.start() - 1] if m.start() and text[m.start() - 1] in "\"'" else ""
-                if opened and opened in bare:                 # inside a quoted string: stop at its end
-                    bare = bare[:bare.index(opened)]
+                if m.group("sep").startswith(opened):         # the name had its own quotes ("Authorization": ...)
+                    opened = ""
+                if opened:                                    # one string holds name and value: stop at its end
+                    close = _closing_quote(bare, opened)
+                    bare = bare if close is None else bare[:close]
                 bare = bare.rstrip()
                 if not bare:
                     continue
-                masked, end = _masked_auth(bare), v.start() + len(bare)
+                lead = bare[0] if bare[0] in "\"'" else ""   # a quoted value that never closes: keep its quote
+                masked, end = lead + _masked_auth(bare[len(lead):]), v.start() + len(bare)
             out.append(text[done:m.end()] + masked)
             done = end
             continue
@@ -301,7 +322,9 @@ def mask_keyed_text(text: str) -> str:
             continue
         value = v.group("value")
         quote = value[0] if value[0] in "\"'" else ""
-        out.append(text[done:v.start("value")] + quote + REDACTED + quote)
+        closed = quote if len(value) > 1 and value.endswith(quote) and _closing_quote(value[1:], quote) == len(value) - 2 \
+            else ""
+        out.append(text[done:v.start("value")] + quote + REDACTED + closed)
         done = v.end()
     text = "".join(out) + text[done:]
     return _BEARER.sub(_bearer, text)

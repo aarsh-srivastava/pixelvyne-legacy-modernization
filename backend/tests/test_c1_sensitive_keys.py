@@ -295,3 +295,42 @@ def test_values_under_sensitive_keys_are_masked_when_stored(api, app_db):
         _no_plain(json.dumps(run.result))
         assert run.result["objects"][0]["evidence"]["headers"] == {"Authorization": REDACTED}
         assert db.get(Job, run.job_id).result == {"nested": [{"access_token": REDACTED}]}
+
+
+# ------------------------------------------------------------------ escaped and unclosed quotes (review, 15 Dec)
+
+@pytest.mark.parametrize("text, expected", [
+    # JSON: the Digest parameters' quotes are escaped inside the value's own quotes
+    (r'{"Authorization": "Digest username=\"alice\", realm=\"r\", nonce=\"dcd98b7102dd\", response=\"6629fae49393\""}',
+     f'{{"Authorization": "Digest {REDACTED}"}}'),
+    # the same with single quotes
+    (r"{'Authorization': 'Digest username=\'alice\', response=\'6629fae49393\''}",
+     f"{{'Authorization': 'Digest {REDACTED}'}}"),
+    # one quoted string holding the header line
+    (r"h = 'Authorization: Digest username=\'alice\', response=\'6629fae49393\''",
+     f"h = 'Authorization: Digest {REDACTED}'"),
+    # the other kind of quote inside a quoted value
+    ('''{"Authorization": "Digest realm='r', response='6629fae49393'"}''', f'{{"Authorization": "Digest {REDACTED}"}}'),
+    # an escaped backslash right before the closing quote: the value ends there
+    (r'{"Authorization": "OAuth tok\\", "n": 1}', f'{{"Authorization": "OAuth {REDACTED}", "n": 1}}'),
+    # cut short: the quote never closes, so the rest of the line is the value
+    (r'{"Authorization": "Digest username=\"alice\", response=\"6629fae4', f'{{"Authorization": "Digest {REDACTED}'),
+    # the same rules for other sensitive names
+    (r'{"client_secret": "ab\"cd\"ef6629", "n": 1}', f'{{"client_secret": "{REDACTED}", "n": 1}}'),
+    (r"{'api_key': 'ab\'cd\'ef6629', 'n': 1}", f"{{'api_key': '{REDACTED}', 'n': 1}}"),
+    ('{"client_secret": "abc12345 cut sho', f'{{"client_secret": "{REDACTED}'),
+])
+def test_escaped_and_unclosed_quotes_never_leave_part_of_a_credential(text, expected):
+    from app.security.masking import mask
+
+    shown = mask(text)
+    assert shown == expected
+    assert mask(shown) == shown
+    for part in ("alice", "dcd98b7102dd", "6629fae4", "6629", "ab\\", "abc12345"):
+        assert part not in shown, part
+
+
+def test_an_empty_quoted_value_is_left_as_it_is():
+    from app.security.masking import mask
+
+    assert mask('x "token": "", y') == 'x "token": "", y'
