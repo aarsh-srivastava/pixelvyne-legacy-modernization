@@ -20,4 +20,8 @@ regexes = [
   '''AIzaSyA1234567890abcdefghij''',
   # backend/tests/test_c2_run_job_consistency.py (#41): a run's password must be masked in a repaired job
   '''RepairedPw_8842''',
+  # backend/tests/test_c1_sensitive_keys.py and app/security/masking.py (#40): a made-up Stripe-style
+  # value that must still be masked after a spaced "=" (it is not a SQL name: too many digits)
+  '''sk_live_51HxYz9AbCdEf''',
+  '''sk_live_51HxYz\.\.\.''',
 ]
