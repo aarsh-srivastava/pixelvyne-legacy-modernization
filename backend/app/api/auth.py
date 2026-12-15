@@ -26,6 +26,7 @@ from app.database.models import AuditEvent, User, UserSession
 from app.database.session import get_db
 from app.security import auth
 from app.security.auth import Actor, current_actor, needs
+from app.security.masking import mask, mask_deep
 
 router = APIRouter(prefix="/api/v1", tags=["auth"])
 Role = Literal["viewer", "engineer", "admin"]
@@ -78,14 +79,28 @@ class AuditOut(BaseModel):
     ip: str | None
 
 
+#: What a failed login records instead of text that is not an email address: people type their
+#: password into the email field, and the audit trail must never keep it (P3 audit, 15 Dec).
+NOT_AN_EMAIL = "(not an email address)"
+
+
+def _recorded_email(typed: str) -> str:
+    """The email a failed login is recorded under: as typed (normalised) if it is shaped like the
+    accounts' emails (UserCreate's rule), else NOT_AN_EMAIL."""
+    import re
+
+    email = auth.normal_email(typed)[:254]
+    return email if re.fullmatch(r"[^@\s]+@[^@\s]+", email) else NOT_AN_EMAIL
+
+
 @router.post("/auth/login", response_model=Me)
 def login(body: Login, request: Request, response: Response, db: Session = Depends(get_db)) -> Me:
     if not settings.auth_enabled:
         return Me(email=auth.LOCAL.email, name=auth.LOCAL.name, role="admin", auth_enabled=False)
     signed = auth.sign_in(db, body.email, body.password)
     if signed is None:
-        auth.audit(db, None, "login_failed", detail={"email": auth.normal_email(body.email)[:254]}, request=request,
-                   email=auth.normal_email(body.email)[:254])
+        typed = _recorded_email(body.email)
+        auth.audit(db, None, "login_failed", detail={"email": typed}, request=request, email=typed)
         raise HTTPException(status.HTTP_401_UNAUTHORIZED, auth.WRONG)
     user, token = signed
     auth.set_cookie(response, token)
@@ -156,5 +171,18 @@ def change_user(user_id: uuid.UUID, body: UserChange, request: Request, db: Sess
 
 @router.get("/audit", response_model=list[AuditOut])
 def audit_trail(limit: int = Query(100, ge=1, le=1000), db: Session = Depends(get_db),
-                actor: Actor = Depends(needs("admin"))) -> list[AuditEvent]:
-    return list(db.scalars(select(AuditEvent).order_by(AuditEvent.at.desc()).limit(limit)).all())
+                actor: Actor = Depends(needs("admin"))) -> list[AuditOut]:
+    """Newest first. Details hold names, counts and statuses by design; they are masked again on the
+    way out all the same (P3, 15 Dec), so an older row is never shown with a credential in it."""
+    rows = db.scalars(select(AuditEvent).order_by(AuditEvent.at.desc()).limit(limit)).all()
+    shown = []
+    for row in rows:
+        out = AuditOut.model_validate(row)
+        actor, detail = out.actor, out.detail
+        if out.action == "login_failed":      # rows from before _recorded_email: never show what was typed
+            actor = _recorded_email(actor) if actor != NOT_AN_EMAIL else actor
+            if isinstance(detail, dict) and isinstance(detail.get("email"), str) and detail["email"] != NOT_AN_EMAIL:
+                detail = {**detail, "email": _recorded_email(detail["email"])}
+        shown.append(out.model_copy(update={"actor": mask(actor) or "", "target_id": mask(out.target_id),
+                                            "detail": mask_deep(detail)}))
+    return shown
