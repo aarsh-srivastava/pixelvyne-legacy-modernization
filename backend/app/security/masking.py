@@ -166,7 +166,13 @@ def mask(text: str | None, extra: Iterable[str] = ()) -> str | None:
     (mask_keyed_text) and by value (see the module). For code, use mask_code."""
     if not text:
         return text
-    return mask_code(mask_keyed_text(redact(text) or ""), extra)
+    return _GLUED.sub(REDACTED, mask_code(mask_keyed_text(redact(text) or ""), extra) or "")
+
+
+#: Letters or digits stuck to REDACTED are the rest of a secret masked only in part (a value-based
+#: rule cut a fragment out, or redact() took "Bearer" for the value): they go with it. Punctuation
+#: after it ("<redacted>." or "<redacted>,") is kept. Messages only: code keeps mask_code's result.
+_GLUED = re.compile(re.escape(REDACTED) + r"[A-Za-z0-9][A-Za-z0-9._~+/=-]*")
 
 
 def mask_code(text: str | None, extra: Iterable[str] = ()) -> str | None:
@@ -225,12 +231,16 @@ def is_sensitive_key(key: str) -> bool:
 #: In text: a name followed by '=' or ':' (never ':=' or '==': PL/SQL assignments and comparisons).
 #: Only the name and its separator are matched, so a name that is not sensitive never swallows the
 #: text after it ("failed: secret=..." still finds "secret").
-_NAME_SEP = re.compile(r"\b(?P<name>[A-Za-z_][\w.-]*)(?P<sep>[\"']?\s*(?::(?!=)|=(?!=))\s*)")
+_NAME_SEP = re.compile(r"\b(?P<name>[A-Za-z_][\w.-]*)(?P<sep>[\"']?[ \t]*(?::(?!=)|=(?!=))[ \t]*)")
+#: (Spaces and tabs only around the separator: a name never takes its value from the next line.)
 #: The value given to a sensitive name: a known scheme word kept, then the value quoted or bare.
 #: A quoted value ends at the first quote of its own kind that is not escaped (\" or \' inside it stays).
 _QUOTED = r"\"(?:\\.|[^\"\\\r\n])*\"|'(?:\\.|[^'\\\r\n])*'"
 _KEYED_VALUE = re.compile(r"(?P<scheme>(?:bearer|basic|token|digest)\s+)?"
-                          r"(?P<value>" + _QUOTED + r"|[^\s,;&'\"<>(){}\[\]]+|[\"'][^\r\n]*)", re.IGNORECASE)
+                          r"(?P<value>" + _QUOTED + r"|(?:[^\s,;&'\"<>(){}\[\]]|" + re.escape(REDACTED) + r")+"
+                          r"|[\"'][^\r\n]*)", re.IGNORECASE)
+#: (A bare value runs through any REDACTED inside it: "x<redacted>" and "<redacted>tail" are one value,
+#: masked whole, so masking twice changes nothing.)
 #: (The last form is a quoted value that never closes, e.g. a message cut short: the rest of the line.)
 #: An Authorization value, whatever its scheme (Bearer, Basic, OAuth, Negotiate, NTLM, Digest, AWS4-...):
 #: quoted, or bare. A bare value on a header line runs to the end of the line, quotes included (Digest's
@@ -240,13 +250,13 @@ _KEYED_VALUE = re.compile(r"(?P<scheme>(?:bearer|basic|token|digest)\s+)?"
 #: follows; everything after it is the credential.
 _AUTH_VALUE = re.compile(r"(?P<quoted>" + _QUOTED + r")|(?P<bare>[^\r\n]+)")
 _SCHEME = re.compile(r"(?P<scheme>[A-Za-z][\w.-]*\s+)(?=\S)")
-#: A value already masked (after any scheme word): left as it is, so masking twice changes nothing.
-_ALREADY = re.compile(r"(?:[A-Za-z][\w.-]*\s+)?[\"']?" + re.escape(REDACTED))
+# A value counts as masked only when it is exactly REDACTED (masking it again gives the same text):
+# "<redacted>tail" is the tail of a secret an older, value-based rule cut short, and is masked whole.
 #: "Bearer <value>" anywhere, whatever names it. Written as the scheme ("Bearer", "BEARER"), any value
 #: is a credential, however short. In lower case ("bearer") it is more often a plain word, so the
 #: value must look like a token (a digit or one of ._~+/=-, mixed case, or 8 characters or more).
 #: Either way a few ordinary words after it are left alone ("Bearer token missing", "bearer of").
-_BEARER = re.compile(r"\b(?P<word>bearer)(?P<gap>\s+)(?!" + re.escape(REDACTED) + r")(?P<value>[A-Za-z0-9._~+/=-]+)",
+_BEARER = re.compile(r"\b(?P<word>bearer)(?P<gap>\s+)(?P<value>(?:[A-Za-z0-9._~+/=-]|" + re.escape(REDACTED) + r")*)",
                      re.IGNORECASE)
 _BEARER_PLAIN_WORDS = frozenset({
     "token", "tokens", "auth", "authentication", "authorization", "scheme", "header", "headers", "credential",
@@ -262,6 +272,10 @@ def _token_like(value: str) -> bool:
 
 def _bearer(m: re.Match[str]) -> str:
     word, value = m.group("word"), m.group("value")
+    if value in ("", REDACTED):
+        return m.group(0)
+    if REDACTED in value:                                     # part of a secret cut short: all of it
+        return f"{word}{m.group('gap')}{REDACTED}"
     if value.lower() in _BEARER_PLAIN_WORDS:
         return m.group(0)
     if word == "bearer" and not _token_like(value):          # lower case: a plain word unless token-like
@@ -300,7 +314,7 @@ def mask_keyed_text(text: str) -> str:
     *password* and URL rules."""
     out, done = [], 0
     for m in _NAME_SEP.finditer(text):
-        if m.start() < done or not is_sensitive_key(m.group("name")) or _ALREADY.match(text, m.end()):
+        if m.start() < done or not is_sensitive_key(m.group("name")):
             continue
         if _is_authorization(m.group("name")):
             v = _AUTH_VALUE.match(text, m.end())
@@ -328,7 +342,7 @@ def mask_keyed_text(text: str) -> str:
             done = end
             continue
         v = _KEYED_VALUE.match(text, m.end())
-        if v is None or v.group("value").strip("\"'") in ("", REDACTED) or _sql_name(v.group("value"), m.group("sep")):
+        if v is None or v.group("value").strip("\"':=") in ("", REDACTED) or _sql_name(v.group("value"), m.group("sep")):
             continue
         value = v.group("value")
         quote = value[0] if value[0] in "\"'" else ""

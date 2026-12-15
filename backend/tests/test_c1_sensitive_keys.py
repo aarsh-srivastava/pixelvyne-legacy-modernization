@@ -387,3 +387,149 @@ def test_a_fix_checks_shown_code_is_masked_as_code():
 
     assert mask_code(CODE) == CODE
     assert mask_code("ALTER USER x IDENTIFIED BY hunter2abc") == f"ALTER USER x IDENTIFIED BY {REDACTED}"
+
+
+# ------------------------------------------------------------------ verification before C2 (15 Dec)
+
+@pytest.mark.parametrize("text, expected", [
+    # a value that only starts or ends with the marker is the rest of a secret: masked whole
+    (f"token={REDACTED}secretTail", f"token={REDACTED}"),
+    (f"token=x{REDACTED}", f"token={REDACTED}"),
+    (f"api_key: '{REDACTED}more'", f"api_key: '{REDACTED}'"),
+    (f'{{"client_secret": "{REDACTED}more", "n": 1}}', f'{{"client_secret": "{REDACTED}", "n": 1}}'),
+    (f"Authorization: Bearer {REDACTED}leftover99", f"Authorization: Bearer {REDACTED}"),
+    (f"Authorization: Bearer {REDACTED} leftover99", f"Authorization: Bearer {REDACTED}"),
+    (f"Bearer {REDACTED}abc123", f"Bearer {REDACTED}"),
+    (f"password=Bearer {REDACTED}tail", f"password={REDACTED} {REDACTED}"),   # redact() took "Bearer" as the value
+    # exactly masked values stay as they are
+    (f"token={REDACTED}", f"token={REDACTED}"), (f"Bearer {REDACTED}", f"Bearer {REDACTED}"),
+    (f"token: Bearer {REDACTED}", f"token: Bearer {REDACTED}"), (f"done: {REDACTED}.", f"done: {REDACTED}."),
+    (f"value {REDACTED}, next", f"value {REDACTED}, next"),
+    # a name never takes its value from the next line
+    ("bearer=bearer\n:tail", "bearer=bearer\n:tail"),
+])
+def test_a_value_counts_as_masked_only_when_it_is_exactly_the_marker(text, expected):
+    from app.security.masking import mask
+
+    assert mask(text) == expected
+    assert mask(expected) == expected
+
+
+def test_a_fragment_cut_out_of_a_known_secret_leaves_no_tail():
+    from app.security.masking import mask, secrets_in_use
+
+    with secrets_in_use("postgresql://u:RunOnlySecret42@h/db"):
+        shown = mask("connect failed for RunOnlySec... (password RunOnlySecret42xyz)")
+    assert "Secret42" not in shown and "xyz" not in shown and "RunOnlySec" not in shown
+
+
+def _fuzz_corpus(seed: int, size: int) -> list[str]:
+    import itertools
+    import random
+
+    names = ["token", "api_key", "X-Api-Key", "client_secret", "Authorization", "Proxy-Authorization", "auth",
+             "password", "secret", "access_token", "status", "key", "prompt_tokens", "u.token", "bearer"]
+    seps = ["=", ": ", " = ", ":", '": "', "='", "\t=\t"]
+    values = ["abc123", "p_token", ":new_key", "'q'", REDACTED, f"{REDACTED}x", f"x{REDACTED}", f"Bearer {REDACTED}tail",
+              "Bearer x", "Basic dXNlcjpwYXNz", "OAuth abc def", r'Digest u=\"a\", r=\"b\"', "NULL", "", f"{REDACTED}{REDACTED}"]
+    tails = ["", " next=1", "\nstatus=401", '"}', "'", "; x", "\n:tail"]
+    corpus = [f"{n}{s}{v}{t}" for n, s, v, t in itertools.product(names, seps, values, tails)]
+    words = ["Bearer", "bearer", "token", "=", ":", " ", "'", '"', "\\", REDACTED, "abc123", "p_x", ":b", "Authorization",
+             "Basic", "postgresql://u:pw123456@h/db", "IDENTIFIED BY s3cret", "password=hunter2", "\n", ",", "OAuth",
+             "tail", ".", "\t"]
+    rng = random.Random(seed)
+    return corpus + ["".join(rng.choice(words) for _ in range(rng.randint(1, 14))) for _ in range(size)]
+
+
+def test_masking_twice_never_changes_anything():
+    """A fixed sample of the 15 Dec check (358,048 strings and 10,000 documents there, 0 differences)."""
+    import random
+
+    from app.security.masking import mask, mask_code
+
+    corpus = _fuzz_corpus(15, 8000)
+    assert [x for x in corpus if mask(mask(x)) != mask(x)] == []
+    assert [x for x in corpus if mask_code(mask_code(x)) != mask_code(x)] == []
+    rng = random.Random(15)
+
+    def doc(depth=0):
+        r = rng.random()
+        if depth > 3 or r < 0.4:
+            return rng.choice(corpus)
+        if r < 0.7:
+            return {rng.choice(["token", "code", "target_code", "reason", "rows", "Authorization", "status"]): doc(depth + 1)
+                    for _ in range(rng.randint(1, 4))}
+        return [doc(depth + 1) for _ in range(rng.randint(0, 3))]
+    docs = [doc() for _ in range(1500)]
+    assert [d for d in docs if mask_deep(mask_deep(d)) != mask_deep(d)] == []
+
+
+def _poisoned_sample():
+    import copy
+
+    run = copy.deepcopy(json.loads(FIXTURE.read_text(encoding="utf-8")))
+    kept = ("object_id", "status", "route", "handling", "kind", "contract_version")
+
+    def poison(value):
+        if isinstance(value, dict):
+            return {k: v if k in kept else poison(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [poison(v) for v in value]
+        if isinstance(value, str) and len(value) > 12 and " " in value:
+            return value + " token=abc12345 Authorization: Bearer xyz987 postgresql://u:pw999999@h/db"
+        return value
+    return run, poison(run)
+
+
+def test_masking_keeps_the_result_s_shape_and_contract():
+    from app.contracts import MigrationRun
+
+    def shape(value):
+        if isinstance(value, dict):
+            return {k: shape(v) for k, v in value.items()}
+        if isinstance(value, list):
+            return [shape(v) for v in value]
+        return type(value).__name__
+    clean, dirty = _poisoned_sample()
+    masked = mask_deep(dirty)
+    assert shape(masked) == shape(dirty) == shape(clean)
+    MigrationRun.model_validate(masked)                                   # still a contract-0.8 run
+    MigrationRun.model_validate(mask_deep(clean))
+
+
+def test_outside_code_no_test_secret_is_left_and_code_keeps_its_rules():
+    from app.security.masking import CODE_KEYS
+
+    _, dirty = _poisoned_sample()
+    left: set[str] = set()
+
+    def walk(value, key=None):
+        if isinstance(value, dict):
+            for k, v in value.items():
+                walk(v, k)
+        elif isinstance(value, list):
+            for v in value:
+                walk(v, key)
+        elif isinstance(value, str):
+            assert "pw999999" not in value, key                      # a URL password: masked in code too
+            if "abc12345" in value or "xyz987" in value:
+                left.add(key)
+    walk(mask_deep(dirty))
+    assert left <= CODE_KEYS                                          # code: shape and known values only (#40 review)
+
+
+def test_the_html_report_is_safe_and_unchanged_for_clean_results():
+    import html as html_lib
+
+    from app.orchestration.migration_runs import report_html
+
+    clean, _ = _poisoned_sample()
+    assert report_html(mask_deep(clean)) == report_html(clean)       # nothing to mask: byte-identical
+    dirty = json.loads(json.dumps(clean))
+    dirty["objects"][0]["reason"] = "failed: token=abc12345 postgresql://u:pw999999@h/db <script>alert(1)</script>"
+    dirty["objects"][1]["reason"] = 'Authorization: Bearer xyz987 & "quoted" <b>bold</b>'
+    out = report_html(mask_deep(dirty))
+    assert not [s for s in ("abc12345", "pw999999", "xyz987") if s in out]
+    assert html_lib.escape(REDACTED) in out and REDACTED not in out    # shown as text, never as a tag
+    assert "&amp;lt;" not in out and "&amp;amp;" not in out           # never escaped twice
+    assert "<script>alert(1)" not in out and "<b>bold" not in out
