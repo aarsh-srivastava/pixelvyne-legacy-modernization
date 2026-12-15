@@ -53,6 +53,14 @@ docker compose ps                    # wait until oracle shows (healthy)
 The `api` container runs `alembic upgrade head` on start, so the platform tables
 exist as soon as it is up. API docs: <http://localhost:8000/docs>
 
+The ports (5432, 5433, 1521, 6379, 8000) are published on `127.0.0.1` only: this machine's
+browser, DB tools and scripts reach them, other devices on the network do not, because the
+passwords are public development defaults. To reach them from a VM or another machine on a
+trusted network, start the stack with `PV_BIND_ADDRESS=0.0.0.0` set in the shell.
+The `api` and `worker` wait for their databases and Redis to be healthy and restart if they stop;
+the worker does not wait for Oracle (the demo engine never uses it), so the demo works before
+Oracle has finished its first start.
+
 Then, from your laptop:
 
 ```bash
