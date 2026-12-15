@@ -60,7 +60,7 @@ def test_api_and_worker_wait_for_healthy_dependencies_and_restart():
 
 
 def test_the_worker_does_not_wait_minutes_for_oracle():
-    """The demo engine never connects to Oracle; a live run before Oracle is up fails with a message."""
+    """The demo engine never connects to Oracle; live runs are started once Oracle is healthy (README)."""
     assert _load(DEV)["services"]["worker"]["depends_on"]["oracle"] == {"condition": "service_started"}
 
 
@@ -84,3 +84,48 @@ def test_the_worker_keeps_retrying_the_broker_at_start_up():
     from app.worker import celery_app
 
     assert celery_app.conf.broker_connection_retry_on_startup is True
+
+
+# ------------------------------------------------------------------ readiness (audit, 15 Dec)
+
+def test_both_stacks_check_the_api_for_readiness_not_just_liveness():
+    for path in (DEV, PROD):
+        test = " ".join(_load(path)["services"]["api"]["healthcheck"]["test"])
+        assert "/api/v1/health/ready" in test, path.name
+
+
+def test_health_stays_200_and_ready_is_503_while_a_dependency_is_down(monkeypatch):
+    from fastapi.testclient import TestClient
+
+    from app import main
+
+    class Down:
+        def connect(self):
+            raise ConnectionError("app-db went away")
+
+    class Up:
+        def ping(self):
+            return True
+
+    monkeypatch.setattr(main.redis.Redis, "from_url", staticmethod(lambda *a, **k: Up()))
+    client = TestClient(main.app)
+    monkeypatch.setattr(main, "engine", Down())
+    health, ready = client.get("/api/v1/health"), client.get("/api/v1/health/ready")
+    assert health.status_code == 200 and health.json()["status"] == "degraded"
+    assert ready.status_code == 503 and ready.json()["checks"]["app_db"] == "error: ConnectionError"
+
+    class Fine:
+        def connect(self):
+            class Conn:
+                def __enter__(self):
+                    return self
+
+                def __exit__(self, *exc):
+                    return False
+
+                def execute(self, statement):
+                    return None
+            return Conn()
+    monkeypatch.setattr(main, "engine", Fine())
+    assert client.get("/api/v1/health/ready").status_code == 200
+    assert client.get("/api/v1/health").json()["status"] == "ok"

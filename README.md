@@ -59,7 +59,8 @@ passwords are public development defaults. To reach them from a VM or another ma
 trusted network, start the stack with `PV_BIND_ADDRESS=0.0.0.0` set in the shell.
 The `api` and `worker` wait for their databases and Redis to be healthy and restart if they stop;
 the worker does not wait for Oracle (the demo engine never uses it), so the demo works before
-Oracle has finished its first start.
+Oracle has finished its first start. Live runs (`PV_ENGINE=live`) need Oracle: start them only once
+`docker compose ps` shows oracle as healthy, or they fail when they first try to reach it.
 
 Then, from your laptop:
 
@@ -87,7 +88,7 @@ docker compose run --rm api pytest -q
 ```
 backend/
   app/
-    main.py              FastAPI app, CORS, /api/v1/health
+    main.py              FastAPI app, CORS, /api/v1/health (liveness) and /health/ready (readiness)
     config.py            settings from env (.env via docker-compose)
     worker.py            Celery app
     api/                 REST routes + response schemas

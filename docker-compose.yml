@@ -8,7 +8,8 @@ name: pixelvyne
 #
 # Start-up: api and worker wait for the services they need to be healthy (not just started) and
 # restart if they stop. The worker does not wait for Oracle to be healthy: the default (demo) engine
-# never connects to it, and a live run started before Oracle is up fails with a clear message.
+# never connects to it. A live run (PV_ENGINE=live) started before Oracle is healthy fails when it
+# first tries to reach Oracle: start live runs once `docker compose ps` shows oracle (healthy).
 
 services:
   app-db:                      # platform metadata: projects, files, jobs, IR, results
@@ -72,7 +73,7 @@ services:
       app-db: { condition: service_healthy }
       redis: { condition: service_healthy }
     healthcheck:
-      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/v1/health', timeout=3).status == 200 else 1)"]
+      test: ["CMD", "python", "-c", "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://localhost:8000/api/v1/health/ready', timeout=3).status == 200 else 1)"]
       interval: 15s
       timeout: 5s
       retries: 10
@@ -88,7 +89,7 @@ services:
       app-db: { condition: service_healthy }
       redis: { condition: service_healthy }
       target-db: { condition: service_healthy }   # the demo engine's throwaway target per run
-      oracle: { condition: service_started }      # only live runs use it; not worth minutes of waiting
+      oracle: { condition: service_started }      # only live runs use it: start those once it is healthy
     healthcheck:
       test: ["CMD-SHELL", "celery -A app.worker:celery_app inspect ping --timeout 5 -d celery@$$HOSTNAME | grep -q pong"]
       interval: 30s
