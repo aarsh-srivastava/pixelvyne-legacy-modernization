@@ -162,10 +162,20 @@ def active_secrets(extra: Iterable[str] = ()) -> tuple[str, ...]:
 
 
 def mask(text: str | None, extra: Iterable[str] = ()) -> str | None:
-    """``text`` with every credential masked: by shape (redact) and by value (see the module)."""
+    """``text`` with every credential masked: by shape (redact), by the names values are given to
+    (mask_keyed_text) and by value (see the module). For code, use mask_code."""
     if not text:
         return text
-    text = mask_keyed_text(redact(text) or "")
+    return mask_code(mask_keyed_text(redact(text) or ""), extra)
+
+
+def mask_code(text: str | None, extra: Iterable[str] = ()) -> str | None:
+    """Code (SQL, PL/SQL) with credentials masked by shape (redact) and by value, as before C1, but
+    not by mask_keyed_text: in code, "token = p_token" or "api_key = :new_key" name a column and a
+    variable, and rewriting them would break the stored code (review of #40, 15 Dec)."""
+    if not text:
+        return text
+    text = redact(text) or ""
     text = _CUT_URL.sub(lambda m: m.group(1) + REDACTED, text)
     pattern = _pattern(active_secrets(extra))
     return pattern.sub(REDACTED, text) if pattern else text
@@ -318,7 +328,7 @@ def mask_keyed_text(text: str) -> str:
             done = end
             continue
         v = _KEYED_VALUE.match(text, m.end())
-        if v is None or v.group("value").strip("\"'") in ("", REDACTED):
+        if v is None or v.group("value").strip("\"'") in ("", REDACTED) or _sql_name(v.group("value"), m.group("sep")):
             continue
         value = v.group("value")
         quote = value[0] if value[0] in "\"'" else ""
@@ -328,6 +338,27 @@ def mask_keyed_text(text: str) -> str:
         done = v.end()
     text = "".join(out) + text[done:]
     return _BEARER.sub(_bearer, text)
+
+
+#: A bind or substitution variable (:new_key, &pw, @p), or a qualified or snake_case SQL name.
+_BIND = re.compile(r"[:&@][A-Za-z_][\w$#]*")
+_SQL_IDENT = re.compile(r"[A-Za-z_][\w$#]*(?:\.[A-Za-z_][\w$#]*)*")
+_SQL_WORDS = frozenset({"null", "true", "false", "default"})
+
+
+def _sql_name(value: str, sep: str) -> bool:
+    """True when the value given to a sensitive name is SQL, not a credential: a bind variable, or,
+    after a spaced "=" ("WHERE token = p_token" in an error that quotes code), a SQL keyword or a
+    snake_case or qualified name with at most two digits. "token=abc123", "token = abc123" and
+    "token = sk_live_51HxYz..." are still masked (no spaces, no '_' or '.', too many digits)."""
+    if _BIND.fullmatch(value):
+        return True
+    spaced_equals = "=" in sep and sep[:1].isspace() and sep[-1:].isspace()
+    if not spaced_equals or not _SQL_IDENT.fullmatch(value):
+        return False
+    if value.lower() in _SQL_WORDS:
+        return True
+    return (any(c in value for c in "_.$#") and sum(c.isdigit() for c in value) <= 2 and len(value) <= 40)
 
 
 def _hide(value: Any) -> Any:
@@ -344,17 +375,23 @@ def _hide(value: Any) -> Any:
     return value
 
 
-def mask_deep(value: Any, extra: Iterable[str] = ()) -> Any:
+#: Keys whose strings are code: the contract's source_code, target_code, an attempt's code, a ticket's
+#: oracle_sql / postgres_sql, and a fix check's shown_code. They go through mask_code, not mask.
+CODE_KEYS = frozenset({"code", "source_code", "target_code", "oracle_sql", "postgres_sql", "shown_code"})
+
+
+def mask_deep(value: Any, extra: Iterable[str] = (), *, code: bool = False) -> Any:
     """Every string inside a JSON-like value masked; everything under a sensitive key hidden.
 
     Keys are kept (they are field names). A value under a sensitive key (is_sensitive_key) is hidden
-    whole, at any depth: every string in it is REDACTED, its shape kept. Every other string goes
-    through mask(). Numbers, booleans and None are unchanged."""
+    whole, at any depth: every string in it is REDACTED, its shape kept. Strings under a code key
+    (CODE_KEYS) go through mask_code; every other string through mask(). Numbers, booleans and None
+    are unchanged."""
     if isinstance(value, str):
-        return mask(value, extra)
+        return mask_code(value, extra) if code else mask(value, extra)
     if isinstance(value, dict):
-        return {k: _hide(v) if isinstance(k, str) and is_sensitive_key(k) else mask_deep(v, extra)
-                for k, v in value.items()}
+        return {k: _hide(v) if isinstance(k, str) and is_sensitive_key(k)
+                else mask_deep(v, extra, code=code or k in CODE_KEYS) for k, v in value.items()}
     if isinstance(value, (list, tuple)):
-        return type(value)(mask_deep(v, extra) for v in value)
+        return type(value)(mask_deep(v, extra, code=code) for v in value)
     return value

@@ -334,3 +334,56 @@ def test_an_empty_quoted_value_is_left_as_it_is():
     from app.security.masking import mask
 
     assert mask('x "token": "", y') == 'x "token": "", y'
+
+
+# ------------------------------------------------------------------ code is never rewritten (review of #40, 15 Dec)
+
+CODE = ("CREATE OR REPLACE FUNCTION check_token(p_token text) RETURNS boolean AS $$\n"
+        "BEGIN\n"
+        "  UPDATE sessions SET token = p_token, api_key = :new_key, session_key = l_key WHERE secret = v_secret;\n"
+        "  RETURN EXISTS (SELECT 1 FROM users u WHERE u.token = p_token AND u.auth = NULL);\n"
+        "END; $$ LANGUAGE plpgsql;")
+
+
+@pytest.mark.parametrize("key", ["code", "source_code", "target_code", "oracle_sql", "postgres_sql", "shown_code"])
+def test_code_fields_keep_their_identifiers_and_binds(key):
+    assert mask_deep({key: CODE}) == {key: CODE}
+    assert mask_deep({"attempts": [{key: [CODE]}]}) == {"attempts": [{key: [CODE]}]}
+
+
+def test_code_fields_still_lose_credentials_found_by_shape_or_value():
+    from app.security.masking import mask_code, secrets_in_use
+
+    code = "CREATE USER app IDENTIFIED BY s3cretpw;\n-- postgresql://u:topsecret99@h/db\nSELECT 'RunPw_99821';"
+    with secrets_in_use("postgresql://x:RunPw_99821@h/db"):
+        shown = mask_deep({"target_code": code})["target_code"]
+        assert shown == mask_code(code)
+    for part in ("s3cretpw", "topsecret99", "RunPw_99821"):
+        assert part not in shown
+
+
+def test_a_message_quoting_code_keeps_sql_names_and_binds():
+    from app.security.masking import mask
+
+    message = 'ERROR: syntax error at or near "WHERE"\nLINE 3: UPDATE sessions SET token = p_token, api_key = :new_key'
+    assert mask(message) == message
+
+
+@pytest.mark.parametrize("text, expected", [
+    ("token = abc123", f"token = {REDACTED}"),                     # spaced, but no '_' or '.': a value
+    ("token=p_token", f"token={REDACTED}"),                        # not spaced: key=value, a value
+    ("token = 'abc'", f"token = '{REDACTED}'"),                    # a literal
+    ("token = sk_live_51HxYz9AbCdEf", f"token = {REDACTED}"),      # too many digits for a SQL name
+    ("api_key: v_key", f"api_key: {REDACTED}"),                    # ':' is never SQL comparison
+])
+def test_values_that_only_look_like_sql_are_still_masked(text, expected):
+    from app.security.masking import mask
+
+    assert mask(text) == expected
+
+
+def test_a_fix_checks_shown_code_is_masked_as_code():
+    from app.security.masking import mask_code
+
+    assert mask_code(CODE) == CODE
+    assert mask_code("ALTER USER x IDENTIFIED BY hunter2abc") == f"ALTER USER x IDENTIFIED BY {REDACTED}"
