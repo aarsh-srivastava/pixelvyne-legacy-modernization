@@ -79,9 +79,19 @@ def reconcile(db: Session, job: Job) -> bool:
     """Bring an open job into step with its run or fix check if that has finished. True if it changed.
 
     A run or fix still queued or running is first checked for a dead worker (mark_if_stale), so a
-    job is never left "running" for a run that will never finish. Only the job row is written."""
+    job is never left "running" for a run that will never finish. Only the job row is written.
+    Best-effort: it runs inside reads, so a failure is logged and rolled back, never raised."""
     if job.status not in OPEN or job.kind not in ("migrate", "verify_fix"):
         return False
+    try:
+        return _reconcile(db, job)
+    except Exception as exc:  # noqa: BLE001 - a repair on read must never fail the read
+        db.rollback()
+        log.warning("job %s: could not be brought into step (%s); left as it was", job.id, type(exc).__name__)
+        return False
+
+
+def _reconcile(db: Session, job: Job) -> bool:
     from sqlalchemy import select
 
     from app.database.models import FixVerificationRecord, MigrationRunRecord

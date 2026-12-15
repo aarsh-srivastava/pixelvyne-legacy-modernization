@@ -226,3 +226,19 @@ def test_a_failed_fix_check_alerts_and_its_job_is_repaired(api, app_db, fix_queu
     monkeypatch.undo()
     got = api.get(f"/api/v1/jobs/{job_id}").json()
     assert (got["status"], got["stage"]) == ("failed", "stopped") and got["error"]
+
+
+def test_a_failed_repair_never_fails_the_read(api, app_db, monkeypatch, caplog):
+    started = _start(api)
+    _failing_job_writes(monkeypatch, when=FINAL)
+    run_queued(api, started["run_id"], fake_engine())
+    monkeypatch.undo()
+
+    def broken(*args, **kwargs):
+        raise DatabaseGone("app-db went away")
+    monkeypatch.setattr(job_tracking, "final_fields", broken)
+    got = api.get(f"/api/v1/jobs/{started['job_id']}")
+    assert got.status_code == 200 and got.json()["status"] == "running"              # shown as stored
+    shown = api.get(f"/api/v1/runs/{started['run_id']}").json()
+    assert (shown["status"], shown["stage"], shown["progress"]) == ("completed", "done", 100)
+    assert "could not be brought into step (DatabaseGone)" in caplog.text
