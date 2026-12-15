@@ -165,18 +165,109 @@ def mask(text: str | None, extra: Iterable[str] = ()) -> str | None:
     """``text`` with every credential masked: by shape (redact) and by value (see the module)."""
     if not text:
         return text
-    text = redact(text) or ""
+    text = mask_keyed_text(redact(text) or "")
     text = _CUT_URL.sub(lambda m: m.group(1) + REDACTED, text)
     pattern = _pattern(active_secrets(extra))
     return pattern.sub(REDACTED, text) if pattern else text
 
 
+# --- sensitive key names (C1, 15 Dec) ------------------------------------------------------------
+#
+# A value stored under a key such as "password" or "api_key" is a credential whatever it looks like,
+# and may be one the platform was never told about (so neither redact() nor the known values find
+# it). Keys are split into words (camelCase, '-', '_', '.', spaces), so "X-Api-Key", "apiKey",
+# "db_password" and "client_secret" all count. A key that only describes a credential ("prompt_tokens",
+# "token_count", "password_policy_name") does not: plural "tokens" is not "token", and a key ending in
+# a describing word (count, type, name, ...) is left alone. Generic words alone ("key", "auth" with
+# another word, "primary_key", "foreign_keys") are not sensitive: the contract uses them.
+
+#: Any one of these words makes a key sensitive.
+_SENSITIVE_WORDS = frozenset({
+    "password", "passwd", "pwd", "passphrase", "secret", "secrets", "token", "apikey", "authorization",
+    "credential", "credentials", "cookie", "privatekey", "accesskey", "secretkey", "signingkey",
+    "encryptionkey", "sessionkey", "bearer", "dsn",
+})
+#: Two adjacent words that make one sensitive word ("api", "key" -> "apikey").
+_SENSITIVE_PAIRS = {("api", "key"), ("private", "key"), ("access", "key"), ("secret", "key"),
+                    ("signing", "key"), ("encryption", "key"), ("session", "key"), ("auth", "header"),
+                    ("auth", "key")}
+#: A key whose last word is one of these describes a credential rather than holding one.
+_DESCRIBING_WORDS = frozenset({"count", "counts", "total", "limit", "length", "len", "type", "kind", "name",
+                               "names", "used", "usage", "expires", "expiry", "ttl", "at", "policy",
+                               "required", "enabled", "present", "set", "hint", "rule", "rules"})
+_CAMEL = re.compile(r"(?<=[a-z0-9])(?=[A-Z])")
+_WORD_SPLIT = re.compile(r"[^a-z0-9]+")
+
+
+@lru_cache(maxsize=4096)
+def is_sensitive_key(key: str) -> bool:
+    """True when a value stored under ``key`` must be masked whatever it looks like."""
+    words = [w for w in _WORD_SPLIT.split(_CAMEL.sub("_", key).lower()) if w]
+    if not words:
+        return False
+    if words == ["auth"]:
+        return True
+    if len(words) > 1 and words[-1] in _DESCRIBING_WORDS:
+        return False
+    return any(w in _SENSITIVE_WORDS for w in words) or any(p in _SENSITIVE_PAIRS for p in zip(words, words[1:]))
+
+
+#: In text: a name followed by '=' or ':' (never ':=' or '==': PL/SQL assignments and comparisons).
+#: Only the name and its separator are matched, so a name that is not sensitive never swallows the
+#: text after it ("failed: secret=..." still finds "secret").
+_NAME_SEP = re.compile(r"\b(?P<name>[A-Za-z_][\w.-]*)(?P<sep>[\"']?\s*(?::(?!=)|=(?!=))\s*)")
+#: The value given to a sensitive name: an Authorization scheme word kept, then the value quoted or bare.
+_KEYED_VALUE = re.compile(r"(?P<scheme>(?:bearer|basic|token|digest)\s+)?"
+                          r"(?P<value>\"[^\"]*\"|'[^']*'|[^\s,;&'\"<>(){}\[\]]+)", re.IGNORECASE)
+#: A value already masked (with or without its scheme word): left as it is, so masking twice changes nothing.
+_ALREADY = re.compile(r"(?:(?:bearer|basic|token|digest)\s+)?[\"']?" + re.escape(REDACTED), re.IGNORECASE)
+#: A bearer token anywhere ("Bearer eyJ..."), whatever names it.
+_BEARER = re.compile(r"\b(bearer\s+)(?!" + re.escape(REDACTED) + r")[A-Za-z0-9._~+/=-]{8,}", re.IGNORECASE)
+
+
+def mask_keyed_text(text: str) -> str:
+    """``text`` with the values given to sensitive names (``token=...``, ``api_key: ...``) and bearer
+    tokens masked. Part of mask(); redact() keeps its own *password* and URL rules."""
+    out, done = [], 0
+    for m in _NAME_SEP.finditer(text):
+        if m.start() < done or not is_sensitive_key(m.group("name")) or _ALREADY.match(text, m.end()):
+            continue
+        v = _KEYED_VALUE.match(text, m.end())
+        if v is None or v.group("value").strip("\"'") in ("", REDACTED):
+            continue
+        value = v.group("value")
+        quote = value[0] if value[0] in "\"'" else ""
+        out.append(text[done:v.start("value")] + quote + REDACTED + quote)
+        done = v.end()
+    text = "".join(out) + text[done:]
+    return _BEARER.sub(lambda m: m.group(1) + REDACTED, text)
+
+
+def _hide(value: Any) -> Any:
+    """A value under a sensitive key: every string in it becomes REDACTED; the shape is kept (fail closed).
+
+    Dicts and lists keep their keys and length, so a field that must stay a list or an object still
+    is; numbers, booleans and None are kept (they carry no text). REDACTED itself stays as it is."""
+    if isinstance(value, str):
+        return REDACTED if value else value
+    if isinstance(value, dict):
+        return {k: _hide(v) for k, v in value.items()}
+    if isinstance(value, (list, tuple)):
+        return type(value)(_hide(v) for v in value)
+    return value
+
+
 def mask_deep(value: Any, extra: Iterable[str] = ()) -> Any:
-    """Every string value inside a JSON-like value masked (keys are field names: kept); others unchanged."""
+    """Every string inside a JSON-like value masked; everything under a sensitive key hidden.
+
+    Keys are kept (they are field names). A value under a sensitive key (is_sensitive_key) is hidden
+    whole, at any depth: every string in it is REDACTED, its shape kept. Every other string goes
+    through mask(). Numbers, booleans and None are unchanged."""
     if isinstance(value, str):
         return mask(value, extra)
     if isinstance(value, dict):
-        return {k: mask_deep(v, extra) for k, v in value.items()}
+        return {k: _hide(v) if isinstance(k, str) and is_sensitive_key(k) else mask_deep(v, extra)
+                for k, v in value.items()}
     if isinstance(value, (list, tuple)):
         return type(value)(mask_deep(v, extra) for v in value)
     return value
