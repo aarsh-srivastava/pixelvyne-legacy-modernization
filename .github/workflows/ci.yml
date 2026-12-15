@@ -3,6 +3,8 @@
 #             database test can never skip silently; then the offline run (database tests must skip)
 #   lint      ruff check, and git diff --check on the PR's changes
 #   frontend  type check, eslint, component tests, production build
+#   secrets   gitleaks (pinned, checksum checked) over the whole git history and the files; values are
+#             never printed (--redact); exclusions are exact fake test values in .gitleaks.toml
 # No secrets are used: no Gemini, no Oracle (recorded answers only), throwaway databases.
 name: ci
 
@@ -99,3 +101,36 @@ jobs:
         run: npm test
       - name: Production build
         run: npm run build
+
+  secrets:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    env:
+      GITLEAKS_VERSION: "8.30.0"
+      GITLEAKS_SHA256: 79a3ab579b53f71efd634f3aaf7e04a0fa0cf206b7ed434638d1547a2470a66e
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0                     # the whole history: a secret removed later is still in it
+      - name: Install gitleaks (pinned version, checksum checked)
+        run: |
+          archive="gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          curl -sSfL -o "$RUNNER_TEMP/$archive" \
+            "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/$archive"
+          echo "${GITLEAKS_SHA256}  $RUNNER_TEMP/$archive" | sha256sum -c -
+          tar -xzf "$RUNNER_TEMP/$archive" -C "$RUNNER_TEMP" gitleaks
+          echo "$RUNNER_TEMP" >> "$GITHUB_PATH"
+      - name: Scan the git history
+        run: gitleaks git . --config .gitleaks.toml --redact --no-banner --exit-code 1
+      - name: Scan the files
+        run: gitleaks dir . --config .gitleaks.toml --redact --no-banner --exit-code 1
+      - name: The scanner still finds a planted secret
+        # A GitHub-style token made up for this run (never committed): if the scan passes, the config
+        # has stopped finding real secrets and the job fails.
+        run: |
+          planted="$(mktemp -d)"
+          printf 'token = "ghp_%s"\n' "$(head -c 200 /dev/urandom | tr -dc 'A-Za-z0-9' | head -c 36)" > "$planted/planted.txt"
+          if gitleaks dir "$planted" --config .gitleaks.toml --redact --no-banner --exit-code 1 > /dev/null 2>&1; then
+            echo "::error::gitleaks did not find the planted token"; exit 1
+          fi
+          echo "the planted token was found, as it should be"
