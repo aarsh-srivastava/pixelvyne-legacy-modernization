@@ -95,7 +95,7 @@ def routing_reasons(objects: Iterable[IRObject]) -> dict[str, str]:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE):
             continue
         report = detect_features(obj.source_code, package=obj.package, packages=packages, names=names,
-                                 columns=columns)
+                                 columns=columns, references=[obj.object_id, *obj.depends_on])
         if report.handling is Handling.REVIEW:
             reasons[obj.object_id] = "routed to review: " + report.review_reason()
         elif report.handling is Handling.LLM:

@@ -85,6 +85,33 @@ _INTEGER_TYPES = {"INTEGER", "INT", "SMALLINT", "PLS_INTEGER", "BINARY_INTEGER",
                   "POSITIVE", "POSITIVEN", "SIGNTYPE", "SIMPLE_INTEGER"}
 
 
+def _anchor(text: str, *, parts_with_schema: int) -> str:
+    """An anchored type's name (``t.c`` / ``schema.t.c`` for %TYPE, ``t`` / ``schema.t`` for %ROWTYPE),
+    written for PostgreSQL: quoted names by Oracle's rule (sql_translator._fold_quoted), and a leading
+    schema resolved through the schema map in force. Raises ValueError for an unmapped schema."""
+    from app.migration.sql_translator import POSTGRES_RESERVED, _ORACLE_CANONICAL, _PG_PLAIN
+    from app.schema.active import active_schema_map
+    from app.schema.schema_map import target_for
+
+    parts = [p.strip() for p in re.findall(r'"(?:[^"]|"")*"|[^.]+', text.strip())]
+    written = []
+    for part in parts:
+        if part.startswith('"') and _ORACLE_CANONICAL.fullmatch(part[1:-1]):
+            low = part[1:-1].lower()
+            written.append(low if _PG_PLAIN.fullmatch(low) and low not in POSTGRES_RESERVED else f'"{low}"')
+        elif part.startswith('"'):
+            written.append(part)
+        else:
+            written.append(part.lower())
+    if len(parts) == parts_with_schema:
+        target = target_for(active_schema_map(), parts[0])
+        if target is None:
+            raise ValueError(f"{text.strip()} is in Oracle schema {written[0].strip(chr(34))}, which is not in the "
+                             "project's schema map")
+        written[0] = target
+    return ".".join(written)
+
+
 def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = None) -> tuple[str, str]:
     """(PostgreSQL type, category) for an Oracle type. Category: date, number, text, bool, binary, other.
 
@@ -93,12 +120,12 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
     raw = " ".join(oracle_type.split())
     t = raw.upper()
     if t.endswith("%TYPE"):
-        anchor = raw[: -len("%TYPE")].strip().lower()
-        base = (column_types or {}).get(anchor)
+        anchor = _anchor(raw[: -len("%TYPE")], parts_with_schema=3)
+        base = (column_types or {}).get(anchor.split(".", 1)[1] if anchor.count(".") == 2 else anchor)
         category = translate_type(base)[1] if base else "other"
         return f"{anchor}%TYPE", category
     if t.endswith("%ROWTYPE"):
-        return f"{raw[: -len('%ROWTYPE')].strip().lower()}%ROWTYPE", "other"
+        return f"{_anchor(raw[: -len('%ROWTYPE')], parts_with_schema=2)}%ROWTYPE", "other"
 
     m = re.fullmatch(r"(NUMBER|NUMERIC|DECIMAL|DEC)\s*(?:\(\s*(\d+|\*)\s*(?:,\s*(-?\d+)\s*)?\))?", t)
     if m:

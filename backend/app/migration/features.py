@@ -495,6 +495,7 @@ def detect_features(
     packages: Mapping[str, PackageSymbols] | None = None,
     names: Iterable[str] | None = None,
     columns: Mapping[str, str] | None = None,
+    references: Iterable[str] | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -505,6 +506,11 @@ def detect_features(
     is not built in, declared here or a package member is reported as unknown (PR 1, G3:
     the allow-list fails closed). ``columns`` are the uploaded tables' column types (see
     ``column_types``); with them, CHAR(n) padding risks are found (F2, ``CHAR_PADDING``).
+
+    ``references`` are the object's own id and its ``depends_on``; with them, an object in a
+    schema the project's schema map leaves out, or one using such an object, goes to review
+    (``OUTSIDE_SCHEMA_MAP``), as does a routine outside the upload schema (see
+    ``schema_map_findings``).
 
     Each finding carries the line of its first occurrence in ``source``.
     """
@@ -549,7 +555,61 @@ def detect_features(
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)
+    if references is not None:
+        references = list(references)
+        for detail in schema_map_findings(references):
+            report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
+        if report.handling is Handling.LLM:
+            for detail in _beyond_gemini(references):
+                report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
     return report
+
+
+OUTSIDE_SCHEMA_MAP = "OUTSIDE_SCHEMA_MAP"
+_ROUTINE_KINDS = {"function", "procedure", "view", "trigger", "package"}
+
+
+def _beyond_gemini(references: list[str]) -> list[str]:
+    """An object Gemini would convert that uses an object outside the upload schema: the approved
+    prompt (llm_fallback) says nothing of the schema map, so Gemini would keep the Oracle schema's
+    name where the map gives another one. Only the rules, which apply the map, may convert it."""
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
+    used = sorted({ref.schema for ref in map(parse_object_id, references[1:])
+                   if ref.kind != "unresolved" and ref.schema not in (None, upload)})
+    return [f"it uses objects in schema {schema}, and the Gemini prompt does not apply the schema map: "
+            "only the deterministic rules may convert it" for schema in used]
+
+
+def schema_map_findings(references: Iterable[str]) -> list[str]:
+    """Why the schema map in force (app.schema.active) keeps an object from being converted.
+
+    ``references``: the object's id first, then its ``depends_on``. Reported:
+      - the object, or an uploaded object it uses, is in a schema the map leaves out: nothing says
+        where it goes in PostgreSQL, so no rule and no model may guess (decision 3, 16 Dec);
+      - the object is a routine, view or trigger outside the upload schema, or it uses one: only the
+        upload schema's routines are deployed (pv_deployer works in public alone).
+    Unresolved references are left to readiness, which stops them (EXTERNAL_REFERENCE) anyway.
+    """
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.active import active_schema_map
+    from app.schema.schema_map import upload_schema
+
+    schema_map, upload = active_schema_map(), upload_schema()
+    problems = []
+    for i, object_id in enumerate(references):
+        ref = parse_object_id(object_id)
+        if ref.kind == "unresolved" or ref.schema is None:
+            continue
+        what = "it is" if i == 0 else f"it uses {object_id.split(':', 1)[1].split('(', 1)[0]}, which is"
+        if ref.schema not in schema_map:
+            problems.append(f"{what} in Oracle schema {ref.schema}, which is not in the project's schema map")
+        elif ref.schema != upload and ref.kind in _ROUTINE_KINDS:
+            problems.append(f"{what} a {ref.kind} in schema {ref.schema}: only routines of the "
+                            f"upload schema ({upload}) are deployed")
+    return problems
 
 
 def known_names(objects: Iterable) -> set[str]:

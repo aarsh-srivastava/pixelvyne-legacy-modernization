@@ -29,6 +29,41 @@ part of the schema-aware migration milestone; translation, routing and target pl
 
 Every problem is reported at once.
 
+## Translation and routing (part B)
+
+A run, and every fix check of it, is analysed, translated and routed with the run's snapshot
+(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run the default map applies).
+A snapshot that no longer validates (for example, `ORACLE_USER` changed since the run was queued)
+fails the run before anything runs: "The run's schema map cannot be used: ...".
+
+**What the rules write** (with `{"legacy": "public", "hr": "hr_target"}`):
+
+| Oracle | PostgreSQL |
+|---|---|
+| `legacy.emp_seq.NEXTVAL`, `HR.EMP_SEQ.CURRVAL` | `NEXTVAL('public.emp_seq')`, `CURRVAL('hr_target.emp_seq')` |
+| `"Legacy"."EmpSeq".NEXTVAL` | `NEXTVAL('public."EmpSeq"')`: the object's quoted case is kept (#32) |
+| `FROM hr.employees e JOIN legacy.depts d`, `INSERT INTO hr.employees`, `UPDATE`, `DELETE` | `hr_target.employees`, `public.depts` |
+| `"SALARY"`, `"USER"`, `"Mixed"` | `salary`, `"user"` (reserved), `"Mixed"`: Oracle's case rule |
+| `v hr.employees.salary%TYPE`, `p IN hr.employees.emp_id%TYPE`, `r legacy.audit_log%ROWTYPE` | `hr_target.employees.salary%TYPE`, ..., `public.audit_log%ROWTYPE` |
+| `legacy.calc(1)`, `legacy.payroll_pkg.net_pay(1)` | `calc(1)`, `payroll_pkg.net_pay(1)` (members live in the package's schema, D1) |
+
+The same mapping applies inside PL/SQL bodies (`SELECT ... INTO`, assignments, cursor `FOR` loops, DML),
+views, and CONNECT BY (R14). An unqualified name is left as written.
+
+**What is never converted:**
+
+| Case | Where it stops |
+|---|---|
+| A reference to a schema that is **not in the map** (`finance.ledger`), in SQL, PL/SQL or an anchored type | The translator reports it, so no rule writes it. An object that uses such an uploaded object, or lives in such a schema, goes to REVIEW (`OUTSIDE_SCHEMA_MAP`). Gemini never sees it. |
+| A reference to another schema that **no uploaded file defines** (mapped or not) | Readiness stops it, as before (`EXTERNAL_REFERENCE`). The message now says what the map does with that schema: "the schema map sends hr to hr_target, but no uploaded file defines this object", or "schema finance is not in the project's schema map, so nothing says where it goes in PostgreSQL". |
+| A routine, view or trigger **outside the upload schema**, or a call to one (`hr.calc()`) | REVIEW: only the upload schema's routines are deployed (`pv_deployer` works in `public`). |
+| An object Gemini would convert that uses objects in **another schema** | REVIEW: the approved Gemini prompt does not apply the map, so only the rules may convert it. |
+| A three-part name (`db.hr.employees`) | Reported (database link or catalog). |
+
+Today an upload holds one schema (the parser refuses `CREATE hr.x` in a `legacy` upload), so every
+reference to another schema is still stopped by readiness; the routing above is what applies once
+cross-schema planning (part C) lets an upload hold several schemas.
+
 ## API
 
 | | |

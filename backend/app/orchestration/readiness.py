@@ -75,6 +75,18 @@ def _finding(code: FindingCode, obj: IRObject, location, object_line: int | None
         line=line, text=redact(text) if line is not None else None, detail=redact(detail), blocks=blocks or [])
 
 
+def _map_note(path: str) -> str:
+    """Where the schema map in force puts an external reference's schema (decision 3, 16 Dec)."""
+    from app.contracts.object_ids import normalize_identifier
+    from app.schema.active import active_schema_map
+
+    schema = normalize_identifier(path.split(".", 1)[0])
+    target = active_schema_map().get(schema)
+    if target is None:
+        return f"schema {schema} is not in the project's schema map, so nothing says where it goes in PostgreSQL"
+    return f"the schema map sends {schema} to {target}, but no uploaded file defines this object"
+
+
 def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     """features.py's report for each routine, view and trigger, as the converter makes it."""
     packages = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
@@ -82,7 +94,7 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     names = known_names(objects)
     columns = column_types(objects)
     return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names,
-                                         columns=columns)
+                                         columns=columns, references=[o.object_id, *o.depends_on])
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
@@ -115,7 +127,7 @@ def build_readiness(
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
             detail = (f"refers to {path}, which is in no uploaded file" if kinds[ref] == "missing"
-                      else f"requires a decision: refers to {path}, in another schema")
+                      else f"requires a decision: refers to {path}, in another schema ({_map_note(path)})")
             findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
                                      hit.text if hit else None, detail, [root, *downstream[root]]))
 
