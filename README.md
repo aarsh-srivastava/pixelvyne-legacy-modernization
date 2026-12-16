@@ -53,6 +53,18 @@ docker compose ps                    # wait until oracle shows (healthy)
 The `api` container runs `alembic upgrade head` on start, so the platform tables
 exist as soon as it is up. API docs: <http://localhost:8000/docs>
 
+The ports (5432, 5433, 1521, 6379, 8000) are published on `127.0.0.1` only: this machine's
+browser, DB tools and scripts reach them, other devices on the network do not, because the
+passwords are public development defaults. To reach them from a VM or another machine on a
+trusted network, start the stack with `PV_BIND_ADDRESS=0.0.0.0` set in the shell.
+If one of those ports is already taken on your machine (another local PostgreSQL, say), set
+`PV_APP_DB_PORT`, `PV_TARGET_DB_PORT`, `PV_ORACLE_PORT`, `PV_REDIS_PORT` or `PV_API_PORT`; the
+scripts and the dashboard's proxy (`PV_API_URL`) then need the same ports.
+The `api` and `worker` wait for their databases and Redis to be healthy and restart if they stop;
+the worker does not wait for Oracle (the demo engine never uses it), so the demo works before
+Oracle has finished its first start. Live runs (`PV_ENGINE=live`) need Oracle: start them only once
+`docker compose ps` shows oracle as healthy, or they fail when they first try to reach it.
+
 Then, from your laptop:
 
 ```bash
@@ -79,7 +91,7 @@ docker compose run --rm api pytest -q
 ```
 backend/
   app/
-    main.py              FastAPI app, CORS, /api/v1/health
+    main.py              FastAPI app, CORS, /api/v1/health (liveness) and /health/ready (readiness)
     config.py            settings from env (.env via docker-compose)
     worker.py            Celery app
     api/                 REST routes + response schemas

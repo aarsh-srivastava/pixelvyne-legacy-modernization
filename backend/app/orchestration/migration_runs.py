@@ -18,6 +18,9 @@ Rules this module keeps (sprint plan of 26 Nov):
   leaves a run whose worker is alive alone and fails one whose worker is gone; a stale check
   never fails a run that is still beating; a worker that lost its run (failed meanwhile) does
   not overwrite the failure with a late result. Every change of status is one UPDATE ... WHERE.
+* the run row is the source of truth; its job row only mirrors it for progress (job_tracking):
+  job writes are best-effort, never fail the run or skip its alert, and a job left behind is
+  brought into step when it is read (job_tracking.reconcile).
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ from app.contracts import MigrationInputError, MigrationRun, SourceFile, Stage
 from app.database.models import Job, MigrationRunRecord, SourceFile as SourceFileRow
 from app.database.session import SessionLocal
 from app.orchestration import leases
-from app.orchestration.job_tracking import update_job
+from app.orchestration.job_tracking import final_fields, sync_job
 from app.safe_errors import describe
 
 log = logging.getLogger(__name__)
@@ -164,17 +167,12 @@ def _finish(db: Session, run: MigrationRunRecord, where: list, *, status: str, e
         values.update(result=mask_deep(result), contract_version=contract_version)
     if not leases.transition(db, run, where, values):
         return False
-    if run.job_id:
-        fields: dict[str, Any] = {"status": "succeeded" if status == "completed" else "failed",
-                                  "stage": "done" if status == "completed" else "stopped",
-                                  "error": error, "result": summary(result) if result else None}
-        if status == "completed":
-            fields["progress"] = 100
-        update_job(run.job_id, **fields)
-    if status == "failed":
+    if status == "failed":                # before the job: a failed job write must never skip the alert
         from app.observability import alert
 
         alert("run failed", error or "no reason recorded", run=run.id, project=run.project_id)
+    if run.job_id:                        # the job only mirrors the run (job_tracking): best-effort
+        sync_job(run.job_id, **(final_fields("migrate", run) or {}))
     return True
 
 
@@ -196,7 +194,26 @@ class JobProgress:
         fields: dict[str, Any] = {"stage": text[:200]}
         if pct is not None:
             fields["progress"] = pct
-        update_job(self.job_id, **fields)
+        sync_job(self.job_id, **fields)       # best-effort: a progress write never fails the run
+
+
+def frozen_sources(inputs: list[dict[str, Any]]) -> tuple[list[SourceFile], str | None]:
+    """A run's frozen inputs as the contract's SourceFiles, or why they cannot be (naming the files).
+
+    Uploads now refuse any path the contract refuses, but a file stored before that check (or by
+    another way in) must fail its run at once with a reason, never crash the worker and leave the
+    run "running" until its lease runs out."""
+    sources, bad = [], []
+    for item in inputs:
+        try:
+            sources.append(SourceFile.of(item["path"], item["content"]))
+        except ValueError:                    # pydantic's ValidationError; its text would quote the file
+            bad.append(repr(str(item.get("path", ""))[:80]))
+    if not bad:
+        return sources, None
+    return [], (f"{len(bad)} file(s) have a name a run cannot use (longer than 255 characters, or with a "
+                f"backslash, a NUL character or '..'): {', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''}. "
+                "Upload them again under a plain name.")
 
 
 def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
@@ -227,9 +244,12 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
         lease = leases.claim(db, run)
         if lease is None:                     # another delivery claimed it first
             return run.status
-        if run.job_id:
-            update_job(run.job_id, status="running", stage="starting", progress=1)
-        sources = [SourceFile.of(i["path"], i["content"]) for i in run.inputs]
+        sync_job(run.job_id, status="running", stage="starting", progress=1)
+        sources, unusable = frozen_sources(run.inputs)
+        if unusable:                          # e.g. a path stored before uploads checked it (R2, 15 Dec)
+            _finish(db, run, [M.status == "running", M.lease == lease], status="failed",
+                    error=f"The input cannot be migrated: {unusable}")
+            return run.status
         outcome: dict[str, Any]
         with leases.Heartbeat(M, run.id, lease, SessionLocal):
             try:

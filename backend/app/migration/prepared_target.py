@@ -441,7 +441,7 @@ class PreparedTargetSchema:
             object_id=object_id, status=SchemaObjectStatus.PRESENT, definition=definition,
             reason=(f"present in {TARGET_SCHEMA}.{name} as the Oracle DDL defines it (the {len(found)} columns with "
                     "their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights "
-                    "setup_target_roles.py grants; prepared before the run, not migrated by it"))
+                    "the target setup grants; prepared before the run, not migrated by it"))
 
     @staticmethod
     def _column_differences(columns, oracle: OracleTable) -> list[str]:
@@ -573,4 +573,4 @@ class PreparedTargetSchema:
         return SchemaObjectOutcome(
             object_id=object_id, status=SchemaObjectStatus.PRESENT, definition=definition,
             reason=(f"present in {TARGET_SCHEMA}.{name} with the options of the Oracle DDL and the rights "
-                    "setup_target_roles.py grants; prepared before the run, not migrated by it"))
+                    "the target setup grants; prepared before the run, not migrated by it"))
