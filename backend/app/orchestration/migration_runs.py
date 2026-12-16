@@ -90,11 +90,27 @@ def active_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord | None:
         MigrationRunRecord.project_id == project_id, MigrationRunRecord.status.in_(("queued", "running"))))
 
 
+class InvalidSchemaMap(RunRefused):
+    """The project's stored schema map cannot be used (changed outside the API, or older rules)."""
+
+
+def frozen_schema_map(project: Any) -> dict[str, str]:
+    """The project's map as the run's own snapshot, checked again: a run never starts with a map the
+    API would refuse. Raises InvalidSchemaMap with every problem."""
+    from app.schema.schema_map import SchemaMapError, default_schema_map, validate_schema_map
+
+    stored = project.schema_map if project is not None and project.schema_map is not None else default_schema_map()
+    try:
+        return validate_schema_map(stored)
+    except SchemaMapError as exc:
+        raise InvalidSchemaMap(f"The project's schema map cannot be used: {exc}. Fix it before starting a run.") from None
+
+
 def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     """A queued run with the project's files frozen into it, and the job that will execute it.
 
-    Commits. Raises ProjectHasNoFiles, UnsupportedSourceDialect, or ActiveRunExists (also when a
-    concurrent request won)."""
+    Commits. Raises ProjectHasNoFiles, UnsupportedSourceDialect, InvalidSchemaMap, or ActiveRunExists
+    (also when a concurrent request won). The run keeps a snapshot of the project's schema map."""
     from app.database.models import Project
     from app.orchestration.dialect import dialect_for
 
@@ -118,7 +134,8 @@ def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     run = MigrationRunRecord(
         project_id=project_id, job_id=job.id, status="queued",
         inputs=[{"path": f.path, "sha256": f.sha256, "size_bytes": f.size_bytes, "content": f.content}
-                for f in files])
+                for f in files],
+        schema_map=frozen_schema_map(project))
     db.add(run)
     try:
         db.commit()
@@ -216,6 +233,18 @@ def frozen_sources(inputs: list[dict[str, Any]]) -> tuple[list[SourceFile], str 
                 "Upload them again under a plain name.")
 
 
+def run_schema_map(run) -> tuple[dict[str, str], str | None]:
+    """The map a run (or a fix check of it) is analysed, translated and routed with: its own snapshot,
+    checked again, since what is valid can change (the upload schema comes from ORACLE_USER).
+    Returns (map, None), or ({}, a refusal safe to show)."""
+    from app.schema.schema_map import SchemaMapError, effective_schema_map, validate_schema_map
+
+    try:
+        return validate_schema_map(effective_schema_map(run.schema_map)), None
+    except SchemaMapError as exc:
+        return {}, f"The run's schema map cannot be used: {'; '.join(exc.problems)}"
+
+
 def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
                 admin_url: str | None = None, pv_env: str | None = None) -> str:
     """Run a queued run to its end (the Celery task's body). Returns the run's final status.
@@ -225,6 +254,7 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
     failures: they become status "failed" with a message safe to show (type only for crashes)."""
     from app.config import settings
 
+    from app.schema.active import schema_map_in_use
     from app.security.masking import secrets_in_use
 
     if engine is None:
@@ -250,8 +280,12 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
             _finish(db, run, [M.status == "running", M.lease == lease], status="failed",
                     error=f"The input cannot be migrated: {unusable}")
             return run.status
+        schema_map, refusal = run_schema_map(run)
+        if refusal:                           # e.g. ORACLE_USER changed since the run was queued
+            _finish(db, run, [M.status == "running", M.lease == lease], status="failed", error=refusal)
+            return run.status
         outcome: dict[str, Any]
-        with leases.Heartbeat(M, run.id, lease, SessionLocal):
+        with schema_map_in_use(schema_map), leases.Heartbeat(M, run.id, lease, SessionLocal):
             try:
                 result = engine(sources, admin_url=admin_url or settings.TARGET_DATABASE_URL,
                                 pv_env=pv_env if pv_env is not None else settings.PV_ENV,

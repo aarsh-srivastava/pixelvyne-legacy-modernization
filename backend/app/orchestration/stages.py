@@ -125,7 +125,15 @@ def _edge_recording():
 
 
 def _tables(objects: list[IRObject]) -> list[str]:
-    return sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
+    """The tables every test watches, by key (validation/table_names.py): ``employees``, ``hr.employees``.
+    A table of a schema the map leaves out has no PostgreSQL table to watch (its users go to review)."""
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.active import active_schema_map
+    from app.validation.table_names import key_of_object
+
+    schema_map = active_schema_map()
+    return sorted(key_of_object(o.object_id) for o in objects
+                  if o.type == ObjectType.TABLE and parse_object_id(o.object_id).schema in schema_map)
 
 
 def live_stages_with(oracledb=None, psycopg=None, dialect=None) -> StagesFactory:

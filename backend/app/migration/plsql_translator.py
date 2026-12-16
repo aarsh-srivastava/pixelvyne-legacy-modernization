@@ -56,6 +56,8 @@ class ConversionContext:
     known_functions: frozenset[str] = frozenset()  # routines that will exist in PostgreSQL
     function_renames: Mapping[str, str] = field(default_factory=dict)  # net_pay -> payroll_pkg.net_pay
     constants: Mapping[str, str] = field(default_factory=dict)  # name -> literal, inlined (R13)
+    #: functions without parameters, callable without brackets in Oracle (f, pkg.f): written as f()
+    bare_functions: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -85,6 +87,36 @@ _INTEGER_TYPES = {"INTEGER", "INT", "SMALLINT", "PLS_INTEGER", "BINARY_INTEGER",
                   "POSITIVE", "POSITIVEN", "SIGNTYPE", "SIMPLE_INTEGER"}
 
 
+def _anchor(text: str, *, parts_with_schema: int) -> tuple[str, str]:
+    """An anchored type's name (``t.c`` / ``schema.t.c`` for %TYPE, ``t`` / ``schema.t`` for %ROWTYPE),
+    written for PostgreSQL: quoted names by Oracle's rule (sql_translator._fold_quoted), and a leading
+    schema resolved through the schema map in force; and the Oracle name, lower case, to look the
+    column up in ``column_types`` by (its Oracle schema, not the PostgreSQL one). Raises ValueError for
+    an unmapped schema."""
+    from app.migration.sql_translator import POSTGRES_RESERVED, _ORACLE_CANONICAL, _PG_PLAIN
+    from app.schema.active import active_schema_map
+    from app.schema.schema_map import target_for
+
+    parts = [p.strip() for p in re.findall(r'"(?:[^"]|"")*"|[^.]+', text.strip())]
+    written = []
+    for part in parts:
+        if part.startswith('"') and _ORACLE_CANONICAL.fullmatch(part[1:-1]):
+            low = part[1:-1].lower()
+            written.append(low if _PG_PLAIN.fullmatch(low) and low not in POSTGRES_RESERVED else f'"{low}"')
+        elif part.startswith('"'):
+            written.append(part)
+        else:
+            written.append(part.lower())
+    oracle_key = ".".join(w.strip('"').lower() for w in written)
+    if len(parts) == parts_with_schema:
+        target = target_for(active_schema_map(), parts[0])
+        if target is None:
+            raise ValueError(f"{text.strip()} is in Oracle schema {written[0].strip(chr(34))}, which is not in the "
+                             "project's schema map")
+        written[0] = target
+    return ".".join(written), oracle_key
+
+
 def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = None) -> tuple[str, str]:
     """(PostgreSQL type, category) for an Oracle type. Category: date, number, text, bool, binary, other.
 
@@ -93,12 +125,12 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
     raw = " ".join(oracle_type.split())
     t = raw.upper()
     if t.endswith("%TYPE"):
-        anchor = raw[: -len("%TYPE")].strip().lower()
-        base = (column_types or {}).get(anchor)
+        anchor, oracle_key = _anchor(raw[: -len("%TYPE")], parts_with_schema=3)
+        base = (column_types or {}).get(oracle_key)
         category = translate_type(base)[1] if base else "other"
         return f"{anchor}%TYPE", category
     if t.endswith("%ROWTYPE"):
-        return f"{raw[: -len('%ROWTYPE')].strip().lower()}%ROWTYPE", "other"
+        return f"{_anchor(raw[: -len('%ROWTYPE')], parts_with_schema=2)[0]}%ROWTYPE", "other"
 
     m = re.fullmatch(r"(NUMBER|NUMERIC|DECIMAL|DEC)\s*(?:\(\s*(\d+|\*)\s*(?:,\s*(-?\d+)\s*)?\))?", t)
     if m:
@@ -134,7 +166,16 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
 
 
 def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
-    """{"table.column": Oracle type} from Oracle CREATE TABLE statements."""
+    """{"table.column": Oracle type} from Oracle CREATE TABLE statements.
+
+    A table of the upload schema (unqualified, or qualified with it) gives ``table.column`` and
+    ``schema.table.column``; a table of another schema gives only ``schema.table.column``, so
+    hr.employees and finance.employees never overwrite each other (multi-schema uploads, 16 Dec),
+    and an unqualified name, which code of the upload schema means, finds only its own schema's table.
+    """
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
     columns: dict[str, str] = {}
     for source in sources:
         try:
@@ -145,9 +186,14 @@ def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
             if isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE":
                 schema = stmt.this
                 table = schema.this.name.lower() if isinstance(schema, exp.Schema) else None
+                owner = (schema.this.args.get("db") if isinstance(schema, exp.Schema) else None)
+                owner = owner.name.lower() if owner is not None else upload
                 for col in getattr(schema, "expressions", []):
                     if table and isinstance(col, exp.ColumnDef) and col.args.get("kind") is not None:
-                        columns[f"{table}.{col.name.lower()}"] = col.args["kind"].sql(dialect="oracle")
+                        kind = col.args["kind"].sql(dialect="oracle")
+                        columns[f"{owner}.{table}.{col.name.lower()}"] = kind
+                        if owner == upload:
+                            columns[f"{table}.{col.name.lower()}"] = kind
     return columns
 
 
@@ -280,6 +326,7 @@ class _Translator:
         dates, numbers = _name_sets(ctx.column_types)
         self.date_names, self.number_names = set(dates), set(numbers)
         self.records: list[str] = []
+        self.locals: set[str] = set()    # parameters and variables: they hide a function of the same name
 
     # tokens
     def peek(self, k: int = 0) -> _Tok | None:
@@ -358,6 +405,7 @@ class _Translator:
             known_functions=self.ctx.known_functions,
             function_renames=self.ctx.function_renames,
             constants=self.ctx.constants,
+            bare_functions=self.ctx.bare_functions - self.locals - {r.lower() for r in self.records},
         )
 
     def _clean(self, a: int, b: int) -> tuple[str, str]:
@@ -424,6 +472,7 @@ class _Translator:
         return self.expr(*self.span_until(words, ops))
 
     def remember(self, name: str, category: str) -> None:
+        self.locals.add(name.lower())
         if category == "date":
             self.date_names.add(name)
         elif category == "number":
@@ -550,6 +599,7 @@ class _Translator:
     def for_stmt(self) -> list[str]:
         self.take()
         var = self.ident()
+        self.locals.add(var.lower())      # the loop index or record hides a function of the same name
         self.expect_word("IN")
         reverse = self.word() == "REVERSE"
         if reverse:
@@ -897,6 +947,26 @@ def _routine(tr: _Translator, kind: str, name: str) -> PlsqlResult:
     )
 
 
+def _trigger_table(parts: list[str]) -> str:
+    """The table a trigger fires on, as PostgreSQL names it. Only a table of the upload schema (which the
+    map sends to public, where the trigger's function is deployed) has a rule: the deployer has no rights
+    in another target schema, so a trigger there goes to a person, never to the wrong table."""
+    from app.schema.active import active_schema_map
+    from app.schema.schema_map import target_for, upload_schema
+
+    if len(parts) > 2:
+        raise _Unsupported(f"trigger table {'.'.join(parts)} has more than two parts")
+    if len(parts) == 2:
+        target = target_for(active_schema_map(), parts[0])
+        if target is None:
+            raise _Unsupported(f"trigger table {'.'.join(parts)} is in Oracle schema {parts[0]}, which is not in "
+                               "the project's schema map")
+        if parts[0] != upload_schema():
+            raise _Unsupported(f"trigger on {'.'.join(parts)}: triggers on tables outside the upload schema "
+                               f"({upload_schema()}) are not deployed yet")
+    return parts[-1]
+
+
 def _trigger(tr: _Translator, name: str) -> PlsqlResult:
     tr.expect_word("CREATE")
     if tr.word() == "OR":
@@ -924,7 +994,7 @@ def _trigger(tr: _Translator, name: str) -> PlsqlResult:
     while tr.is_op("."):
         tr.take()
         table.append(tr.ident())
-    table_name = table[-1]
+    table_name = _trigger_table(table)
     for_each_row = False
     when = None
     while tr.word() not in ("BEGIN", "DECLARE"):
@@ -1027,18 +1097,32 @@ def build_contexts(objects: Iterable) -> dict[str, ConversionContext]:
     from app.contracts.models import ObjectType
     from app.migration.features import analyze_package, literal_value
 
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.schema_map import upload_schema
+
     objs = list(objects)
     column_types = column_types_from_ddl(o.source_code for o in objs if o.type == ObjectType.TABLE)
+    # Only the upload schema's routines and packages are deployed, and its code calls them unqualified;
+    # another schema's routine of the same name is not one it can call (multi-schema uploads).
+    upload = upload_schema()
+    own_schema = [o for o in objs if parse_object_id(o.object_id).schema == upload]
     packages = {}
     package_sources = {}
-    for o in objs:
+    for o in own_schema:
         if o.type == ObjectType.PACKAGE:
-            others = [x.source_code for x in objs if x is not o]
+            others = [x.source_code for x in own_schema if x is not o]
             packages[o.name.lower()] = analyze_package(o.source_code, others)
             package_sources[o.name.lower()] = o.source_code
     known = frozenset(
         (f"{o.package.lower()}.{o.name.lower()}" if o.package else o.name.lower())
-        for o in objs if o.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE)
+        for o in own_schema if o.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE)
+    )
+    # Functions without parameters, which Oracle code may call without brackets; a column name shadows one
+    # in SQL (Oracle resolves the column first), so those are left as written.
+    column_names = {key.rsplit(".", 1)[-1] for key in column_types}
+    bare = frozenset(
+        (f"{o.package.lower()}.{o.name.lower()}" if o.package else o.name.lower())
+        for o in own_schema if o.type == ObjectType.FUNCTION and not o.params and o.name.lower() not in column_names
     )
     qualified_constants = {
         f"{name}.{var}": literal_value(package_sources[name], pkg, var)
@@ -1056,11 +1140,13 @@ def build_contexts(objects: Iterable) -> dict[str, ConversionContext]:
                 if info.inlinable:
                     constants[var] = qualified_constants[f"{own}.{var}"]
             renames = {member: f"{own}.{member}" for member in pkg.members}
+        own_bare = bare | {name.split(".", 1)[1] for name in bare if own and name.startswith(f"{own}.")}
         contexts[o.object_id] = ConversionContext(
             schema=own or "public",
             column_types=column_types,
             known_functions=known,
             function_renames=renames,
             constants=constants,
+            bare_functions=own_bare,
         )
     return contexts

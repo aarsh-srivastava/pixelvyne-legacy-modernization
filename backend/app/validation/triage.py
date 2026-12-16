@@ -36,7 +36,7 @@ from dataclasses import dataclass
 from enum import Enum
 
 from app.contracts.models import ExecutionResult, IRObject, ObjectType, TestCase, TestOutcome, TestStatus
-from app.migration.features import Handling, analyze_package, column_types, detect_features, known_names
+from app.migration.features import Handling, package_symbols, column_types, detect_features, known_names
 from app.validation.comparator import compare
 from app.validation.edge_catalogue import ACCEPTED_DIFFERENCES
 from app.validation.errors import HARNESS, categorize
@@ -86,8 +86,7 @@ class Triage:
 def routing_reasons(objects: Iterable[IRObject]) -> dict[str, str]:
     """Why an object is not converted by rules: object_id -> the routing finding (LLM/REVIEW only)."""
     objects = list(objects)
-    packages = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
-                for o in objects if o.type == ObjectType.PACKAGE}
+    packages = package_symbols(objects)
     names = known_names(objects)
     columns = column_types(objects)
     reasons = {}
@@ -95,7 +94,7 @@ def routing_reasons(objects: Iterable[IRObject]) -> dict[str, str]:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE):
             continue
         report = detect_features(obj.source_code, package=obj.package, packages=packages, names=names,
-                                 columns=columns)
+                                 columns=columns, references=[obj.object_id, *obj.depends_on])
         if report.handling is Handling.REVIEW:
             reasons[obj.object_id] = "routed to review: " + report.review_reason()
         elif report.handling is Handling.LLM:

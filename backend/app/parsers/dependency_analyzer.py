@@ -354,8 +354,10 @@ def analyze_dependencies(
     )
 
 
-def _last_name(reference: str) -> str:
-    return normalize_identifier(reference.split(".")[-1])
+def _place(reference: str, own_schema: str) -> tuple[str, str]:
+    """(schema, name) of a table reference as written by an object of ``own_schema``."""
+    parts = reference.split(".")
+    return (normalize_identifier(parts[-2]) if len(parts) >= 2 else own_schema, normalize_identifier(parts[-1]))
 
 
 def _typed_links(objects_by_id: dict[str, IRObject], edge_pairs: set[tuple[str, str]]) -> tuple[Link, ...]:
@@ -366,8 +368,10 @@ def _typed_links(objects_by_id: dict[str, IRObject], edge_pairs: set[tuple[str, 
         if target.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE):
             kinds = ["calls"]
         elif target.type in (ObjectType.TABLE, ObjectType.VIEW):
+            # by schema and name: hr.employees written is not legacy.employees read (multi-schema uploads)
+            own, place = parse_object_id(obj.object_id).schema, parse_object_id(target.object_id)
             kinds = [kind for kind, names in (("reads", obj.reads_tables), ("writes", obj.writes_tables))
-                     if target.name in {_last_name(n) for n in names}] or ["references"]
+                     if (place.schema, place.name) in {_place(n, own) for n in names}] or ["references"]
         else:
             kinds = ["references"]
         links.extend(Link(dependent, dependency, kind) for kind in kinds)

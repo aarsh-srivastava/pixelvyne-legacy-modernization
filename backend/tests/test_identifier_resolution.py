@@ -21,7 +21,7 @@ import pytest
 from app.parsers.dependency_analyzer import analyze_dependencies, classify_reference
 from app.parsers.oracle_parser import (
     DEFAULT_SCHEMA,
-    ForeignSchemaDefinitionError,
+    AmbiguousSchemaError,
     oracle_canonical,
     parse_sources,
     parse_sources_detailed,
@@ -410,30 +410,31 @@ def test_create_in_the_upload_schema_defines_the_object():
 
 
 @pytest.mark.parametrize(
-    ("statement", "schema", "object_name"),
+    ("statement", "object_id"),
     [
-        ("CREATE TABLE hr.x (id NUMBER);", "hr", "x"),
-        ("CREATE OR REPLACE VIEW public.v AS SELECT 1 AS a FROM dual;", "public", "v"),
-        ('CREATE TABLE "legacy".x (id NUMBER);', '"legacy"', "x"),
-        ("CREATE OR REPLACE PROCEDURE hr.p2 IS\nBEGIN\n  NULL;\nEND p2;\n/", "hr", "p2"),
+        ("CREATE TABLE hr.x (id NUMBER);", "table:hr.x"),
+        ("CREATE OR REPLACE VIEW public.v AS SELECT 1 AS a FROM dual;", "view:public.v"),
+        ("CREATE OR REPLACE PROCEDURE hr.p2 IS\nBEGIN\n  NULL;\nEND p2;\n/", "procedure:hr.p2"),
     ],
 )
-def test_create_in_another_schema_is_refused_as_bad_input(statement, schema, object_name):
-    with pytest.raises(ForeignSchemaDefinitionError) as info:
-        parse_sources_detailed({**UPLOAD, "other.sql": "\n" + statement + "\n"})
-    assert isinstance(info.value, ValueError)
-    text = str(info.value)
-    assert text.splitlines()[0] == "Objects in another schema: this upload is for schema legacy."
-    assert f"  other.sql line 2: {schema}.{object_name}" in text
-    assert text.splitlines()[-1] == "Upload each schema separately, or remove the schema prefix."
+def test_create_in_another_schema_keeps_its_schema(statement, object_id):
+    # Multi-schema uploads (Aarsh, 16 Dec): refused as bad input before; now the object keeps its schema.
+    parsed = parse_sources_detailed({**UPLOAD, "other.sql": "\n" + statement + "\n"})
+    assert object_id in {o.object_id for o in parsed.objects}
+    assert parsed.locations[object_id].file == "other.sql" and parsed.locations[object_id].line == 2
 
 
-def test_every_object_in_another_schema_is_listed_sorted():
-    sources = {"b.sql": "CREATE TABLE hr.b (id NUMBER);\n", "a.sql": "\n\nCREATE TABLE sales.a (id NUMBER);\n"}
-    with pytest.raises(ForeignSchemaDefinitionError) as info:
+def test_spellings_of_one_schema_that_fold_together_are_refused_and_listed():
+    sources = {"b.sql": 'CREATE TABLE "Hr".b (id NUMBER);\n', "a.sql": "\n\nCREATE TABLE HR.a (id NUMBER);\n",
+               "c.sql": 'CREATE TABLE "legacy".x (id NUMBER);\n'}
+    with pytest.raises(AmbiguousSchemaError) as info:
         parse_sources_detailed(sources)
+    assert isinstance(info.value, ValueError)
     lines = str(info.value).splitlines()
-    assert lines[1:3] == ["  a.sql line 3: sales.a", "  b.sql line 1: hr.b"]
+    assert lines[0] == "Schemas PixelVyne cannot tell apart:"
+    assert '  HR (a.sql line 3); "Hr" (b.sql line 1) all become schema hr' in lines
+    assert '  LEGACY (the upload schema); "legacy" (c.sql line 1) all become schema legacy' in lines
+    assert lines[-1] == "Upload them separately, or use one spelling per schema."
 
 
 # --- found while fixing v11: trigger event words are not tables ----------------------------
