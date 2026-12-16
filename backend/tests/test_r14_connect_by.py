@@ -238,7 +238,7 @@ def test_m1_leaves_routing_unchanged():
     """M1 only: org_chart still goes to Gemini with the 7d hint. The switch is milestone M2."""
     report = detect_features(VIEW_SOURCE)
     assert report.handling is Handling.LLM
-    assert [f.detail for f in report.findings] == [f"hierarchical query (CONNECT BY); {CONNECT_BY_PATH_HINT}"]
+    assert [f.prompt_text for f in report.findings] == [f"hierarchical query (CONNECT BY); {CONNECT_BY_PATH_HINT}"]
 
 
 def test_ora_01436_and_pv002_are_one_exact_pair():
