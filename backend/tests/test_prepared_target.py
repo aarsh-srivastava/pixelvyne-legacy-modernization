@@ -25,6 +25,7 @@ from app.migration.prepared_target import (
     _canonical_default,
     _canonical_type,
     oracle_sequences,
+    oracle_sequences_by_schema,
     oracle_tables,
 )
 from app.parsers.oracle_parser import parse_sources
@@ -89,7 +90,9 @@ def test_sequence_options_come_from_the_statement_not_from_comments():
     assert (seqs["s1"].start_with, seqs["s1"].increment_by, seqs["s1"].min_value, seqs["s1"].max_value,
             seqs["s1"].cycle) == (5, 2, 1, 999, True)
     assert (seqs["s2"].start_with, seqs["s2"].cycle) == (None, None)
-    assert (seqs["s3"].start_with, seqs["s3"].cycle) == (7, False)
+    assert "s3" not in seqs                                    # app.s3 is another schema's (multi-schema uploads)
+    s3 = oracle_sequences_by_schema([_DDL])[("app", "s3")]
+    assert (s3.start_with, s3.cycle) == (7, False)
 
 
 @pytest.mark.parametrize("catalogue, rule", [

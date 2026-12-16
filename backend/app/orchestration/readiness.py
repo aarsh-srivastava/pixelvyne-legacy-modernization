@@ -43,12 +43,14 @@ from app.contracts import (
     parse_object_id,
 )
 from app.migration.features import (
+    OUTSIDE_SCHEMA_MAP,
     UNKNOWN_CONSTRUCT,
     Handling,
-    analyze_package,
+    package_symbols,
     column_types,
     detect_features,
     known_names,
+    schema_map_findings,
     semantic_risks,
 )
 from app.parsers.dependency_analyzer import DependencyGraph
@@ -89,8 +91,7 @@ def _map_note(path: str) -> str:
 
 def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     """features.py's report for each routine, view and trigger, as the converter makes it."""
-    packages = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
-                for o in objects if o.type == ObjectType.PACKAGE}
+    packages = package_symbols(objects)
     names = known_names(objects)
     columns = column_types(objects)
     return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names,
@@ -130,6 +131,13 @@ def build_readiness(
                       else f"requires a decision: refers to {path}, in another schema ({_map_note(path)})")
             findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
                                      hit.text if hit else None, detail, [root, *downstream[root]]))
+
+    # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3).
+    for obj in objects:
+        if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
+            for detail in schema_map_findings([obj.object_id]):
+                findings.append(_finding(FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None,
+                                         f"{OUTSIDE_SCHEMA_MAP}: {detail}"))
 
     # Constructs, from the same feature report the converter routes by.
     for object_id, report in feature_reports(objects).items():

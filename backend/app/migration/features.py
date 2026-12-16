@@ -273,7 +273,10 @@ class PackageSymbols:
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
 
 
-_PKG_HEADER = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE\s+(BODY\s+)?([\w$#\"]+)\s+(?:AS|IS)\b", re.I)
+# The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name.
+_PKG_HEADER = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE\s+(BODY\s+)?"
+    r"(?:[\w$#\"]+\s*\.\s*)?([\w$#\"]+)\s+(?:AS|IS)\b", re.I)
 _MEMBER = re.compile(r"\b(?:FUNCTION|PROCEDURE)\s+([A-Za-z_][\w$#]*)", re.I)
 _LITERAL = re.compile(r"^(?:-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|'x'|''|NULL|TRUE|FALSE)$", re.I)
 _DECLARATION = re.compile(
@@ -612,16 +615,36 @@ def schema_map_findings(references: Iterable[str]) -> list[str]:
     return problems
 
 
+def package_symbols(objects: Iterable) -> dict[str, PackageSymbols]:
+    """{package name: its symbols} for the packages of the upload schema, the only ones deployed and
+    the ones its code means by an unqualified ``pkg.member``. In a multi-schema upload another
+    schema's package of the same name never stands in for it."""
+    from app.schema.schema_map import upload_schema
+
+    objects = list(objects)
+    upload = upload_schema()
+    own = [o for o in objects if o.object_id.split(":", 1)[1].split(".")[0] == upload]
+    return {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in own if x is not o])
+            for o in own if getattr(o.type, "value", o.type) == "package"}
+
+
 def known_names(objects: Iterable) -> set[str]:
     """Lower-case names an object's code may call or use: every uploaded object's name,
-    each package member as ``pkg.member`` and bare ``member``, and the schemas."""
+    each package member as ``pkg.member`` and bare ``member``, and the schemas. Routines and
+    packages of another schema than the upload's are left out: deployed code cannot call them."""
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
     found: set[str] = set()
     for obj in objects:
+        schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()
+        found.add(schema)
+        kind = getattr(obj.type, "value", obj.type)
+        if schema != upload and kind in ("function", "procedure", "package"):
+            continue        # not callable from the deployed (upload schema) code: multi-schema uploads
         found.add(obj.name.lower())
         if getattr(obj, "package", None):
             found.add(f"{obj.package.lower()}.{obj.name.lower()}")
-        schema = obj.object_id.split(":", 1)[1].split(".")[0]
-        found.add(schema.lower())
     return found
 
 

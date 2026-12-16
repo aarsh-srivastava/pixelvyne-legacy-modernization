@@ -60,9 +60,39 @@ views, and CONNECT BY (R14). An unqualified name is left as written.
 | An object Gemini would convert that uses objects in **another schema** | REVIEW: the approved Gemini prompt does not apply the map, so only the rules may convert it. |
 | A three-part name (`db.hr.employees`) | Reported (database link or catalog). |
 
-Today an upload holds one schema (the parser refuses `CREATE hr.x` in a `legacy` upload), so every
-reference to another schema is still stopped by readiness; the routing above is what applies once
-cross-schema planning (part C) lets an upload hold several schemas.
+## Multi-schema uploads (part C)
+
+One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
+
+* **Ownership.** Every object keeps the schema its `CREATE` names (`CREATE TABLE hr.employees` is
+  `table:hr.employees`); an unqualified `CREATE` belongs to the upload schema, as before.
+* **Identity.** The same name in two schemas is two objects (`hr.employees`, `finance.employees`,
+  `legacy.employees`). The same object twice in one schema is still a duplicate. Two spellings that
+  fold to one schema (`HR` and `"Hr"`, or `"legacy"` next to the upload schema `LEGACY`), or a schema
+  name that cannot be an object id, refuse the upload ("Schemas PixelVyne cannot tell apart") rather
+  than mixing their objects up.
+* **Resolution.** As Oracle resolves stored code: an unqualified name in the object's own schema
+  (`employees` in an HR function is `hr.employees`); `schema.name` in that schema. A name is never
+  looked up in another schema by itself, and another schema's routine or package is never callable
+  by its bare name. A reference to an uploaded schema that matches no object is *missing* (a file is
+  probably missing: it stops the object); a reference to a schema not in the upload stays *external*.
+* **Column types** are kept per schema (`hr.employees.salary` and `finance.employees.salary` never
+  overwrite each other); an unqualified `table.column` means the upload schema's table.
+* **Readiness.** Tables and sequences of a schema the map leaves out get a REVIEW finding
+  (`OUTSIDE_SCHEMA_MAP`), as does every routine using them.
+* **Prepared target.** Each table and sequence is checked in the PostgreSQL schema its Oracle schema
+  maps to (`hr.employees` in `hr_target`), never in `public` by its name; one of an unmapped schema is
+  `missing` without looking ("Oracle schema finance is not in the project's schema map, so it has no
+  PostgreSQL schema to be checked in"). The pre-flight also requires each mapped schema to exist and
+  `pv_deployer` and `pv_runner` to have `USAGE` on it, plus the usual table and sequence rights
+  (`CREATE` only on `public`, where the routines are deployed).
+
+Not yet (later parts):
+
+* Routines, views and triggers outside the upload schema are not deployed (REVIEW).
+* Generated tests seed only the upload schema's tables, so a routine reading `hr_target` tables has no
+  generated test data yet. Real runs need Oracle, which is not authorised here.
+* M3a planning (`app/schema/ddl.py`) still plans one target schema; cross-schema planning is next.
 
 ## API
 

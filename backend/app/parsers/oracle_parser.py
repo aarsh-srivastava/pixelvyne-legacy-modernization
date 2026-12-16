@@ -23,6 +23,7 @@ from app.contracts import (
     make_object_id,
     make_unresolved_id,
     normalize_identifier,
+    parse_object_id,
     TriggerInfo,
 )
 from app.migration.features import mask_oracle
@@ -600,118 +601,150 @@ class NameResolver:
 
     ``declared_names`` maps object_id -> the Oracle name as declared (ParseResult.declared_names).
     Without it, every object is taken as declared unquoted (its name upper-cased).
+    ``declared_schemas`` maps a schema as it appears in object ids (lower case) to the Oracle
+    name as declared (ParseResult.declared_schemas); without it, unquoted (upper-cased).
+
+    An upload may hold several schemas (multi-schema uploads, 16 Dec). An unqualified name is
+    looked up in the schema of the object that uses it (``current``, default: the upload schema),
+    as Oracle resolves names in stored code by its owner's schema; ``schema.name`` is looked up in
+    that schema when the upload has it. Nothing is ever looked up in another schema by its name
+    alone.
     """
 
-    def __init__(self, objects: Iterable[IRObject], declared_names: dict[str, str] | None = None):
+    def __init__(self, objects: Iterable[IRObject], declared_names: dict[str, str] | None = None,
+                 declared_schemas: dict[str, str] | None = None):
         declared_names = declared_names or {}
+        declared_schemas = declared_schemas or {}
         objects = list(objects)
         self.schema = UPLOAD_SCHEMA
-        self.tables: dict[str, str] = {}
-        self.sequences: dict[str, str] = {}
-        self.packages: dict[str, str] = {}
-        self.package_canonical: dict[str, str] = {}   # normalized package name -> canonical
-        self.routines: dict[tuple[str | None, str], list[str]] = defaultdict(list)
+        self.tables: dict[tuple[str, str], str] = {}
+        self.sequences: dict[tuple[str, str], str] = {}
+        self.packages: dict[tuple[str, str], str] = {}
+        self.package_canonical: dict[tuple[str, str], str] = {}   # (schema, normalized package) -> canonical
+        self.routines: dict[tuple[str, str | None, str], list[str]] = defaultdict(list)
+        self.schemas: set[str] = {UPLOAD_SCHEMA}
 
         def declared(obj: IRObject) -> str:
             return declared_names.get(obj.object_id) or obj.name.upper()
 
         for obj in objects:
+            schema = self.schema_of(obj, declared_schemas)
+            self.schemas.add(schema)
             if obj.type == ObjectType.PACKAGE:
-                self.packages[declared(obj)] = obj.object_id
-                self.package_canonical[obj.name] = declared(obj)
+                self.packages[(schema, declared(obj))] = obj.object_id
+                self.package_canonical[(schema, obj.name)] = declared(obj)
         for obj in objects:
+            schema = self.schema_of(obj, declared_schemas)
             if obj.type in {ObjectType.TABLE, ObjectType.VIEW}:
-                self.tables[declared(obj)] = obj.object_id
+                self.tables[(schema, declared(obj))] = obj.object_id
             elif obj.type == ObjectType.SEQUENCE:
-                self.sequences[declared(obj)] = obj.object_id
+                self.sequences[(schema, declared(obj))] = obj.object_id
             elif obj.type in {ObjectType.FUNCTION, ObjectType.PROCEDURE}:
-                package = self.package_of(obj.package)
-                self.routines[(package, declared(obj))].append(obj.object_id)
+                package = self.package_of(obj.package, schema)
+                self.routines[(schema, package, declared(obj))].append(obj.object_id)
+        self._declared_schemas = declared_schemas
 
-    def package_of(self, package: str | None) -> str | None:
+    @staticmethod
+    def schema_of(obj: IRObject, declared_schemas: dict[str, str] | None = None) -> str:
+        """The canonical (Oracle) name of the schema an object belongs to."""
+        schema = parse_object_id(obj.object_id).schema
+        return (declared_schemas or {}).get(schema) or schema.upper()
+
+    def current(self, obj: IRObject) -> str:
+        """The schema an object's unqualified names are looked up in: its own."""
+        return self.schema_of(obj, self._declared_schemas)
+
+    def package_of(self, package: str | None, schema: str | None = None) -> str | None:
         """The canonical name of a package, from an IRObject's (normalized) package field."""
         if package is None:
             return None
-        return self.package_canonical.get(package, package.upper())
+        return self.package_canonical.get((schema or self.schema, package), package.upper())
 
-    def _in_schema(self, parts: list[str], size: int) -> list[str] | None:
-        """The canonical name parts without the schema, when the reference is in the upload's
-        schema; None when it names another schema (or has too many parts)."""
+    def _in_schema(self, parts: list[str], size: int, current: str) -> tuple[str, list[str]] | None:
+        """(schema, canonical name parts without it) for a reference to an uploaded schema: the
+        schema written, or ``current`` for an unqualified name; None for another schema (or a
+        reference with too many parts)."""
         canonical = [oracle_canonical(p) for p in parts]
         if len(canonical) == size + 1:
-            return canonical[1:] if canonical[0] == self.schema else None
-        return canonical if len(canonical) == size else None
+            return (canonical[0], canonical[1:]) if canonical[0] in self.schemas else None
+        return (current, canonical) if len(canonical) == size else None
 
-    def _unresolved(self, parts: list[str]) -> str:
-        return make_unresolved_id(_normalized(parts), default_schema=DEFAULT_SCHEMA)
+    def _unresolved(self, parts: list[str], current: str | None = None) -> str:
+        return make_unresolved_id(_normalized(parts), default_schema=normalize_name(current or self.schema))
 
-    def table(self, reference: str) -> str:
+    def table(self, reference: str, current: str | None = None) -> str:
         """A table or view reference ([schema.]name): its object_id, or an unresolved id."""
+        current = current or self.schema
         parts = split_reference(reference)
-        name = self._in_schema(parts, 1)
-        if name and name[0] in self.tables:
-            return self.tables[name[0]]
-        return self._unresolved(parts)
+        found = self._in_schema(parts, 1, current)
+        if found and (found[0], found[1][0]) in self.tables:
+            return self.tables[(found[0], found[1][0])]
+        return self._unresolved(parts, current)
 
-    def sequence(self, parts: list[str]) -> str:
+    def sequence(self, parts: list[str], current: str | None = None) -> str:
         """A sequence ([schema.]name, without .NEXTVAL): its object_id, or an unresolved id."""
-        name = self._in_schema(parts, 1)
-        if name and name[0] in self.sequences:
-            return self.sequences[name[0]]
-        return self._unresolved(parts)
+        current = current or self.schema
+        found = self._in_schema(parts, 1, current)
+        if found and (found[0], found[1][0]) in self.sequences:
+            return self.sequences[(found[0], found[1][0])]
+        return self._unresolved(parts, current)
 
-    def routine(self, name: str, package: str | None) -> str | None:
+    def routine(self, name: str, package: str | None, schema: str | None = None) -> str | None:
         """A routine by canonical name and canonical package (None: standalone), if unique."""
-        candidates = self.routines.get((package, name), [])
+        candidates = self.routines.get((schema or self.schema, package, name), [])
         return candidates[0] if len(candidates) == 1 else None
 
-    def dotted(self, parts: list[str]) -> str | None:
+    def dotted(self, parts: list[str], current: str | None = None) -> str | None:
         """A dotted name that is not a sequence pseudocolumn (see sequence()).
 
         * [schema.]pkg.member...: the member's id, or the package's for a constant or state;
-        * schema.routine and schema.pkg: that routine or package, in the upload's schema;
+        * schema.routine and schema.pkg: that routine or package, in that uploaded schema;
         * other_schema.pkg.member, where pkg is an uploaded package's name: another schema's
           package, kept unresolved (external) rather than linked to the upload's package;
         * anything else (alias.column, record.field, an unknown package): not a reference
           this resolver can place, so None, as before.
         """
+        current = current or self.schema
         canonical = [oracle_canonical(p) for p in parts]
-        if len(canonical) >= 2 and canonical[0] == self.schema:
-            rest = canonical[1:]
-            if rest[0] in self.packages:
-                return self._member(rest)
+        if len(canonical) >= 2 and canonical[0] in self.schemas:
+            schema, rest = canonical[0], canonical[1:]
+            if (schema, rest[0]) in self.packages:
+                return self._member(rest, schema)
             if len(rest) == 1:
-                return self.routine(rest[0], None)
+                return self.routine(rest[0], None, schema)
             return None
-        if canonical[0] in self.packages:
-            return self._member(canonical)
-        if len(canonical) >= 3 and canonical[1] in self.packages:
-            return self._unresolved(parts[:3])
+        if (current, canonical[0]) in self.packages:
+            return self._member(canonical, current)
+        if len(canonical) >= 3 and any(name == canonical[1] for _, name in self.packages):
+            return self._unresolved(parts[:3], current)
         return None
 
-    def _member(self, canonical: list[str]) -> str:
-        package_id = self.packages[canonical[0]]
+    def _member(self, canonical: list[str], schema: str) -> str:
+        package_id = self.packages[(schema, canonical[0])]
         if len(canonical) == 1:
             return package_id
-        return self.routine(canonical[1], canonical[0]) or package_id
+        return self.routine(canonical[1], canonical[0], schema) or package_id
 
-    def resolve(self, reference: str, kind: str, current_package: str | None = None) -> str | None:
+    def resolve(self, reference: str, kind: str, current_package: str | None = None,
+                current: str | None = None) -> str | None:
         """What ``reference`` (as written, without .NEXTVAL or the call's parenthesis) points
-        to, read as an object of ``kind`` (an ObjectType value). None: it is not one."""
+        to, read as an object of ``kind`` (an ObjectType value), from code in schema ``current``
+        (default: the upload schema). None: it is not one."""
+        current = current or self.schema
         parts = split_reference(reference)
         if not parts:
             return None
         if kind in {"table", "view"}:
-            return self.table(reference)
+            return self.table(reference, current)
         if kind == "sequence":
-            return self.sequence(parts)
+            return self.sequence(parts, current)
         if len(parts) == 1:
             name = oracle_canonical(parts[0])
             if kind == "package":
-                return self.packages.get(name)
-            package = self.package_of(current_package)
-            return (package and self.routine(name, package)) or self.routine(name, None)
-        return self.dotted(parts)
+                return self.packages.get((current, name))
+            package = self.package_of(current_package, current)
+            return (package and self.routine(name, package, current)) or self.routine(name, None, current)
+        return self.dotted(parts, current)
 
 
 def _raw_table_references(source: str) -> list[str]:
@@ -731,6 +764,7 @@ def _foreign_key_references(source: str) -> list[str]:
 def resolve_object_dependencies(
     objects: list[IRObject],
     declared_names: dict[str, str] | None = None,
+    declared_schemas: dict[str, str] | None = None,
 ) -> None:
     """Resolve extracted SQL references to canonical object IDs.
 
@@ -739,10 +773,11 @@ def resolve_object_dependencies(
     ParseResult.declared_names; see NameResolver for the rules.
     """
 
-    resolver = NameResolver(objects, declared_names)
+    resolver = NameResolver(objects, declared_names, declared_schemas)
 
     for obj in objects:
         dependencies: set[str] = set()
+        current = resolver.current(obj)
         # Every scan below reads the code with strings and comments blanked (q-quotes too),
         # so a name inside a message never becomes a dependency (PR 1, G2).
         code = _blank_strings(obj.source_code)
@@ -757,7 +792,7 @@ def resolve_object_dependencies(
         seen = {_normalized(split_reference(r)) for r in references}
         references += [r for r in [*obj.reads_tables, *obj.writes_tables] if r not in seen]
         for reference in references:
-            dependency = resolver.table(reference)
+            dependency = resolver.table(reference, current)
             if dependency != obj.object_id:
                 dependencies.add(dependency)
 
@@ -768,9 +803,9 @@ def resolve_object_dependencies(
             if oracle_canonical(parts[-1]) in _SEQUENCE_PSEUDOCOLUMNS:
                 if len(parts) > 3:
                     continue
-                dependency = resolver.sequence(parts[:-1])
+                dependency = resolver.sequence(parts[:-1], current)
             else:
-                dependency = resolver.dotted(parts)
+                dependency = resolver.dotted(parts, current)
             if dependency and dependency != obj.object_id:
                 dependencies.add(dependency)
 
@@ -778,21 +813,21 @@ def resolve_object_dependencies(
         # (flush(1) or flush;), as in 4b. A qualified other_pkg.flush( is not this package's
         # member; step 3 handles qualified names (PR 1, G2). Names match by Oracle's rules:
         # "FLUSH"( is flush(, "Flush"( is not (v11).
-        current_package = resolver.package_of(obj.package)
+        current_package = resolver.package_of(obj.package, current)
 
         if current_package:
-            for (package_name, routine_name), candidates in resolver.routines.items():
-                if package_name != current_package:
+            for (schema, package_name, routine_name), candidates in resolver.routines.items():
+                if schema != current or package_name != current_package:
                     continue
                 if re.search(rf"(?<![\w$#.\"]){name_regex(routine_name)}\s*(?:\(|;)", code):
-                    dependency = resolver.routine(routine_name, current_package)
+                    dependency = resolver.routine(routine_name, current_package, current)
                     if dependency and dependency != obj.object_id:
                         dependencies.add(dependency)
 
         # 4b. Calls to standalone (non-package) functions and procedures, with or
         # without arguments: calc_bonus(102) or log_run;. (PR 1, G2 and G10 groundwork.)
-        for (package_name, routine_name), candidates in resolver.routines.items():
-            if package_name is not None or len(candidates) != 1:
+        for (schema, package_name, routine_name), candidates in resolver.routines.items():
+            if schema != current or package_name is not None or len(candidates) != 1:
                 continue
             if candidates[0] == obj.object_id:
                 continue
@@ -804,7 +839,7 @@ def resolve_object_dependencies(
             metadata = extract_trigger_metadata(obj.source_code)
 
             if metadata:
-                dependency = resolver.table(metadata["table_reference"])
+                dependency = resolver.table(metadata["table_reference"], current)
 
                 if dependency != obj.object_id:
                     dependencies.add(dependency)
@@ -967,24 +1002,33 @@ class DuplicateDefinitionError(ValueError):
 
 
 @dataclass(frozen=True)
-class ForeignSchemaDefinition:
-    name: str              # as written: hr.x, "legacy".x
-    place: SourceLocation
+class SchemaSpelling:
+    schema: str                    # as declared: HR (unquoted) or "Hr" (quoted)
+    place: SourceLocation | None   # its first CREATE; None for the upload schema itself (ORACLE_USER)
+
+    def __str__(self) -> str:
+        if self.place is None:
+            return f"{self.schema} (the upload schema)"
+        return f"{self.schema} ({self.place.file} line {self.place.line})"
 
 
-class ForeignSchemaDefinitionError(ValueError):
-    """The upload creates objects in a schema other than the upload's (PR 1 v11).
+class AmbiguousSchemaError(ValueError):
+    """The upload names one schema in ways PixelVyne cannot tell apart (multi-schema uploads, 16 Dec).
 
-    Object ids carry the upload's schema, so CREATE hr.x cannot be filed as legacy.x
-    without changing what it is. Schemas compare as Oracle compares names: "legacy" (quoted
-    lower case) is not LEGACY. Every such CREATE is listed, sorted by file and line.
+    Object ids fold a schema name to lower case, so HR and "Hr" (or LEGACY and "legacy"), which are
+    different schemas to Oracle, would become one schema here, and their objects could be mixed up.
+    PixelVyne refuses the upload instead of guessing which is which. A schema name that cannot be an
+    object id at all ("my schema") is refused the same way.
     """
 
-    def __init__(self, definitions: list[ForeignSchemaDefinition]):
-        self.definitions = sorted(definitions, key=lambda d: (d.place.file, d.place.line, d.name))
-        lines = [f"Objects in another schema: this upload is for schema {DEFAULT_SCHEMA}."]
-        lines += [f"  {d.place.file} line {d.place.line}: {d.name}" for d in self.definitions]
-        lines.append("Upload each schema separately, or remove the schema prefix.")
+    def __init__(self, groups: dict[str, list[SchemaSpelling]], unusable: list[SchemaSpelling]):
+        self.groups, self.unusable = groups, unusable
+        lines = ["Schemas PixelVyne cannot tell apart:"]
+        for folded, spellings in sorted(groups.items()):
+            lines.append(f"  {'; '.join(map(str, spellings))} all become schema {folded}")
+        for spelling in unusable:
+            lines.append(f"  {spelling} is not a schema name PixelVyne supports")
+        lines.append("Upload them separately, or use one spelling per schema.")
         super().__init__("\n".join(lines))
 
 
@@ -1000,6 +1044,8 @@ class ParseResult:
     objects: list[IRObject]
     locations: dict[str, SourceLocation] = field(default_factory=dict)  # object_id -> start
     declared_names: dict[str, str] = field(default_factory=dict)
+    #: schema as in object ids -> as declared (HR for unquoted hr; "Hr" -> Hr). Several per upload.
+    declared_schemas: dict[str, str] = field(default_factory=dict)
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
@@ -1008,17 +1054,17 @@ def _line_at(text: str, index: int, first_line: int) -> int:
 
 def _find_duplicates(discovered: list[dict]) -> list[DuplicateDefinition]:
     """Definitions sharing (type, name, spec-or-body), across files or within one."""
-    groups: dict[tuple[str, str, str], list[dict]] = defaultdict(list)
+    groups: dict[tuple[str, str, str, str], list[dict]] = defaultdict(list)
     for item in discovered:
-        groups[(TYPE_MAP[item["kind"]].value, item["name"], item["kind"])].append(item)
+        groups[(TYPE_MAP[item["kind"]].value, item["schema_id"], item["name"], item["kind"])].append(item)
     duplicates = []
-    for (object_type, name, _), items in groups.items():
+    for (object_type, schema, name, _), items in groups.items():
         if len(items) < 2:
             continue
         texts = {re.sub(r"\s+", " ", item["source"]).strip() for item in items}
         duplicates.append(
             DuplicateDefinition(
-                object_id=make_object_id(object_type, name, schema=DEFAULT_SCHEMA),
+                object_id=make_object_id(object_type, name, schema=schema),
                 places=tuple(sorted((SourceLocation(i["filename"], i["line"]) for i in items),
                                     key=lambda p: (p.file, p.line))),
                 identical=len(texts) == 1,
@@ -1036,12 +1082,15 @@ def parse_sources(sources: dict[str, str]) -> list[IRObject]:
 def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
     """parse_sources, plus each object's starting file and line.
 
-    Raises ForeignSchemaDefinitionError when a CREATE names another schema, and
-    DuplicateDefinitionError when an object is defined more than once.
+    An upload may hold several schemas: each object keeps the schema its CREATE names (the upload
+    schema when it names none). Raises AmbiguousSchemaError when two spellings of a schema fold to
+    one (HR and "Hr"), and DuplicateDefinitionError when an object is defined more than once in
+    one schema (legacy.employees and hr.employees are two objects).
     """
 
     discovered: list[dict] = []
-    foreign: list[ForeignSchemaDefinition] = []
+    spellings: dict[str, SchemaSpelling] = {}       # canonical schema -> first CREATE naming it
+    unusable: list[SchemaSpelling] = []
 
     # First pass: discover object declarations.
     for filename, content in sources.items():
@@ -1056,15 +1105,21 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
             name = normalize_name(match.group("name"))
             line = _line_at(statement, match.start(), first_line)
 
-            schema = match.group("schema")
-            if schema is not None and oracle_canonical(schema) != UPLOAD_SCHEMA:
-                foreign.append(
-                    ForeignSchemaDefinition(f"{schema}.{match.group('name')}", SourceLocation(filename, line))
-                )
+            written = match.group("schema")
+            canonical = oracle_canonical(written) if written is not None else UPLOAD_SCHEMA
+            spelling = SchemaSpelling(written.strip() if written is not None else DEFAULT_SCHEMA.upper(),
+                                      SourceLocation(filename, line))
+            try:
+                schema_id = normalize_name(written) if written is not None else DEFAULT_SCHEMA
+            except ValueError:
+                unusable.append(spelling)
                 continue
+            spellings.setdefault(canonical, spelling)
 
             discovered.append(
                 {
+                    "schema": canonical,
+                    "schema_id": schema_id,
                     "name": name,
                     "declared": oracle_canonical(match.group("name")),
                     "kind": kind,
@@ -1074,8 +1129,18 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                 }
             )
 
-    if foreign:
-        raise ForeignSchemaDefinitionError(foreign)
+    folded: dict[str, list[SchemaSpelling]] = defaultdict(list)
+    for canonical, spelling in spellings.items():
+        folded[normalize_name(f'"{canonical}"')].append(spelling)
+    if UPLOAD_SCHEMA not in spellings and DEFAULT_SCHEMA in folded:
+        # "legacy".t with no unqualified object: still not the upload schema LEGACY, whose name it takes
+        folded[DEFAULT_SCHEMA].insert(0, SchemaSpelling(UPLOAD_SCHEMA, None))
+    ambiguous = {k: sorted(v, key=lambda s: (s.place is not None, s.place.file if s.place else "",
+                                             s.place.line if s.place else 0))
+                 for k, v in folded.items() if len(v) > 1}
+    if ambiguous or unusable:
+        raise AmbiguousSchemaError(ambiguous, unusable)
+    declared_schemas = {normalize_name(f'"{canonical}"'): canonical for canonical in spellings}
 
     duplicates = _find_duplicates(discovered)
     if duplicates:
@@ -1090,7 +1155,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         name = item["name"]
         kind = item["kind"]
         object_type = TYPE_MAP[kind]
-        key = (object_type.value, name)
+        key = (object_type.value, item["schema_id"], name)
 
         if key not in merged:
             merged[key] = {
@@ -1138,7 +1203,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         object_id = make_object_id(
             object_type.value,
             name,
-            schema=DEFAULT_SCHEMA,
+            schema=item["schema_id"],
         )
         locations[object_id] = SourceLocation(item["filename"], item["line"])
         declared_names[object_id] = item["declared"]
@@ -1174,7 +1239,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                 member_id = make_object_id(
                     member_type.value,
                     member_name,
-                    schema=DEFAULT_SCHEMA,
+                    schema=item["schema_id"],
                     package=name,
                 )
                 member_place = _member_location(item, member["start"])
@@ -1208,12 +1273,13 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         for obj in objects
     )
 
-    resolve_object_dependencies(objects, declared_names)
+    resolve_object_dependencies(objects, declared_names, declared_schemas)
 
     return ParseResult(
         objects=sorted(objects, key=lambda obj: (obj.type.value, obj.object_id)),
         locations=locations,
         declared_names=declared_names,
+        declared_schemas=declared_schemas,
     )
 
 

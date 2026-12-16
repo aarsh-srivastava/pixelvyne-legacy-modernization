@@ -155,7 +155,7 @@ def test_an_unmapped_schema_anywhere_in_plsql_stops_the_rules(change):
 
 
 def test_anchored_types():
-    columns = {"employees.salary": "NUMBER(10,2)"}
+    columns = {"employees.salary": "NUMBER(10,2)", "hr.employees.salary": "NUMBER(10,2)"}
     with schema_map_in_use(MAP):
         assert translate_type("employees.salary%TYPE", columns) == ("employees.salary%TYPE", "number")
         assert translate_type("hr.employees.salary%TYPE", columns) == ("hr_target.employees.salary%TYPE", "number")
