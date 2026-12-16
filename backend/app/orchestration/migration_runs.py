@@ -18,6 +18,9 @@ Rules this module keeps (sprint plan of 26 Nov):
   leaves a run whose worker is alive alone and fails one whose worker is gone; a stale check
   never fails a run that is still beating; a worker that lost its run (failed meanwhile) does
   not overwrite the failure with a late result. Every change of status is one UPDATE ... WHERE.
+* the run row is the source of truth; its job row only mirrors it for progress (job_tracking):
+  job writes are best-effort, never fail the run or skip its alert, and a job left behind is
+  brought into step when it is read (job_tracking.reconcile).
 """
 
 from __future__ import annotations
@@ -36,7 +39,7 @@ from app.contracts import MigrationInputError, MigrationRun, SourceFile, Stage
 from app.database.models import Job, MigrationRunRecord, SourceFile as SourceFileRow
 from app.database.session import SessionLocal
 from app.orchestration import leases
-from app.orchestration.job_tracking import update_job
+from app.orchestration.job_tracking import final_fields, sync_job
 from app.safe_errors import describe
 
 log = logging.getLogger(__name__)
@@ -164,17 +167,12 @@ def _finish(db: Session, run: MigrationRunRecord, where: list, *, status: str, e
         values.update(result=mask_deep(result), contract_version=contract_version)
     if not leases.transition(db, run, where, values):
         return False
-    if run.job_id:
-        fields: dict[str, Any] = {"status": "succeeded" if status == "completed" else "failed",
-                                  "stage": "done" if status == "completed" else "stopped",
-                                  "error": error, "result": summary(result) if result else None}
-        if status == "completed":
-            fields["progress"] = 100
-        update_job(run.job_id, **fields)
-    if status == "failed":
+    if status == "failed":                # before the job: a failed job write must never skip the alert
         from app.observability import alert
 
         alert("run failed", error or "no reason recorded", run=run.id, project=run.project_id)
+    if run.job_id:                        # the job only mirrors the run (job_tracking): best-effort
+        sync_job(run.job_id, **(final_fields("migrate", run) or {}))
     return True
 
 
@@ -196,7 +194,7 @@ class JobProgress:
         fields: dict[str, Any] = {"stage": text[:200]}
         if pct is not None:
             fields["progress"] = pct
-        update_job(self.job_id, **fields)
+        sync_job(self.job_id, **fields)       # best-effort: a progress write never fails the run
 
 
 def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
@@ -227,8 +225,7 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
         lease = leases.claim(db, run)
         if lease is None:                     # another delivery claimed it first
             return run.status
-        if run.job_id:
-            update_job(run.job_id, status="running", stage="starting", progress=1)
+        sync_job(run.job_id, status="running", stage="starting", progress=1)
         sources = [SourceFile.of(i["path"], i["content"]) for i in run.inputs]
         outcome: dict[str, Any]
         with leases.Heartbeat(M, run.id, lease, SessionLocal):
