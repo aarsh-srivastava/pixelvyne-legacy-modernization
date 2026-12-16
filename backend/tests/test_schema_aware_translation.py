@@ -166,6 +166,101 @@ def test_anchored_types():
             translate_type("finance.ledger.amount%TYPE")
 
 
+def test_triggers_on_tables_of_another_schema_are_never_attached_to_the_wrong_table():
+    trigger = ("CREATE OR REPLACE TRIGGER audit_trg AFTER UPDATE ON {} FOR EACH ROW BEGIN "
+               "INSERT INTO legacy.audit_log (id) VALUES (legacy.audit_seq.NEXTVAL); END;")
+    with schema_map_in_use(MAP):
+        for table in ("employees", "legacy.employees", "LEGACY.EMPLOYEES"):
+            result = translate_plsql(trigger.format(table), kind="trigger", name="audit_trg")
+            assert result.unsupported == [] and "AFTER update ON employees" in result.code
+            assert "NEXTVAL('public.audit_seq')" in result.code
+        hr = translate_plsql(trigger.format("hr.employees"), kind="trigger", name="audit_trg")
+        fin = translate_plsql(trigger.format("finance.ledger"), kind="trigger", name="audit_trg")
+    assert hr.unsupported == ["trigger on hr.employees: triggers on tables outside the upload schema (legacy) "
+                              "are not deployed yet"]
+    assert fin.unsupported == ["trigger table finance.ledger is in Oracle schema finance, which is not in the "
+                               "project's schema map"]
+
+
+def test_schema_qualified_package_members_are_package_references():
+    constants = {"payroll_pkg.c_allowance": "2500"}
+    got = translate_sql("SELECT legacy.payroll_pkg.c_allowance FROM dual", schema_map=MAP, constants=constants)
+    assert got.target_sql == "SELECT 2500" and got.successful
+    other = translate_sql("SELECT hr.payroll_pkg.c_allowance FROM dual", schema_map=MAP, constants=constants)
+    assert any("package member in Oracle schema hr" in p for p in other.unsupported_features)
+    assert sql("SELECT legacy.employees.salary FROM legacy.employees") == (   # a table, not a package
+        "SELECT public.employees.salary FROM public.employees")
+
+
+def test_ctes_subqueries_and_merge_are_mapped():
+    assert sql("WITH h AS (SELECT * FROM hr.employees) SELECT * FROM h") == (
+        "WITH h AS (SELECT * FROM hr_target.employees) SELECT * FROM h")
+    assert "FROM hr_target.employees" in sql("SELECT 1 FROM legacy.t WHERE EXISTS (SELECT 1 FROM hr.employees)")
+    assert sql("MERGE INTO hr.employees e USING legacy.t s ON (e.id = s.id) WHEN MATCHED THEN UPDATE SET "
+               "e.x = s.x").startswith("MERGE INTO hr_target.employees AS e USING public.t AS s")
+
+
+def test_r14_is_mapped_exactly_once_with_any_map():
+    # R14 translates its START WITH condition again, on SQL the map was already applied to. A second pass
+    # would see hr_target (not an Oracle schema in the map) and refuse it, or swap hr and finance back.
+    got = translate_sql("SELECT emp_id, LEVEL AS lvl FROM hr.employees START WITH emp_id = 1 "
+                        "CONNECT BY PRIOR emp_id = manager_id", schema_map=MAP)
+    assert got.successful, got.unsupported_features
+    assert got.target_sql.count("hr_target.employees") >= 2 and "hr_target.hr_target" not in got.target_sql
+    swapped = {"legacy": "public", "hr": "finance", "finance": "hr"}         # targets that are also keys
+    twice = translate_sql("SELECT emp_id, LEVEL AS lvl FROM hr.employees START WITH emp_id = 1 "
+                          "CONNECT BY PRIOR emp_id = manager_id", schema_map=swapped)
+    assert twice.successful and "finance.employees" in twice.target_sql and "hr.employees" not in twice.target_sql
+
+
+# ------------------------------------------------------------------ the map in force: isolation
+
+def test_each_thread_sees_only_its_own_map_and_nothing_survives_an_exception():
+    import threading
+
+    barrier, seen, errors = threading.Barrier(3), {}, []
+
+    def worker(name, schema_map):
+        try:
+            with schema_map_in_use(schema_map):
+                barrier.wait(timeout=5)                     # all three inside their blocks at once
+                result = translate_sql("SELECT hr.s.NEXTVAL FROM dual")
+                seen[name] = (active_schema_map(), result.target_sql if result.successful else None)
+                barrier.wait(timeout=5)
+                if name == "b":
+                    raise RuntimeError("the run crashed")
+        except RuntimeError:
+            seen[name + "_after"] = active_schema_map()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=worker, args=("a", MAP)),
+               threading.Thread(target=worker, args=("b", {"legacy": "public", "hr": "hr_b"})),
+               threading.Thread(target=worker, args=("c", {"legacy": "public"}))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=10)
+    assert errors == []
+    assert seen["a"] == ({"hr": "hr_target", "legacy": "public"}, "SELECT NEXTVAL('hr_target.s')")
+    assert seen["b"] == ({"hr": "hr_b", "legacy": "public"}, "SELECT NEXTVAL('hr_b.s')")
+    assert seen["c"] == ({"legacy": "public"}, None)                       # hr is not in c's map
+    assert seen["b_after"] == {"legacy": "public"}
+    assert active_schema_map() == {"legacy": "public"}
+
+
+def test_nested_maps_restore_the_outer_one_and_the_active_map_cannot_be_changed_through_a_copy():
+    with schema_map_in_use(MAP):
+        with pytest.raises(KeyError):
+            with schema_map_in_use({"legacy": "public", "finance": "fin"}):
+                assert active_schema_map()["finance"] == "fin"
+                raise KeyError("x")
+        got = active_schema_map()
+        got["finance"] = "fin"                                   # a copy: the map in force is unchanged
+        assert active_schema_map() == {"hr": "hr_target", "legacy": "public"}
+    assert active_schema_map() == {"legacy": "public"}
+
+
 # ------------------------------------------------------------------ review routing
 
 ROUTINE = "CREATE OR REPLACE FUNCTION f RETURN NUMBER AS BEGIN RETURN 1; END;"
@@ -285,6 +380,24 @@ def test_a_run_whose_snapshot_no_longer_validates_fails_before_the_engine(api, a
     with session() as db:
         error = db.get(MigrationRunRecord, uuid.UUID(run_id)).error
     assert error.startswith("The run's schema map cannot be used: ") and "upload schema legacy" in error
+
+
+def test_a_crashing_run_leaves_no_map_behind_and_the_next_run_uses_its_own(api, app_db):
+    first = new_project(api, {"a.sql": "CREATE TABLE t (x NUMBER);"})
+    api.put(f"/api/v1/projects/{first}/schema-map", json={"schema_map": MAP, "version": 1})
+    crashing = api.post(f"/api/v1/projects/{first}/runs").json()["run_id"]
+    second = new_project(api, {"a.sql": "CREATE TABLE t (x NUMBER);"})
+    plain = api.post(f"/api/v1/projects/{second}/runs").json()["run_id"]
+
+    def crash(sources, **kw):
+        assert active_schema_map() == {"hr": "hr_target", "legacy": "public"}
+        raise RuntimeError("boom")
+    assert run_queued(api, crashing, crash) == "failed"
+    assert active_schema_map() == {"legacy": "public"}
+    seen, engine = [], fake_engine()
+    assert run_queued(api, plain, lambda s, **kw: (seen.append(active_schema_map()), engine(s, **kw))[1]) == \
+        "completed"
+    assert seen == [{"legacy": "public"}]
 
 
 def test_runs_from_before_schema_maps_use_the_default(api, app_db):

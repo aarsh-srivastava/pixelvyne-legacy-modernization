@@ -924,6 +924,26 @@ def _routine(tr: _Translator, kind: str, name: str) -> PlsqlResult:
     )
 
 
+def _trigger_table(parts: list[str]) -> str:
+    """The table a trigger fires on, as PostgreSQL names it. Only a table of the upload schema (which the
+    map sends to public, where the trigger's function is deployed) has a rule: the deployer has no rights
+    in another target schema, so a trigger there goes to a person, never to the wrong table."""
+    from app.schema.active import active_schema_map
+    from app.schema.schema_map import target_for, upload_schema
+
+    if len(parts) > 2:
+        raise _Unsupported(f"trigger table {'.'.join(parts)} has more than two parts")
+    if len(parts) == 2:
+        target = target_for(active_schema_map(), parts[0])
+        if target is None:
+            raise _Unsupported(f"trigger table {'.'.join(parts)} is in Oracle schema {parts[0]}, which is not in "
+                               "the project's schema map")
+        if parts[0] != upload_schema():
+            raise _Unsupported(f"trigger on {'.'.join(parts)}: triggers on tables outside the upload schema "
+                               f"({upload_schema()}) are not deployed yet")
+    return parts[-1]
+
+
 def _trigger(tr: _Translator, name: str) -> PlsqlResult:
     tr.expect_word("CREATE")
     if tr.word() == "OR":
@@ -951,7 +971,7 @@ def _trigger(tr: _Translator, name: str) -> PlsqlResult:
     while tr.is_op("."):
         tr.take()
         table.append(tr.ident())
-    table_name = table[-1]
+    table_name = _trigger_table(table)
     for_each_row = False
     when = None
     while tr.word() not in ("BEGIN", "DECLARE"):

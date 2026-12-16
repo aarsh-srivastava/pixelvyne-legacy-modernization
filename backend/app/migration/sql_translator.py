@@ -183,7 +183,8 @@ def _outside_map(what: str, written: str, schema: str) -> str:
             "add the schema to the map, or review the object.")
 
 
-def _map_schemas(tree: exp.Expression, schema_map: Mapping[str, str]) -> list[str]:
+def _map_schemas(tree: exp.Expression, schema_map: Mapping[str, str],
+                 packages: frozenset[str] = frozenset()) -> list[str]:
     """Resolve every schema qualifier through the map and fold quoted names (Oracle's rules).
 
     * table ``schema.t`` and column ``schema.t.c``: the schema becomes its mapped PostgreSQL schema;
@@ -191,7 +192,10 @@ def _map_schemas(tree: exp.Expression, schema_map: Mapping[str, str]) -> list[st
     * a call ``schema.f(...)`` or ``schema.pkg.f(...)``: the upload schema (which maps to public, where
       every uploaded routine is deployed) is dropped; a call into another schema is reported, because
       routines outside the upload schema are not deployed;
-    * an unmapped schema is reported, never written as itself and never sent to public;
+    * an unmapped schema is reported (so the result is not successful and never deployed), never sent
+      to public;
+    * ``schema.pkg.name`` where ``pkg`` is an uploaded package (``packages``): a package variable or
+      constant, so the upload schema is dropped like a call's, and another schema is reported;
     * a three-part table name (database link or catalog) is reported.
     """
     from app.schema.schema_map import UPLOAD_TARGET, upload_schema
@@ -218,9 +222,19 @@ def _map_schemas(tree: exp.Expression, schema_map: Mapping[str, str]) -> list[st
         elif table.args.get("db") is not None:
             mapped("Table", table, "db")
     for column in list(tree.find_all(exp.Column)):
-        if column.args.get("db") is not None:
-            sequence = column.name.upper() in ("NEXTVAL", "CURRVAL")
-            mapped("Sequence" if sequence else "Column", column, "db")
+        if column.args.get("db") is None:
+            continue
+        sequence = column.name.upper() in ("NEXTVAL", "CURRVAL")
+        schema = _schema_of(column.args["db"])
+        if not sequence and column.table.lower() in packages and schema in schema_map:
+            if schema == upload_schema() and schema_map[schema] == UPLOAD_TARGET:
+                column.set("db", None)          # legacy.pkg.c  ->  pkg.c (members live in schema pkg, D1)
+            else:
+                problems.append(f"{column.sql(dialect='oracle')} is a package member in Oracle schema {schema} "
+                                f"(mapped to {schema_map[schema]}): routines outside the upload schema are not "
+                                "deployed yet.")
+            continue
+        mapped("Sequence" if sequence else "Column", column, "db")
     for call in list(tree.find_all(exp.Anonymous)):
         dot = call.parent
         if not isinstance(dot, exp.Dot) or dot.expression is not call:
@@ -842,7 +856,9 @@ def translate_sql(
 
         schema_map = active_schema_map()
     if schema_map is not ALREADY_MAPPED:
-        unsupported.extend(_map_schemas(tree, schema_map))
+        packages = frozenset(name.split(".", 1)[0] for name in
+                             (*ctx.constants, *ctx.known_functions, *ctx.function_renames) if "." in name)
+        unsupported.extend(_map_schemas(tree, schema_map, packages))
 
     # R14 replaces the whole query; outside its shape CONNECT BY is reported by _check as before.
     r14_sql, r14_problems = _r14(tree, ctx)
