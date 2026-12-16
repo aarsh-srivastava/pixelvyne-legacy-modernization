@@ -7,6 +7,7 @@ from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app import __version__
+from app.security.body_limit import BodyLimit
 from app.api.auth import router as auth_router
 from app.api.projects import router as projects_router
 from app.api.fixes import router as fixes_router
@@ -25,6 +26,7 @@ app = FastAPI(
     description="Agentic Oracle -> PostgreSQL migration with verified functional equivalence.",
 )
 
+app.add_middleware(BodyLimit)      # added first, so it runs inside CORS: a 413 still carries CORS headers
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
