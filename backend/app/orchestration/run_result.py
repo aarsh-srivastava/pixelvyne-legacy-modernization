@@ -65,7 +65,7 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
             routes[obj.object_id] = Route.NONE
         else:
             handling = detect_features(obj.source_code, package=obj.package, packages=packages,
-                                       names=names, columns=columns).handling
+                                       names=names, columns=columns, references=[obj.object_id, *obj.depends_on]).handling
             routes[obj.object_id] = _ROUTE_BY_HANDLING[handling]
     return routes
 

@@ -77,7 +77,7 @@ def test_a_query_without_the_path_still_gets_the_loop_guard():
 def test_either_side_of_prior_qualified_columns_and_aliases():
     sql = r14("SELECT e.emp_id AS id, e.full_name, LEVEL AS lvl, SYS_CONNECT_BY_PATH(e.full_name, '/') AS p "
               "FROM legacy.employees e START WITH e.emp_id = 101 CONNECT BY e.manager_id = PRIOR e.emp_id")
-    assert "FROM legacy.employees WHERE emp_id = 101 UNION ALL" in sql
+    assert "FROM public.employees WHERE emp_id = 101 UNION ALL" in sql   # the schema map: legacy -> public
     assert "ON pv_c.manager_id = pv_p.emp_id" in sql and "emp_id AS id, full_name, pv_depth AS lvl" in sql
     assert "'/'" in sql
 

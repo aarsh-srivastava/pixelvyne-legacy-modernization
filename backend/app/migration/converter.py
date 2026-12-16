@@ -204,7 +204,8 @@ class OracleToPostgresConverter:
             ))
 
         report = detect_features(obj.source_code, package=obj.package, packages=self._packages,
-                                 names=self._names, columns=self._columns)
+                                 names=self._names, columns=self._columns,
+                                 references=[obj.object_id, *obj.depends_on])
         if report.handling is Handling.REVIEW:
             return self._result(obj, version, error=report.review_reason(), needs_review=True,
                                 failure="review_required")
