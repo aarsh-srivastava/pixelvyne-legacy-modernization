@@ -248,15 +248,19 @@ def _foreign_key(columns: tuple[str, ...], reference: exp.Reference) -> OracleFo
                             _names(target) if isinstance(target, exp.Schema) else (), on_delete)
 
 
-def oracle_tables(sources: Iterable[str]) -> dict[str, OracleTable]:
-    """{table name: its definition} for the upload schema's tables (unqualified, or qualified with it)
-    in the Oracle CREATE TABLE statements of the sources. Another schema's table is left out, so
-    hr.employees never merges into, or passes for, the upload's employees (multi-schema uploads);
-    ``oracle_tables_by_schema`` has every schema's."""
+def _key(schema: str, name: str) -> str:
+    """The test harness's key for a table (validation/table_names.py): its name in the upload schema,
+    schema.name in any other."""
     from app.schema.schema_map import upload_schema
 
-    upload = upload_schema()
-    return {name: table for (schema, name), table in oracle_tables_by_schema(sources).items() if schema == upload}
+    return name if schema == upload_schema() else f"{schema}.{name}"
+
+
+def oracle_tables(sources: Iterable[str]) -> dict[str, OracleTable]:
+    """{table key: its definition} from the Oracle CREATE TABLE statements of the sources: ``employees``
+    for the upload schema's table, ``hr.employees`` for another schema's (multi-schema uploads), so two
+    tables of one name never merge or pass for each other. ``oracle_tables_by_schema`` keys by pairs."""
+    return {_key(schema, name): table for (schema, name), table in oracle_tables_by_schema(sources).items()}
 
 
 def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], OracleTable]:
@@ -308,13 +312,9 @@ _SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE\s+(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\
 
 
 def oracle_sequences(sources: Iterable[str]) -> dict[str, OracleSequence]:
-    """{sequence name: the options its CREATE SEQUENCE declares}, for the upload schema's sequences
-    (see oracle_tables). SQLGlot drops these options, so they are read from the statement with
-    comments and strings blanked."""
-    from app.schema.schema_map import upload_schema
-
-    upload = upload_schema()
-    return {name: seq for (schema, name), seq in oracle_sequences_by_schema(sources).items() if schema == upload}
+    """{sequence key: the options its CREATE SEQUENCE declares}, keyed like oracle_tables. SQLGlot drops
+    these options, so they are read from the statement with comments and strings blanked."""
+    return {_key(schema, name): seq for (schema, name), seq in oracle_sequences_by_schema(sources).items()}
 
 
 def oracle_sequences_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], OracleSequence]:

@@ -77,6 +77,7 @@ class _Context:
     known_functions: frozenset[str]
     function_renames: Mapping[str, str]
     constants: Mapping[str, str]
+    bare_functions: frozenset[str] = frozenset()
 
 
 # Functions that exist in PostgreSQL with the same meaning, when SQLGlot leaves them
@@ -254,6 +255,23 @@ def _map_schemas(tree: exp.Expression, schema_map: Mapping[str, str],
             problems.append(f"Call {dot.sql(dialect='oracle')} is in Oracle schema {schema} (mapped to "
                             f"{schema_map[schema]}): routines outside the upload schema are not deployed yet.")
     return problems
+
+
+def _bare_calls(tree: exp.Expression, ctx: _Context) -> None:
+    """``f`` / ``pkg.f`` -> ``f()`` / ``pkg.f()`` for the uploaded functions without parameters that
+    Oracle calls without brackets (see translate_sql's ``bare_functions``)."""
+    if not ctx.bare_functions:
+        return
+    aliases = {a.alias.lower() for a in tree.find_all(exp.Alias) if a.alias}
+    aliases |= {t.alias.lower() for t in tree.find_all(exp.Table) if t.alias}
+    for column in list(tree.find_all(exp.Column)):
+        if column.args.get("db") is not None or isinstance(column.this, exp.Star):
+            continue
+        name, table = column.name.lower(), column.table.lower()
+        if not table and name in ctx.bare_functions and name not in aliases:
+            column.replace(exp.Anonymous(this=column.name))
+        elif table and f"{table}.{name}" in ctx.bare_functions and table not in aliases:
+            column.replace(exp.Dot(this=exp.to_identifier(column.table), expression=exp.Anonymous(this=column.name)))
 
 
 def _function_name(node: exp.Anonymous) -> str:
@@ -804,12 +822,19 @@ def translate_sql(
     function_renames: Mapping[str, str] | None = None,
     constants: Mapping[str, str] | None = None,
     schema_map: Mapping[str, str] | None = None,
+    bare_functions: Iterable[str] = (),
 ) -> TranslationResult:
     """Translate one Oracle SQL statement into PostgreSQL SQL.
 
     Schema qualifiers are resolved through ``schema_map`` (default: the run's map in force,
     app.schema.active): a mapped Oracle schema becomes its PostgreSQL schema, an unmapped one is
     reported (the object goes to REVIEW), never silently left as the Oracle name or sent to public.
+
+    ``bare_functions``: uploaded functions without parameters (``f``, ``pkg.f``) that Oracle lets code
+    call without brackets (``RETURN fin_total + hr_total``); written as calls, ``f()``, because
+    PostgreSQL reads a bare name as a column or a variable. The caller leaves out names a column, a
+    variable or a parameter shadows (Oracle resolves those first); a name used as an alias in the
+    statement is left alone too.
 
     Unsupported constructs are reported rather than silently treated as
     successfully translated.
@@ -823,6 +848,7 @@ def translate_sql(
         known_functions=frozenset(n.lower() for n in known_functions),
         function_renames={k.lower(): v for k, v in (function_renames or {}).items()},
         constants={k.lower(): v for k, v in (constants or {}).items()},
+        bare_functions=frozenset(n.lower() for n in bare_functions),
     )
     warnings: list[str] = []
     unsupported: list[str] = []
@@ -859,6 +885,8 @@ def translate_sql(
         packages = frozenset(name.split(".", 1)[0] for name in
                              (*ctx.constants, *ctx.known_functions, *ctx.function_renames) if "." in name)
         unsupported.extend(_map_schemas(tree, schema_map, packages))
+
+    _bare_calls(tree, ctx)
 
     # R14 replaces the whole query; outside its shape CONNECT BY is reported by _check as before.
     r14_sql, r14_problems = _r14(tree, ctx)

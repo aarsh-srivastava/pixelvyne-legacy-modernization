@@ -761,6 +761,60 @@ def _foreign_key_references(source: str) -> list[str]:
     return [re.sub(r"\s+", "", m.group(1)) for m in _FK_REFERENCE.finditer(_blank_strings(source))]
 
 
+def _column_block(table_source: str) -> str:
+    """The text between a CREATE TABLE's outer brackets, one column or constraint per line."""
+    start = table_source.find("(")
+    end = table_source.rfind(")")
+    if start < 0 or end <= start:
+        return ""
+    inner, depth, out = table_source[start + 1:end], 0, []
+    for ch in inner:
+        depth += ch == "("
+        depth -= ch == ")"
+        out.append("\n" if ch == "," and depth == 0 else ch)
+    return "".join(out)
+
+
+def _hidden(code: str, name: str) -> bool:
+    """Whether a parameter, variable or loop index of ``code`` is called ``name``: in Oracle it hides a
+    function of that name, so ``name`` and ``name;`` there mean the local, not a call."""
+    pattern = name_regex(name)
+    declared = re.compile(
+        rf"(?<![\w$#.\"]){pattern}\s+(?:CONSTANT\s+)?(?:IN\s+OUT\s+|IN\s+|OUT\s+)?"
+        rf"[A-Za-z_][\w$#.]*(?:%(?:ROW)?TYPE)?\s*(?:\(|;|:=|,|\)|\bDEFAULT\b|\bNOT\b)", re.I)
+    loop_index = re.compile(rf"\bFOR\s+{pattern}\s+IN\b", re.I)
+    return bool(declared.search(code) or loop_index.search(code))
+
+
+_STATEMENT_START = re.compile(r"(?:^|[;]|\b(?:BEGIN|THEN|ELSE|LOOP|DECLARE)\b)\s*$", re.I)
+
+
+def _called_with_semicolon(code: str, name: str) -> bool:
+    """``name;``: as a statement it can only be a procedure call; inside an expression (``v := name;``)
+    it is a call only when no local of that name hides the function."""
+    hidden = None
+    for match in re.finditer(rf"(?<![\w$#.\"]){name_regex(name)}\s*;", code):
+        if _STATEMENT_START.search(code[:match.start()]):
+            return True
+        if hidden is None:
+            hidden = _hidden(code, name)
+        if not hidden:
+            return True
+    return False
+
+
+def _called_bare(code: str, name: str) -> bool:
+    """Whether ``code`` (strings and comments blanked) uses function ``name`` without brackets, as an
+    expression: not as a declaration, an assignment target, a named argument, a qualifier or a label,
+    and not where a local of the same name hides it (``_hidden``)."""
+    pattern = name_regex(name)
+    if _hidden(code, name):
+        return False
+    use = re.compile(rf"(?<![\w$#.\"]){pattern}(?![\w$#\"])(?!\s*(?:\(|\.|:=|=>))", re.I)
+    return any(not re.search(r"\b(?:FUNCTION|PROCEDURE|END|AS|IS)\s*$", code[:m.start()], re.I)
+               for m in use.finditer(code))
+
+
 def resolve_object_dependencies(
     objects: list[IRObject],
     declared_names: dict[str, str] | None = None,
@@ -774,6 +828,13 @@ def resolve_object_dependencies(
     """
 
     resolver = NameResolver(objects, declared_names, declared_schemas)
+    # Functions without parameters, which Oracle code may call without brackets; one whose name is also
+    # a column of an uploaded table is left out (in SQL the column wins), as the translator does.
+    column_names = {c.lower() for o in objects if o.type == ObjectType.TABLE
+                    for c in re.findall(r"^\s*\(?\s*([A-Za-z_][\w$#]*)\s+[A-Za-z]", _column_block(o.source_code), re.M)}
+    bare_callable = {o.object_id for o in objects
+                     if o.type == ObjectType.FUNCTION and o.package is None and not o.params
+                     and o.name.lower() not in column_names}
 
     for obj in objects:
         dependencies: set[str] = set()
@@ -831,8 +892,12 @@ def resolve_object_dependencies(
                 continue
             if candidates[0] == obj.object_id:
                 continue
-            if re.search(rf"(?<![\w$#.\"]){name_regex(routine_name)}\s*(?:\(|;)", code):
+            if re.search(rf"(?<![\w$#.\"]){name_regex(routine_name)}\s*\(", code):
                 dependencies.add(candidates[0])
+            elif _called_with_semicolon(code, routine_name):
+                dependencies.add(candidates[0])   # log_run; (a call statement) or v := f; (unless a local hides it)
+            elif candidates[0] in bare_callable and _called_bare(code, routine_name):
+                dependencies.add(candidates[0])   # RETURN fin_total + hr_total: Oracle calls f without brackets
 
         # 5. Trigger attachment is a dependency, not a body write.
         if obj.type == ObjectType.TRIGGER:

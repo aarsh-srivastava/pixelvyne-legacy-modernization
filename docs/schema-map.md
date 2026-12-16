@@ -87,12 +87,37 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   `pv_deployer` and `pv_runner` to have `USAGE` on it, plus the usual table and sequence rights
   (`CREATE` only on `public`, where the routines are deployed).
 
-Not yet (later parts):
+## Planning, testing and running across schemas (part C2)
+
+* **M3a planning** (`app/schema/ddl.py`) puts every table and sequence in the schema its Oracle schema
+  maps to (`hr.employees` → `hr_target.employees`). A foreign key across schemas is created when both
+  tables are planned (`public.employees.hr_emp_id → hr_target.employees`), and refused, with its table,
+  when the other side is unmapped or refused. `target_schema` moves only the upload schema's objects
+  (part 2 creates into an empty schema); two Oracle schemas may never share a target. The plan lists
+  its `target_schemas` and its foreign-key `references` (the dependency graph across schemas).
+* **The run** treats a table or sequence of an unmapped schema as *needs a person* and blocks what uses
+  it (G5), but no longer stops the whole run: the mapped schemas are converted and tested.
+* **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
+  another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
+  tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
+  routine reading HR tables gets HR's key columns, samples and fixture rows, and same-named tables never
+  share them. Tables of an unmapped schema are not watched (their users are not tested).
+* **Calls without brackets.** Oracle calls a function without parameters without brackets
+  (`RETURN fin_total + hr_total`). Such calls are now dependencies and are written `FIN_TOTAL()` in
+  PostgreSQL (which would read a bare name as a column). A parameter, variable, loop index, column or
+  alias of the same name hides the function, as in Oracle; a statement `log_run;` is always a call.
+
+The LEGACY / HR / FINANCE scenario (`samples/multi_schema/`) runs through the whole pipeline in
+`backend/tests/test_multi_schema_pipeline.py`: the M3a plan creates the target, the prepared-target
+check finds each table in its own schema, the converter and the restricted deployer put the LEGACY
+routines in `public` reading `hr_target`, and they pass their tests on PostgreSQL. Only Oracle's answers
+are written by hand there (no live Oracle runs are authorised).
+
+Not yet:
 
 * Routines, views and triggers outside the upload schema are not deployed (REVIEW).
-* Generated tests seed only the upload schema's tables, so a routine reading `hr_target` tables has no
-  generated test data yet. Real runs need Oracle, which is not authorised here.
-* M3a planning (`app/schema/ddl.py`) still plans one target schema; cross-schema planning is next.
+* Creating the plan in a target with the restricted role (M3a part 2) is the next part.
+* Real runs need Oracle, which is not authorised here; generated cases for HR tables are untested on Oracle.
 
 ## API
 

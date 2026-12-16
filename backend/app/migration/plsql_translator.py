@@ -56,6 +56,8 @@ class ConversionContext:
     known_functions: frozenset[str] = frozenset()  # routines that will exist in PostgreSQL
     function_renames: Mapping[str, str] = field(default_factory=dict)  # net_pay -> payroll_pkg.net_pay
     constants: Mapping[str, str] = field(default_factory=dict)  # name -> literal, inlined (R13)
+    #: functions without parameters, callable without brackets in Oracle (f, pkg.f): written as f()
+    bare_functions: frozenset[str] = frozenset()
 
 
 @dataclass
@@ -324,6 +326,7 @@ class _Translator:
         dates, numbers = _name_sets(ctx.column_types)
         self.date_names, self.number_names = set(dates), set(numbers)
         self.records: list[str] = []
+        self.locals: set[str] = set()    # parameters and variables: they hide a function of the same name
 
     # tokens
     def peek(self, k: int = 0) -> _Tok | None:
@@ -402,6 +405,7 @@ class _Translator:
             known_functions=self.ctx.known_functions,
             function_renames=self.ctx.function_renames,
             constants=self.ctx.constants,
+            bare_functions=self.ctx.bare_functions - self.locals - {r.lower() for r in self.records},
         )
 
     def _clean(self, a: int, b: int) -> tuple[str, str]:
@@ -468,6 +472,7 @@ class _Translator:
         return self.expr(*self.span_until(words, ops))
 
     def remember(self, name: str, category: str) -> None:
+        self.locals.add(name.lower())
         if category == "date":
             self.date_names.add(name)
         elif category == "number":
@@ -594,6 +599,7 @@ class _Translator:
     def for_stmt(self) -> list[str]:
         self.take()
         var = self.ident()
+        self.locals.add(var.lower())      # the loop index or record hides a function of the same name
         self.expect_word("IN")
         reverse = self.word() == "REVERSE"
         if reverse:
@@ -1111,6 +1117,13 @@ def build_contexts(objects: Iterable) -> dict[str, ConversionContext]:
         (f"{o.package.lower()}.{o.name.lower()}" if o.package else o.name.lower())
         for o in own_schema if o.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE)
     )
+    # Functions without parameters, which Oracle code may call without brackets; a column name shadows one
+    # in SQL (Oracle resolves the column first), so those are left as written.
+    column_names = {key.rsplit(".", 1)[-1] for key in column_types}
+    bare = frozenset(
+        (f"{o.package.lower()}.{o.name.lower()}" if o.package else o.name.lower())
+        for o in own_schema if o.type == ObjectType.FUNCTION and not o.params and o.name.lower() not in column_names
+    )
     qualified_constants = {
         f"{name}.{var}": literal_value(package_sources[name], pkg, var)
         for name, pkg in packages.items()
@@ -1127,11 +1140,13 @@ def build_contexts(objects: Iterable) -> dict[str, ConversionContext]:
                 if info.inlinable:
                     constants[var] = qualified_constants[f"{own}.{var}"]
             renames = {member: f"{own}.{member}" for member in pkg.members}
+        own_bare = bare | {name.split(".", 1)[1] for name in bare if own and name.startswith(f"{own}.")}
         contexts[o.object_id] = ConversionContext(
             schema=own or "public",
             column_types=column_types,
             known_functions=known,
             function_renames=renames,
             constants=constants,
+            bare_functions=own_bare,
         )
     return contexts

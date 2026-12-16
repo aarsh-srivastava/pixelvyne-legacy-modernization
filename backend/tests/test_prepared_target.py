@@ -91,8 +91,8 @@ def test_sequence_options_come_from_the_statement_not_from_comments():
             seqs["s1"].cycle) == (5, 2, 1, 999, True)
     assert (seqs["s2"].start_with, seqs["s2"].cycle) == (None, None)
     assert "s3" not in seqs                                    # app.s3 is another schema's (multi-schema uploads)
-    s3 = oracle_sequences_by_schema([_DDL])[("app", "s3")]
-    assert (s3.start_with, s3.cycle) == (7, False)
+    assert (seqs["app.s3"].start_with, seqs["app.s3"].cycle) == (7, False)
+    assert oracle_sequences_by_schema([_DDL])[("app", "s3")] == seqs["app.s3"]
 
 
 @pytest.mark.parametrize("catalogue, rule", [
