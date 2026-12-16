@@ -3,9 +3,11 @@ from fastapi.openapi.utils import get_openapi
 import redis
 from fastapi import Depends, FastAPI
 from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import JSONResponse
 from sqlalchemy import text
 
 from app import __version__
+from app.security.body_limit import BodyLimit
 from app.api.auth import router as auth_router
 from app.api.projects import router as projects_router
 from app.api.fixes import router as fixes_router
@@ -24,6 +26,7 @@ app = FastAPI(
     description="Agentic Oracle -> PostgreSQL migration with verified functional equivalence.",
 )
 
+app.add_middleware(BodyLimit)      # added first, so it runs inside CORS: a 413 still carries CORS headers
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -44,7 +47,20 @@ app.include_router(jobs_router, dependencies=_signed_in)
 
 @app.get("/api/v1/health", tags=["health"])
 def health() -> dict:
-    """Liveness plus a quick check of the two services the API needs."""
+    """Liveness plus a quick check of the two services the API needs. Always 200 while the API
+    answers ("status" says ok or degraded); readiness, for healthchecks, is /api/v1/health/ready."""
+    return _health()
+
+
+@app.get("/api/v1/health/ready", tags=["health"])
+def ready() -> JSONResponse:
+    """Readiness: the same checks, but 503 unless the app database and Redis both answer, so a
+    container healthcheck (docker-compose) never calls the API healthy while its database is down."""
+    body = _health()
+    return JSONResponse(body, status_code=200 if body["status"] == "ok" else 503)
+
+
+def _health() -> dict:
     checks: dict[str, str] = {}
     try:
         with engine.connect() as conn:

@@ -11,7 +11,7 @@ from app.api.schemas import ProjectCreate, ProjectOut, SourceFileDetail, SourceF
 from app.config import settings
 from app.database.models import Project, SourceFile
 from app.database.session import get_db
-from app.ingestion.upload import UploadError, extract_files
+from app.ingestion.upload import MAX_FILES, UploadError, extract_files
 from app.security.auth import Actor, audit, current_actor
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
@@ -101,6 +101,11 @@ def upload_files(
                 "Upload them in smaller batches. Nothing was saved.",
             )
         extracted.extend(files_here)
+        if len(extracted) > MAX_FILES:
+            raise HTTPException(
+                status.HTTP_413_REQUEST_ENTITY_TOO_LARGE,
+                f"This upload has more than {MAX_FILES:,} SQL files. Upload them in smaller batches. Nothing was saved.",
+            )
 
     # Two files of one upload with the same path (a.sql and ./a.sql in a ZIP, or one file chosen
     # twice) would be saved one over the other, and the first one's objects silently lost.
