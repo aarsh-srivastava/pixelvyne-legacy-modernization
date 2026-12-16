@@ -25,7 +25,6 @@ from typing import Any
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
-from app.contracts import SourceFile
 from app.contracts.readiness import redact
 from app.security.masking import mask_code
 from app.database.models import FixVerificationRecord, Job, MigrationRunRecord
@@ -183,7 +182,13 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
         if is_live(run):     # queued before the refusal existed, or another way in: never replayed live
             _finish(db, fix, [F.status == "running", F.lease == lease], status="failed", error=LIVE_FIX_REFUSED)
             return fix.status
-        sources = [SourceFile.of(i["path"], i["content"]) for i in run.inputs]
+        from app.orchestration.migration_runs import frozen_sources
+
+        sources, unusable = frozen_sources(run.inputs)
+        if unusable:
+            _finish(db, fix, [F.status == "running", F.lease == lease], status="failed",
+                    error=f"The run's input cannot be used: {unusable}")
+            return fix.status
         outcome: dict[str, Any]
         with leases.Heartbeat(F, fix.id, lease, SessionLocal):
             try:

@@ -197,6 +197,25 @@ class JobProgress:
         sync_job(self.job_id, **fields)       # best-effort: a progress write never fails the run
 
 
+def frozen_sources(inputs: list[dict[str, Any]]) -> tuple[list[SourceFile], str | None]:
+    """A run's frozen inputs as the contract's SourceFiles, or why they cannot be (naming the files).
+
+    Uploads now refuse any path the contract refuses, but a file stored before that check (or by
+    another way in) must fail its run at once with a reason, never crash the worker and leave the
+    run "running" until its lease runs out."""
+    sources, bad = [], []
+    for item in inputs:
+        try:
+            sources.append(SourceFile.of(item["path"], item["content"]))
+        except ValueError:                    # pydantic's ValidationError; its text would quote the file
+            bad.append(repr(str(item.get("path", ""))[:80]))
+    if not bad:
+        return sources, None
+    return [], (f"{len(bad)} file(s) have a name a run cannot use (longer than 255 characters, or with a "
+                f"backslash, a NUL character or '..'): {', '.join(bad[:5])}{' ...' if len(bad) > 5 else ''}. "
+                "Upload them again under a plain name.")
+
+
 def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
                 admin_url: str | None = None, pv_env: str | None = None) -> str:
     """Run a queued run to its end (the Celery task's body). Returns the run's final status.
@@ -226,7 +245,11 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
         if lease is None:                     # another delivery claimed it first
             return run.status
         sync_job(run.job_id, status="running", stage="starting", progress=1)
-        sources = [SourceFile.of(i["path"], i["content"]) for i in run.inputs]
+        sources, unusable = frozen_sources(run.inputs)
+        if unusable:                          # e.g. a path stored before uploads checked it (R2, 15 Dec)
+            _finish(db, run, [M.status == "running", M.lease == lease], status="failed",
+                    error=f"The input cannot be migrated: {unusable}")
+            return run.status
         outcome: dict[str, Any]
         with leases.Heartbeat(M, run.id, lease, SessionLocal):
             try:
