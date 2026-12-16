@@ -27,7 +27,7 @@ from sqlalchemy.orm import Session
 
 from app.contracts import SourceFile
 from app.contracts.readiness import redact
-from app.security.masking import mask
+from app.security.masking import mask_code
 from app.database.models import FixVerificationRecord, Job, MigrationRunRecord
 from app.database.session import SessionLocal
 from app.orchestration import leases
@@ -111,7 +111,7 @@ def submit_fix(db: Session, run_id: uuid.UUID, object_id: str, code: str,
     db.add(job)
     db.flush()
     fix = FixVerificationRecord(run_id=run.id, object_id=object_id, ticket_id=ticket["ticket_id"], job_id=job.id,
-                                status="queued", code=code, shown_code=mask(code) or "",
+                                status="queued", code=code, shown_code=mask_code(code) or "",
                                 submitted_by=submitted_by)
     db.add(fix)
     db.commit()

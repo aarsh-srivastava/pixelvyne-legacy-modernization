@@ -26,6 +26,7 @@ from app.database.session import get_db
 from app.orchestration import migration_runs as runs
 from app.orchestration.job_tracking import reconcile
 from app.security.auth import Actor, audit, current_actor
+from app.security.masking import mask, mask_deep
 
 router = APIRouter(prefix="/api/v1", tags=["migration runs"])
 
@@ -38,10 +39,19 @@ def _run_or_404(db: Session, run_id: uuid.UUID) -> MigrationRunRecord:
     return run
 
 
+def _shown_result(run: MigrationRunRecord) -> dict | None:
+    """The stored result as it may be shown: masked again on the way out (C1/P3, 15 Dec).
+
+    Results are masked when they are stored (migration_runs._finish); a row stored before a masking
+    rule existed (or by an older one) is masked here too. Secrets known only to that run
+    (secrets_in_use) cannot be found again now, so masking on the way in stays the first line."""
+    return mask_deep(run.result) if run.result is not None else None
+
+
 def _summary(run: MigrationRunRecord) -> RunSummary:
     return RunSummary(id=run.id, project_id=run.project_id, status=run.status, created_at=run.created_at,
-                      started_at=run.started_at, finished_at=run.finished_at, error=run.error,
-                      contract_version=run.contract_version, summary=runs.summary(run.result))
+                      started_at=run.started_at, finished_at=run.finished_at, error=mask(run.error),
+                      contract_version=run.contract_version, summary=mask_deep(runs.summary(run.result)))
 
 
 @router.post("/projects/{project_id}/runs", response_model=RunCreated, status_code=status.HTTP_202_ACCEPTED)
@@ -99,9 +109,9 @@ def get_run(run_id: uuid.UUID, db: Session = Depends(get_db)) -> RunOut:
         db.refresh(job)
         reconcile(db, job)                 # a job left behind by its finished run is brought into step
     stage, progress = _stage_and_progress(run, job)
-    return RunOut(**_summary(run).model_dump(), job_id=run.job_id, stage=stage, progress=progress,
+    return RunOut(**_summary(run).model_dump(), job_id=run.job_id, stage=mask(stage), progress=progress,
                   inputs=[RunInput(**{k: i[k] for k in ("path", "sha256", "size_bytes")}) for i in run.inputs],
-                  result=run.result)
+                  result=_shown_result(run))
 
 
 @router.get("/runs/{run_id}/report")
@@ -112,9 +122,10 @@ def download_report(run_id: uuid.UUID, format: Literal["html", "json"] = "html",
     if run.status != "completed" or run.result is None:
         raise HTTPException(status.HTTP_409_CONFLICT, f"The run has no result yet: it is {run.status}.")
     name = f"pixelvyne-run-{run.id}"
+    result = _shown_result(run)
     if format == "json":
-        return Response(json.dumps(run.result, indent=2), media_type="application/json",
+        return Response(json.dumps(result, indent=2), media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{name}.json"'})
-    html = runs.report_html(run.result)
+    html = runs.report_html(result)
     return Response(html, media_type="text/html",
                     headers={"Content-Disposition": f'attachment; filename="{name}.html"'})
