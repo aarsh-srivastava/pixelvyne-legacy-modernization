@@ -90,11 +90,27 @@ def active_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord | None:
         MigrationRunRecord.project_id == project_id, MigrationRunRecord.status.in_(("queued", "running"))))
 
 
+class InvalidSchemaMap(RunRefused):
+    """The project's stored schema map cannot be used (changed outside the API, or older rules)."""
+
+
+def frozen_schema_map(project: Any) -> dict[str, str]:
+    """The project's map as the run's own snapshot, checked again: a run never starts with a map the
+    API would refuse. Raises InvalidSchemaMap with every problem."""
+    from app.schema.schema_map import SchemaMapError, default_schema_map, validate_schema_map
+
+    stored = project.schema_map if project is not None and project.schema_map is not None else default_schema_map()
+    try:
+        return validate_schema_map(stored)
+    except SchemaMapError as exc:
+        raise InvalidSchemaMap(f"The project's schema map cannot be used: {exc}. Fix it before starting a run.") from None
+
+
 def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     """A queued run with the project's files frozen into it, and the job that will execute it.
 
-    Commits. Raises ProjectHasNoFiles, UnsupportedSourceDialect, or ActiveRunExists (also when a
-    concurrent request won)."""
+    Commits. Raises ProjectHasNoFiles, UnsupportedSourceDialect, InvalidSchemaMap, or ActiveRunExists
+    (also when a concurrent request won). The run keeps a snapshot of the project's schema map."""
     from app.database.models import Project
     from app.orchestration.dialect import dialect_for
 
@@ -118,7 +134,8 @@ def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     run = MigrationRunRecord(
         project_id=project_id, job_id=job.id, status="queued",
         inputs=[{"path": f.path, "sha256": f.sha256, "size_bytes": f.size_bytes, "content": f.content}
-                for f in files])
+                for f in files],
+        schema_map=frozen_schema_map(project))
     db.add(run)
     try:
         db.commit()

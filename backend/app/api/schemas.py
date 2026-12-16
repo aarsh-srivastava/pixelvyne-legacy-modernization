@@ -25,6 +25,21 @@ class ProjectOut(BaseModel):
     file_count: int = 0
 
 
+class SchemaMapOut(BaseModel):
+    """A project's schema map (Oracle schema -> PostgreSQL schema) and its version."""
+
+    schema_map: dict[str, str]
+    version: int
+    upload_schema: str = Field(description="The Oracle schema of every unqualified uploaded name; it must map to public.")
+
+
+class SchemaMapUpdate(BaseModel):
+    """A new map, based on ``version`` (the one read with GET): refused with 409 if it changed since."""
+
+    schema_map: dict[str, Any]
+    version: int = Field(ge=1)
+
+
 class SourceFileOut(BaseModel):
     model_config = ConfigDict(from_attributes=True)
 
@@ -95,6 +110,9 @@ class RunOut(RunSummary):
     progress: int = 0
     inputs: list[RunInput]
     result: dict[str, Any] | None
+    #: The schema map the run uses (its snapshot); None for runs created before schema maps existed,
+    #: which used the upload schema to public.
+    schema_map: dict[str, str] | None = None
 
 
 class FixSubmit(BaseModel):
