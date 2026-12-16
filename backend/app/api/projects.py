@@ -4,14 +4,15 @@ import uuid
 from collections import Counter
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, undefer
 
-from app.api.schemas import ProjectCreate, ProjectOut, SourceFileDetail, SourceFileOut
+from app.api.schemas import ProjectCreate, ProjectOut, SchemaMapOut, SchemaMapUpdate, SourceFileDetail, SourceFileOut
 from app.config import settings
 from app.database.models import Project, SourceFile
 from app.database.session import get_db
 from app.ingestion.upload import MAX_FILES, UploadError, extract_files
+from app.schema.schema_map import SchemaMapError, upload_schema, validate_schema_map
 from app.security.auth import Actor, audit, current_actor
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
@@ -52,6 +53,47 @@ def list_projects(db: Session = Depends(get_db)) -> list[ProjectOut]:
 @router.get("/{project_id}", response_model=ProjectOut)
 def get_project(project_id: uuid.UUID, db: Session = Depends(get_db)) -> ProjectOut:
     return _with_count(db, _project_or_404(db, project_id))
+
+
+def _schema_map_out(project: Project) -> SchemaMapOut:
+    return SchemaMapOut(schema_map=project.schema_map, version=project.schema_map_version,
+                        upload_schema=upload_schema())
+
+
+@router.get("/{project_id}/schema-map", response_model=SchemaMapOut)
+def get_schema_map(project_id: uuid.UUID, db: Session = Depends(get_db)) -> SchemaMapOut:
+    """The project's schema map: which PostgreSQL schema each Oracle schema becomes. Viewers may read it."""
+    return _schema_map_out(_project_or_404(db, project_id))
+
+
+@router.put("/{project_id}/schema-map", response_model=SchemaMapOut)
+def put_schema_map(project_id: uuid.UUID, body: SchemaMapUpdate, request: Request, db: Session = Depends(get_db),
+                   actor: Actor = Depends(current_actor)) -> SchemaMapOut:
+    """Replace the map (engineers; the router's rule). 422 lists every problem; 409 if the map changed
+    since ``version`` was read. Runs already created keep their snapshot; the next run uses this map."""
+    project = _project_or_404(db, project_id)
+    try:
+        new_map = validate_schema_map(body.schema_map)
+    except SchemaMapError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, {"problems": exc.problems}) from None
+    before = dict(project.schema_map)
+    changed = db.execute(
+        update(Project)
+        .where(Project.id == project_id, Project.schema_map_version == body.version)
+        .values(schema_map=new_map, schema_map_version=Project.schema_map_version + 1)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not changed:                       # one conditional UPDATE: of two concurrent changes, one wins
+        db.rollback()
+        db.refresh(project)
+        raise HTTPException(status.HTTP_409_CONFLICT,
+                            f"The schema map changed since version {body.version} was read (it is now version "
+                            f"{project.schema_map_version}). Reload it and apply your change again.")
+    db.commit()
+    db.refresh(project)
+    audit(db, actor, "schema_map_changed", target_type="project", target_id=project.id,
+          detail={"before": before, "after": new_map, "version": project.schema_map_version}, request=request)
+    return _schema_map_out(project)
 
 
 @router.post(

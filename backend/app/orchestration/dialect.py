@@ -50,11 +50,13 @@ SourceRunner = Callable[[IRObject, TestCase, list[str], Mapping[str, IRObject] |
 class ParsedSources:
     """Step 1's result. ``locations``: object_id -> where it starts, anything with ``file`` and
     ``line`` (1-based); every object needs one, because a ticket points at a file line.
-    ``declared_names``: object_id -> the name as the source declared it."""
+    ``declared_names``: object_id -> the name as the source declared it. ``declared_schemas``: each
+    schema in the upload (as in object ids) -> as declared."""
 
     objects: list[IRObject]
     locations: Mapping[str, Any] = field(default_factory=dict)
     declared_names: Mapping[str, str] = field(default_factory=dict)
+    declared_schemas: Mapping[str, str] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

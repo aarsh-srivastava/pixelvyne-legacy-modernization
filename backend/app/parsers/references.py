@@ -69,22 +69,24 @@ def _name_pattern(target: str) -> re.Pattern:
     return re.compile(rf"(?<![\w$#.\"]){qualifier}\"?{re.escape(last)}\"?(?![\w$#])", re.I)
 
 
-def _points_to(resolver: NameResolver, text: str, target: str, package: str | None) -> bool:
-    """Whether ``text`` (a _name_pattern match) names ``target`` by the parser's rules."""
+def _points_to(resolver: NameResolver, text: str, target: str, package: str | None,
+               current: str | None = None) -> bool:
+    """Whether ``text`` (a _name_pattern match), in code of schema ``current``, names ``target`` by
+    the parser's rules."""
     ref = parse_object_id(target)
     if ref.kind != "unresolved":
-        return resolver.resolve(text, ref.kind, package) == target
+        return resolver.resolve(text, ref.kind, package, current) == target
     # An unresolved target: the text must be that reference and must not resolve to an
     # uploaded object as any kind ("EMPLOYEES" is the table, "Employees" is not).
     for kind in ("table", "sequence", "function"):
-        found = resolver.resolve(text, kind, package)
+        found = resolver.resolve(text, kind, package, current)
         if found and not found.startswith("unresolved:"):
             return False
     parts = split_reference(text)
     if not 1 <= len(parts) <= 3:
         return False
     written = ".".join(normalize_name(p) for p in parts)
-    return make_unresolved_id(written, default_schema=DEFAULT_SCHEMA) == target
+    return make_unresolved_id(written, default_schema=normalize_name(current) if current else DEFAULT_SCHEMA) == target
 
 
 def references_by_line(
@@ -92,6 +94,7 @@ def references_by_line(
     graph: DependencyGraph,
     locations: Mapping[str, object] | None = None,
     declared_names: Mapping[str, str] | None = None,
+    declared_schemas: Mapping[str, str] | None = None,
 ) -> dict[str, ObjectReferences]:
     """For each object: its references by line, and whether the impact analysis is complete.
 
@@ -100,7 +103,7 @@ def references_by_line(
     every object is taken as declared unquoted.
     """
     objects = list(objects)
-    resolver = NameResolver(objects, dict(declared_names or {}))
+    resolver = NameResolver(objects, dict(declared_names or {}), dict(declared_schemas or {}))
     locations = locations or {}
     links_from: dict[str, list] = defaultdict(list)
     for link in graph.links:
@@ -144,7 +147,7 @@ def _for_object(obj, links, triggers_on, unresolved_kind, location, resolver, no
 
     for target, kinds in sorted(kinds_by_target.items()):
         for match in _name_pattern(target).finditer(masked):
-            if not _points_to(resolver, match.group(0), target, obj.package):
+            if not _points_to(resolver, match.group(0), target, obj.package, resolver.current(obj)):
                 continue
             line, text = line_of(masked, match.start()), match.group(0)
             if {"reads", "writes"} <= kinds:
@@ -161,7 +164,7 @@ def _for_object(obj, links, triggers_on, unresolved_kind, location, resolver, no
             continue
         kind = unresolved_kind.get(dependency, "missing")
         hits = [m for m in _name_pattern(dependency).finditer(masked)
-                if _points_to(resolver, m.group(0), dependency, obj.package)]
+                if _points_to(resolver, m.group(0), dependency, obj.package, resolver.current(obj))]
         for match in hits:
             add(line_of(masked, match.start()), dependency, kind, match.group(0))
         if kind != "system":
