@@ -31,7 +31,7 @@ from app.security.masking import mask_code
 from app.database.models import FixVerificationRecord, Job, MigrationRunRecord
 from app.database.session import SessionLocal
 from app.orchestration import leases
-from app.orchestration.job_tracking import update_job
+from app.orchestration.job_tracking import final_fields, sync_job
 from app.safe_errors import describe
 
 log = logging.getLogger(__name__)
@@ -148,10 +148,8 @@ def _finish(db: Session, fix: FixVerificationRecord, where: list, **fields: Any)
         from app.observability import alert
 
         alert("fix check failed", fix.error or "no reason recorded", fix=fix.id, run=fix.run_id)
-    if fix.job_id:
-        update_job(fix.job_id, status="succeeded" if fix.status == "done" else "failed",
-                   stage="done" if fix.status == "done" else "stopped", error=fix.error,
-                   **({"progress": 100} if fix.status == "done" else {}))
+    if fix.job_id:                        # the job only mirrors the fix check (job_tracking): best-effort
+        sync_job(fix.job_id, **(final_fields("verify_fix", fix) or {}))
     return True
 
 
@@ -180,7 +178,7 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
         if lease is None:
             return fix.status
         if fix.job_id:
-            update_job(fix.job_id, status="running", stage="checking the fix", progress=10)
+            sync_job(fix.job_id, status="running", stage="checking the fix", progress=10)
         run = db.get(MigrationRunRecord, fix.run_id)
         if is_live(run):     # queued before the refusal existed, or another way in: never replayed live
             _finish(db, fix, [F.status == "running", F.lease == lease], status="failed", error=LIVE_FIX_REFUSED)
