@@ -1,0 +1,27 @@
+# Secret scanning (CI job "secrets", .github/workflows/ci.yml): gitleaks with its default rules.
+#
+# Exclusions are kept as narrow as possible: each is one exact fake value used on purpose by a test
+# (to prove that masking or the Gemini prompt guard hides it), never a path or a whole rule. To add
+# one, use an obviously fake value in the test, add it here with the file that uses it, and say why.
+# Never allowlist a real credential: rotate it instead.
+
+title = "PixelVyne gitleaks config"
+
+[extend]
+useDefault = true
+
+[[allowlists]]
+description = "Fake credentials used on purpose by tests (masking and prompt-guard checks)"
+regexTarget = "match"
+regexes = [
+  # backend/tests/test_llm_fallback.py: a token set in the environment must never reach a prompt
+  '''tok-abcdef-123''',
+  # backend/tests/test_c1_sensitive_keys.py (#40): a Google-style key in text must be masked
+  '''AIzaSyA1234567890abcdefghij''',
+  # backend/tests/test_c2_run_job_consistency.py (#41): a run's password must be masked in a repaired job
+  '''RepairedPw_8842''',
+  # backend/tests/test_c1_sensitive_keys.py and app/security/masking.py (#40): a made-up Stripe-style
+  # value that must still be masked after a spaced "=" (it is not a SQL name: too many digits)
+  '''sk_live_51HxYz9AbCdEf''',
+  '''sk_live_51HxYz\.\.\.''',
+]

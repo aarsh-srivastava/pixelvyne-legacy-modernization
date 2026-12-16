@@ -24,6 +24,7 @@ celery_app = Celery(
 
 celery_app.conf.update(
     task_acks_late=True,            # a task killed mid-run is redelivered, not lost
+    broker_connection_retry_on_startup=True,   # Redis not up yet (or restarting): keep trying, never exit
     worker_prefetch_multiplier=1,   # long jobs: take one at a time
     task_time_limit=900,            # hard stop at 15 minutes
     task_soft_time_limit=840,
