@@ -21,8 +21,13 @@ from app.parsers.dependency_analyzer import analyze_dependencies
 
 def _written(obj: IRObject, reference: str) -> tuple[str, str]:
     """(schema, table) of a table ``obj`` writes: ``hr.employees`` is HR's, ``employees`` its own schema's."""
-    parts = [p.strip().strip('"').lower() for p in reference.split(".")]
-    return (parts[-2], parts[-1]) if len(parts) >= 2 else (parse_object_id(obj.object_id).schema, parts[-1])
+    from app.schema.schema_map import quoted_lookalike
+
+    raw = [p.strip() for p in reference.split(".")]
+    parts = [p.strip('"').lower() for p in raw]
+    if len(raw) >= 2:          # "Hr".emp keeps its quotes: never HR's emp (F1)
+        return (raw[-2] if quoted_lookalike(raw[-2]) else parts[-2], parts[-1])
+    return (parse_object_id(obj.object_id).schema, parts[-1])
 
 
 def in_test_order(objects: Iterable[IRObject], tests_for: Callable[[str], list[TestCase]]) -> list[IRObject]:

@@ -70,6 +70,12 @@ def validate_schema_map(raw: Any) -> dict[str, str]:
         if not isinstance(key, str):
             problems.append(f"{key!r} is not an Oracle schema name.")
             continue
+        if quoted_lookalike(key):
+            problems.append(f"{key} is a quoted, case-sensitive Oracle schema name: Oracle keeps it apart from "
+                            f"{key.strip().strip(chr(34)).upper()}, and PixelVyne cannot tell the two apart, so it "
+                            "cannot be mapped. Use the unquoted name for the schema Oracle calls "
+                            f"{key.strip().strip(chr(34)).upper()}.")
+            continue
         try:
             name = normalize_identifier(key)
         except ValueError:
@@ -111,8 +117,25 @@ def effective_schema_map(snapshot: Mapping[str, str] | None) -> dict[str, str]:
     return dict(snapshot) if snapshot is not None else default_schema_map()
 
 
+def quoted_lookalike(written: str) -> bool:
+    """Whether a schema name as written is quoted and not all upper case ("Legacy", "legacy", "a b").
+
+    Oracle folds an unquoted name to upper case and keeps a quoted one exactly, so "Legacy" is a
+    different schema from LEGACY (and from "LEGACY", which is LEGACY). Object ids and map keys fold
+    case, so such a name would pass for its upper-case look-alike: it is never mapped (F1, 17 Dec).
+    """
+    text = written.strip()
+    if len(text) < 2 or not (text.startswith('"') and text.endswith('"')):
+        return False
+    inner = text[1:-1].replace('""', '"')
+    return inner != inner.upper()
+
+
 def target_for(schema_map: Mapping[str, str], oracle_schema: str) -> str | None:
-    """The PostgreSQL schema an Oracle schema maps to; None if it is not in the map (never a default)."""
+    """The PostgreSQL schema an Oracle schema (as written) maps to; None if it is not in the map, never a
+    default. A quoted, case-sensitive name ("Legacy") is never its upper-case look-alike (LEGACY)."""
+    if quoted_lookalike(oracle_schema):
+        return None
     try:
         return schema_map.get(normalize_identifier(oracle_schema))
     except ValueError:

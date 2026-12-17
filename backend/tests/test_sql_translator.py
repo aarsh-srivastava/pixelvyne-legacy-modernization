@@ -131,8 +131,10 @@ def test_schema_qualified_sequences_keep_a_qualifier():
 
 
 def test_quoted_schema_qualified_sequences_preserve_identifier_case():
-    # The sequence name keeps its quoted case; the schema is found by its folded name (known limitation).
-    assert ok('SELECT "Legacy"."EmpSeq".NEXTVAL FROM dual') == 'SELECT NEXTVAL(\'public."EmpSeq"\')'
+    # The sequence name keeps its quoted case. The schema must be LEGACY as Oracle spells it: "LEGACY" or
+    # LEGACY. "Legacy" is a different schema to Oracle and is never mapped to LEGACY's target (F1).
+    assert ok('SELECT "LEGACY"."EmpSeq".NEXTVAL FROM dual') == 'SELECT NEXTVAL(\'public."EmpSeq"\')'
+    assert ok('SELECT legacy."EmpSeq".NEXTVAL FROM dual') == 'SELECT NEXTVAL(\'public."EmpSeq"\')'
 
 
 def test_package_constants_and_internal_calls():

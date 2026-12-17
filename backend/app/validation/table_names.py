@@ -38,7 +38,12 @@ def key_of_object(object_id: str) -> str:
 def key_of_reference(reference: str) -> str:
     """The key of a table as an upload-schema object writes it (IRObject.reads_tables / writes_tables):
     ``employees`` and ``legacy.employees`` are ``employees``; ``hr.employees`` stays ``hr.employees``."""
-    parts = [p.strip().strip('"').lower() for p in reference.split(".")]
+    from app.schema.schema_map import quoted_lookalike
+
+    raw = [p.strip() for p in reference.split(".")]
+    if len(raw) >= 2 and quoted_lookalike(raw[-2]):
+        return reference.strip()      # "Hr".emp is not hr.emp (F1): a key no table has, and check_key refuses it
+    parts = [p.strip('"').lower() for p in raw]
     return table_key(parts[-2], parts[-1]) if len(parts) >= 2 else parts[-1]
 
 

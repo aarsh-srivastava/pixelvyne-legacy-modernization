@@ -357,6 +357,10 @@ def analyze_dependencies(
 def _place(reference: str, own_schema: str) -> tuple[str, str]:
     """(schema, name) of a table reference as written by an object of ``own_schema``."""
     parts = reference.split(".")
+    from app.schema.schema_map import quoted_lookalike
+
+    if len(parts) >= 2 and quoted_lookalike(parts[-2]):
+        return (parts[-2].strip(), normalize_identifier(parts[-1]))      # "Hr".emp is not hr.emp (F1)
     return (normalize_identifier(parts[-2]) if len(parts) >= 2 else own_schema, normalize_identifier(parts[-1]))
 
 

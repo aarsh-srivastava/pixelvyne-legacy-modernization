@@ -502,6 +502,7 @@ def _translate_view(obj: IRObject, context: ConversionContext) -> _Translation:
         known_functions=context.known_functions,
         function_renames=context.function_renames,
         constants=context.constants,
+        bare_functions=context.bare_functions,   # SELECT cnt AS total: a call (columns and aliases still win)
     )
     if not result.successful:
         return _Translation("", None, unsupported=tuple(result.unsupported_features))

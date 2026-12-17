@@ -1,0 +1,484 @@
+"""The corrective PR for the schema-aware batch (review of #49-#52, 17 Dec).
+
+F1  a quoted, case-sensitive schema ("Legacy") is never its upper-case look-alike (LEGACY);
+F2  parameterless functions called without brackets in views, with the same shadowing rules;
+F3  the developer scripts watch and sample tables by schema-qualified key;
+D1  --schema-map FILE for the command-line scripts (default unchanged);
+D2  a readiness warning when no object is in the upload schema;
+D3  invoker-rights routines go to review when several schemas are in play;
+    synonyms are not followed, and a schema that is also a package is not guessed.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from app.contracts import SourceFile
+from app.migration.features import INVOKER_RIGHTS, Handling, detect_features
+from app.migration.plsql_translator import build_contexts, translate_plsql, translate_type
+from app.migration.sql_translator import translate_sql
+from app.parsers.oracle_parser import AmbiguousSchemaError, parse_sources_detailed
+from app.schema.active import schema_map_in_use
+from app.schema.schema_map import SchemaMapError, quoted_lookalike, target_for, validate_schema_map
+
+ROOT = Path(__file__).resolve().parents[2]
+MAP = {"legacy": "public", "hr": "hr_target"}
+
+
+def analysed(files: dict[str, str], schema_map=MAP):
+    from app.orchestration.oracle_dialect import ORACLE
+    from app.orchestration.pipeline import analyse
+
+    with schema_map_in_use(schema_map):
+        return analyse([SourceFile.of(n, t) for n, t in files.items()], ORACLE)
+
+
+def findings_for(analysis, object_id: str) -> list[tuple[str, str]]:
+    return [(f.code.value, f.detail) for f in analysis.readiness.findings if f.object_id == object_id]
+
+
+# ================================================================== F1 quoted schema identity
+
+@pytest.mark.parametrize("written, lookalike", [
+    ('"Legacy"', True), ('"legacy"', True), ('"Hr"', True), ('"a b"', True),
+    ('"LEGACY"', False), ("LEGACY", False), ("legacy", False), ("Legacy", False), ('"HR$1"', False),
+])
+def test_which_spellings_are_a_different_schema_to_oracle(written, lookalike):
+    assert quoted_lookalike(written) is lookalike
+
+
+def test_the_map_never_gives_a_quoted_lookalike_its_upper_case_twins_target():
+    schema_map = validate_schema_map(MAP)
+    assert target_for(schema_map, "LEGACY") == target_for(schema_map, '"LEGACY"') == "public"
+    assert target_for(schema_map, "Legacy") == "public"                       # unquoted: folds to LEGACY
+    assert target_for(schema_map, '"Legacy"') is None and target_for(schema_map, '"legacy"') is None
+    assert target_for(schema_map, '"Hr"') is None
+
+
+def test_a_quoted_lookalike_cannot_be_a_map_key():
+    with pytest.raises(SchemaMapError) as refused:
+        validate_schema_map({"legacy": "public", '"Hr"': "hr_target"})
+    assert refused.value.problems == [
+        '"Hr" is a quoted, case-sensitive Oracle schema name: Oracle keeps it apart from HR, and PixelVyne cannot '
+        "tell the two apart, so it cannot be mapped. Use the unquoted name for the schema Oracle calls HR."]
+
+
+@pytest.mark.parametrize("oracle", [
+    'SELECT x FROM "Legacy".t',
+    'SELECT x FROM "legacy".t',
+    'SELECT t.x FROM legacy.t t JOIN "Hr".emp e ON e.id = t.id',
+    'SELECT "Legacy".s.NEXTVAL FROM dual',
+    'SELECT "Hr".emp.salary FROM hr.emp',
+    'SELECT "Legacy".calc(1) FROM dual',
+    'INSERT INTO "Legacy".t (x) VALUES (1)',
+    'UPDATE "Hr".emp SET salary = 1',
+])
+def test_the_translator_never_maps_a_quoted_lookalike(oracle):
+    result = translate_sql(oracle, schema_map=MAP, known_functions={"calc"})
+    assert not result.successful
+    assert any("a quoted, case-sensitive name, which Oracle keeps apart from" in p
+               for p in result.unsupported_features), result.unsupported_features
+
+
+@pytest.mark.parametrize("oracle, postgres", [
+    ('SELECT x FROM "LEGACY".t', "SELECT x FROM public.t"),
+    ('SELECT x FROM "HR".emp', "SELECT x FROM hr_target.emp"),
+    ("SELECT x FROM Legacy.t", "SELECT x FROM public.t"),
+    ('SELECT "LEGACY"."EmpSeq".NEXTVAL FROM dual', "SELECT NEXTVAL('public.\"EmpSeq\"')"),
+])
+def test_the_upper_case_spellings_of_a_mapped_schema_still_map(oracle, postgres):
+    result = translate_sql(oracle, schema_map=MAP)
+    assert result.successful and result.target_sql == postgres
+
+
+def test_anchored_types_and_plsql_bodies_never_map_a_quoted_lookalike():
+    with schema_map_in_use(MAP):
+        assert translate_type('"HR".emp.salary%TYPE', {"hr.emp.salary": "NUMBER"})[0] == "hr_target.emp.salary%TYPE"
+        with pytest.raises(ValueError, match='"Hr": a quoted, case-sensitive name'):
+            translate_type('"Hr".emp.salary%TYPE')
+        body = translate_plsql(
+            'CREATE OR REPLACE PROCEDURE p AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM "Legacy".t; END;',
+            kind="procedure", name="p")
+    assert any('"Legacy"' in p for p in body.unsupported)
+
+
+QUOTED = {"a.sql": """CREATE TABLE t (x NUMBER);
+CREATE OR REPLACE FUNCTION quoted_mixed RETURN NUMBER AS v NUMBER; BEGIN SELECT x INTO v FROM "Legacy".t; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION quoted_upper RETURN NUMBER AS v NUMBER; BEGIN SELECT x INTO v FROM "LEGACY".t; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION quoted_hr RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM "Hr".emp; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION real_gap RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM nothing_here; RETURN v; END;
+/
+"""}
+
+
+def test_readiness_names_the_identity_problem_and_stops_the_object():
+    analysis = analysed(QUOTED)
+    assert findings_for(analysis, "function:legacy.quoted_mixed") == [(
+        "EXTERNAL_REFERENCE",
+        'requires a decision: refers to "Legacy".t, in Oracle schema "Legacy": a quoted, case-sensitive name, which '
+        "Oracle keeps apart from LEGACY. PixelVyne cannot tell the two apart, so it never maps one to the other")]
+    assert "Oracle keeps apart from HR" in findings_for(analysis, "function:legacy.quoted_hr")[0][1]
+    assert findings_for(analysis, "function:legacy.quoted_upper") == []          # "LEGACY".t is legacy.t
+    assert findings_for(analysis, "function:legacy.real_gap") == [               # a real gap keeps its message
+        ("UNRESOLVED_REFERENCE", "refers to legacy.nothing_here, which is in no uploaded file")]
+    stopped = {o.object_id for o in analysis.readiness.objects if not o.can_proceed}
+    assert stopped == {"function:legacy.quoted_mixed", "function:legacy.quoted_hr", "function:legacy.real_gap"}
+
+
+def test_creating_in_a_quoted_lookalike_schema_is_still_refused():
+    with pytest.raises(AmbiguousSchemaError):
+        parse_sources_detailed({"a.sql": 'CREATE TABLE t (x NUMBER);\nCREATE TABLE "Legacy".u (x NUMBER);\n'})
+
+
+# ================================================================== F2 views
+
+VIEWS = {"t.sql": "CREATE TABLE t (id NUMBER PRIMARY KEY, bonus NUMBER);\n", "a.sql": """
+CREATE OR REPLACE FUNCTION cnt RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM t; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION bonus RETURN NUMBER AS BEGIN RETURN 3; END;
+/
+CREATE OR REPLACE FUNCTION total RETURN NUMBER AS BEGIN RETURN 9; END;
+/
+CREATE OR REPLACE FUNCTION scaled(p NUMBER) RETURN NUMBER AS BEGIN RETURN p * 2; END;
+/
+CREATE OR REPLACE VIEW v_call AS SELECT id, cnt AS how_many FROM t;
+CREATE OR REPLACE VIEW v_column AS SELECT id, bonus FROM t;
+CREATE OR REPLACE VIEW v_alias AS SELECT x FROM (SELECT 1 AS cnt, 2 AS x FROM t) ORDER BY cnt;
+CREATE OR REPLACE VIEW v_total (id, total) AS SELECT id, bonus FROM t;
+CREATE OR REPLACE VIEW v_reads AS SELECT id, total FROM v_total;
+CREATE OR REPLACE FUNCTION reads_view RETURN NUMBER AS v NUMBER; BEGIN SELECT SUM(total) INTO v FROM v_total; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION two_statements RETURN NUMBER AS v NUMBER; BEGIN
+  SELECT 1 AS cnt INTO v FROM t; v := v + cnt; RETURN v; END;
+/
+"""}
+
+
+@pytest.fixture(scope="module")
+def views():
+    parsed = parse_sources_detailed(VIEWS)
+    return {o.name: o for o in parsed.objects}, build_contexts(parsed.objects)
+
+
+def _view(views, name: str) -> str:
+    from app.migration.converter import _translate_view
+
+    objects, contexts = views
+    result = _translate_view(objects[name], contexts[objects[name].object_id])
+    assert not result.unsupported, result.unsupported
+    return result.code
+
+
+def test_a_view_calls_a_parameterless_function_written_without_brackets(views):
+    assert _view(views, "v_call") == "CREATE OR REPLACE VIEW v_call AS SELECT id, CNT() AS how_many FROM t;\n"
+    objects, _ = views
+    assert "function:legacy.cnt" in objects["v_call"].depends_on
+
+
+def test_in_a_view_columns_aliases_and_view_columns_win_over_a_function(views):
+    assert "SELECT id, bonus FROM t" in _view(views, "v_column")                        # a table column
+    assert "ORDER BY cnt" in _view(views, "v_alias") and "CNT()" not in _view(views, "v_alias")   # an alias
+    assert "SELECT id, total FROM v_total" in _view(views, "v_reads")                  # another view's column
+    objects, _ = views
+    assert objects["v_column"].depends_on == ["table:legacy.t"]
+    assert objects["v_alias"].depends_on == ["table:legacy.t"]
+    assert objects["v_reads"].depends_on == ["view:legacy.v_total"]
+
+
+def test_routines_reading_a_views_column_do_not_call_the_function(views):
+    objects, contexts = views
+    obj = objects["reads_view"]
+    code = translate_plsql(obj.source_code, kind="function", name="reads_view", context=contexts[obj.object_id]).code
+    assert "SUM(total)" in code and "TOTAL()" not in code
+    assert obj.depends_on == ["view:legacy.v_total"]
+
+
+def test_an_alias_hides_a_function_only_in_its_own_statement(views):
+    objects, contexts = views
+    obj = objects["two_statements"]
+    code = translate_plsql(obj.source_code, kind="function", name="two_statements",
+                           context=contexts[obj.object_id]).code
+    assert "v := v + CNT();" in code
+    assert "function:legacy.cnt" in obj.depends_on
+
+
+def test_functions_with_parameters_are_never_called_bare(views):
+    _, contexts = views
+    assert "scaled" not in next(iter(contexts.values())).bare_functions
+
+
+# ================================================================== F3 and D1 the scripts
+
+MULTI = ROOT / "samples" / "multi_schema" / "oracle"
+
+
+def _script(name: str):
+    spec = importlib.util.spec_from_file_location(f"corrections_{name}", ROOT / "scripts" / f"{name}.py")
+    module = importlib.util.module_from_spec(spec)
+    sys.path.insert(0, str(ROOT / "scripts"))
+    try:
+        spec.loader.exec_module(module)
+    finally:
+        sys.path.remove(str(ROOT / "scripts"))
+    return module
+
+
+class _Cursor:
+    def __init__(self, log: list):
+        self.log = log
+
+    def execute(self, sql, **binds):
+        self.log.append(" ".join(sql.split()))
+
+    def fetchone(self):
+        return (1,)          # the disposable-copy marker is there; any sampled row is (1,)
+
+    def fetchall(self):
+        return []
+
+
+class _Conn:
+    def __init__(self):
+        self.log, self.call_timeout, self.version, self.thin = [], 0, "23.0", True
+
+    def cursor(self):
+        return _Cursor(self.log)
+
+    def rollback(self):
+        pass
+
+    def close(self):
+        pass
+
+
+class _Stop(Exception):
+    pass
+
+
+TWIN_TABLES = {
+    "hr.sql": "CREATE TABLE hr.employees (emp_id NUMBER(6) PRIMARY KEY, salary NUMBER(10,2));\n",
+    "legacy.sql": "CREATE TABLE employees (emp_id NUMBER(6) PRIMARY KEY, full_name VARCHAR2(60));\n",
+    "code.sql": """CREATE OR REPLACE FUNCTION hr_salary(p_emp IN NUMBER) RETURN NUMBER AS v NUMBER;
+BEGIN SELECT salary INTO v FROM hr.employees WHERE emp_id = p_emp; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION local_name(p_emp IN NUMBER) RETURN VARCHAR2 AS v VARCHAR2(60);
+BEGIN SELECT full_name INTO v FROM employees WHERE emp_id = p_emp; RETURN v; END;
+/
+""",
+}
+
+
+def _record(monkeypatch, tmp_path, schema_map: dict | None, folder: Path = MULTI):
+    import oracledb
+
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+    m = _script("record_generic")
+    conn = _Conn()
+    monkeypatch.setattr(oracledb, "connect", lambda **_kw: conn)
+    seen = {}
+
+    def stop(objects, columns, data, **_kw):          # after sampling: what was read, and from where
+        seen["data"] = data
+        seen["watched"] = m.watched_tables(objects)
+        raise _Stop
+
+    monkeypatch.setattr(m.generic, "generate", stop)
+    argv = [str(folder), "-o", str(tmp_path / "out.json")]
+    if schema_map is not None:
+        (tmp_path / "map.json").write_text(json.dumps(schema_map), encoding="utf-8")
+        argv += ["--schema-map", str(tmp_path / "map.json")]
+    with pytest.raises(_Stop):
+        m.main(argv)
+    return conn.log, seen
+
+
+def test_record_generic_samples_each_employees_table_in_its_own_schema(monkeypatch, tmp_path):
+    folder = tmp_path / "twins"
+    folder.mkdir()
+    for name, text in TWIN_TABLES.items():
+        (folder / name).write_text(text, encoding="utf-8")
+    log, seen = _record(monkeypatch, tmp_path, MAP, folder)
+    reads = [q for q in log if q.startswith("SELECT DISTINCT emp_id")]
+    # hr_salary's key is HR's employees.emp_id, local_name's LEGACY's: one sample each, never mixed.
+    assert sorted({q.split(" FROM ")[1].split(" ")[0] for q in reads}) == ["EMPLOYEES", "HR.EMPLOYEES"], reads
+    assert set(seen["data"].values) == {"employees.emp_id", "hr.employees.emp_id"}
+    assert not any("PUBLIC." in q.upper() for q in log)                 # Oracle is never asked for public.x
+    assert seen["watched"] == ["employees", "hr.employees"]
+
+
+def test_record_generic_reads_the_scenarios_hr_tables_from_hr(monkeypatch, tmp_path):
+    log, seen = _record(monkeypatch, tmp_path, MAP)
+    reads = [q for q in log if q.startswith("SELECT DISTINCT")]
+    assert reads and all(" FROM HR.DEPARTMENTS " in f" {q} " for q in reads), reads
+    assert seen["watched"] == ["employees", "hr.departments", "hr.employees", "payroll"]    # FINANCE not watched
+
+
+def test_record_generic_without_a_map_keeps_the_single_schema_default(monkeypatch, tmp_path):
+    _, seen = _record(monkeypatch, tmp_path, None)
+    assert seen["watched"] == ["employees", "payroll"]        # only the upload schema is mapped by default
+
+
+def test_record_generic_refuses_a_bad_map_before_connecting(monkeypatch, tmp_path, capsys):
+    import oracledb
+
+    m = _script("record_generic")
+    monkeypatch.setattr(oracledb, "connect", lambda **_kw: pytest.fail("connected with a refused map"))
+    (tmp_path / "map.json").write_text(json.dumps({"hr": "hr_target"}), encoding="utf-8")
+    assert m.main([str(MULTI), "--schema-map", str(tmp_path / "map.json")]) == 2
+    assert "was refused: The upload schema legacy must be in the map" in capsys.readouterr().out
+
+
+def test_load_schema_map(tmp_path):
+    from app.schema.cli import SchemaMapFileError, load_schema_map
+
+    assert load_schema_map(None) == {"legacy": "public"}
+    good = tmp_path / "good.json"
+    good.write_text(json.dumps({"LEGACY": "public", "HR": "hr_target"}), encoding="utf-8")
+    assert load_schema_map(good) == MAP
+    bad = tmp_path / "bad.json"
+    bad.write_text("{not json", encoding="utf-8")
+    with pytest.raises(SchemaMapFileError, match="is not valid JSON"):
+        load_schema_map(bad)
+    with pytest.raises(SchemaMapFileError, match="cannot be read"):
+        load_schema_map(tmp_path / "missing.json")
+
+
+def test_migrate_refuses_a_bad_map_before_anything_runs(tmp_path, capsys):
+    m = _script("migrate")
+    (tmp_path / "map.json").write_text(json.dumps({"legacy": "public", '"Hr"': "hr_target"}), encoding="utf-8")
+    assert m.main([str(MULTI), "--schema-map", str(tmp_path / "map.json")]) == m.EXIT_NOT_RUN
+    out = capsys.readouterr().out
+    assert "quoted, case-sensitive Oracle schema name" in out and "Nothing was run." in out
+
+
+def test_no_script_or_module_lists_tables_by_bare_name():
+    """Audit guard (F3): table lists are built by key (stages._tables), never by object name alone."""
+    pattern = "o.name.lower() for o in objects if o.type == ObjectType.TABLE"
+    offenders = [str(p.relative_to(ROOT)) for folder in (ROOT / "scripts", ROOT / "backend" / "app")
+                 for p in folder.rglob("*.py") if pattern in p.read_text(encoding="utf-8")]
+    assert offenders == []
+
+
+# ================================================================== D2 no object in the upload schema
+
+def test_an_upload_without_the_upload_schema_is_warned_about_not_reinterpreted():
+    analysis = analysed({"hr.sql": "CREATE TABLE hr.emp (id NUMBER PRIMARY KEY);\n"
+                                   "CREATE TABLE hr.dept (id NUMBER PRIMARY KEY);\n"})
+    warnings = [(f.object_id, f.detail) for f in analysis.readiness.findings if f.code.value == "ANALYSIS_INCOMPLETE"]
+    assert warnings == [("table:hr.dept", "no uploaded object is in the upload schema LEGACY (from ORACLE_USER); every "
+                         "object is in HR. PixelVyne does not treat another schema as the upload schema: check "
+                         "ORACLE_USER, or map those schemas in the project's schema map")]
+    assert {o.object_id for o in analysis.objects} == {"table:hr.emp", "table:hr.dept"}       # HR stays HR
+
+
+def test_a_normal_upload_has_no_such_warning():
+    analysis = analysed({"a.sql": "CREATE TABLE t (id NUMBER PRIMARY KEY);\nCREATE TABLE hr.emp (id NUMBER);\n"})
+    assert not [f for f in analysis.readiness.findings if "upload schema" in f.detail]
+
+
+# ================================================================== D3 invoker rights
+
+INVOKER = ("CREATE OR REPLACE FUNCTION inv RETURN NUMBER AUTHID CURRENT_USER AS v NUMBER; "
+           "BEGIN SELECT COUNT(*) INTO v FROM t; RETURN v; END;")
+
+
+def _invoker_findings(source: str, references: list[str], schema_map, packages=None, package=None):
+    with schema_map_in_use(schema_map):
+        report = detect_features(source, references=references, packages=packages, package=package)
+    return [f for f in report.findings if f.feature == INVOKER_RIGHTS and f.handling is Handling.REVIEW]
+
+
+def test_invoker_rights_go_to_review_when_several_schemas_are_in_play():
+    assert _invoker_findings(INVOKER, ["function:legacy.inv", "table:legacy.t"], MAP)
+    assert _invoker_findings(INVOKER, ["function:legacy.inv", "table:hr.t"], {"legacy": "public"})
+
+
+def test_invoker_rights_in_a_single_schema_project_are_unchanged():
+    assert _invoker_findings(INVOKER, ["function:legacy.inv", "table:legacy.t"], {"legacy": "public"}) == []
+    plain = INVOKER.replace(" AUTHID CURRENT_USER", "")
+    assert _invoker_findings(plain, ["function:legacy.inv", "table:legacy.t"], MAP) == []
+
+
+def test_a_packages_invoker_rights_apply_to_its_members():
+    from app.migration.features import analyze_package
+
+    spec = ("CREATE OR REPLACE PACKAGE pay AUTHID CURRENT_USER AS\n  FUNCTION f RETURN NUMBER;\nEND pay;\n/\n"
+            "CREATE OR REPLACE PACKAGE BODY pay AS\n  FUNCTION f RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n"
+            "  END f;\nEND pay;\n/\n")
+    member = "FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END f;"
+    packages = {"pay": analyze_package(spec)}
+    assert packages["pay"].invoker_rights
+    assert _invoker_findings(member, ["function:legacy.pay.f"], MAP, packages, "pay")
+
+
+def test_the_whole_analysis_routes_an_invoker_rights_routine_to_review():
+    analysis = analysed({"a.sql": "CREATE TABLE t (id NUMBER);\n" + INVOKER + "\n/\n"})
+    assert analysis.routes["function:legacy.inv"].value == "review"
+
+
+# ================================================================== synonyms and schema/package clashes
+
+NOTES = {"hr.sql": "CREATE TABLE hr.emp (id NUMBER PRIMARY KEY);\n", "a.sql": """
+CREATE TABLE emp (id NUMBER PRIMARY KEY);
+CREATE OR REPLACE SYNONYM staff FOR emp;
+CREATE OR REPLACE PUBLIC SYNONYM everyone FOR hr.emp;
+CREATE OR REPLACE PACKAGE hr AS
+  FUNCTION f RETURN NUMBER;
+END hr;
+/
+CREATE OR REPLACE PACKAGE BODY hr AS
+  FUNCTION f RETURN NUMBER IS
+  BEGIN
+    RETURN 2;
+  END f;
+END hr;
+/
+CREATE OR REPLACE FUNCTION via_synonym RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM staff; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION via_public RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM everyone; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION clash RETURN NUMBER AS BEGIN RETURN hr.f(); END;
+/
+"""}
+
+
+def test_synonyms_are_not_followed_and_readiness_says_so():
+    analysis = analysed(NOTES)
+    assert findings_for(analysis, "function:legacy.via_synonym") == [(
+        "EXTERNAL_REFERENCE", "requires a decision: refers to legacy.staff, which the upload defines as a synonym "
+        "for emp: synonyms are not supported, so PixelVyne does not follow it to its target")]
+    assert "a synonym for hr.emp" in findings_for(analysis, "function:legacy.via_public")[0][1]
+    deps = {o.object_id: o.depends_on for o in analysis.objects}
+    assert deps["function:legacy.via_synonym"] == ["unresolved:legacy.staff"]      # never linked to emp
+
+
+def test_a_name_that_is_both_a_schema_and_a_package_is_not_guessed():
+    analysis = analysed(NOTES)
+    assert findings_for(analysis, "function:legacy.clash") == [(
+        "EXTERNAL_REFERENCE", "requires a decision: refers to hr.f: hr is both an uploaded schema and a package here, "
+        "and which one Oracle takes is not verified, so PixelVyne does not guess")]
+    result = translate_sql("SELECT hr.f() FROM dual", schema_map=MAP, known_functions={"hr.f"})
+    assert not result.successful and "both a schema in the map and an uploaded package" in result.unsupported_features[0]
+
+
+def test_harness_ordering_and_link_helpers_never_fold_a_quoted_lookalike():
+    from app.contracts import IRObject, ObjectType
+    from app.orchestration.run_order import _written
+    from app.parsers.dependency_analyzer import _place
+    from app.validation.table_names import check_key, key_of_reference
+
+    assert key_of_reference('"HR".emp') == "hr.emp" and key_of_reference('"Hr".emp') == '"Hr".emp'
+    with pytest.raises(ValueError, match="Unsafe table name"):
+        check_key(key_of_reference('"Hr".emp'))
+    obj = IRObject(object_id="procedure:legacy.p", type=ObjectType.PROCEDURE, name="p", source_file="a.sql",
+                   source_code="x")
+    assert _written(obj, '"Hr".emp') == ('"Hr"', "emp") and _written(obj, "HR.emp") == ("hr", "emp")
+    assert _place('"Hr".emp', "legacy") == ('"Hr"', "emp") and _place("HR.EMP", "legacy") == ("hr", "emp")

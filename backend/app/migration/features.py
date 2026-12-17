@@ -271,6 +271,7 @@ class PackageSymbols:
     variables: Mapping[str, PackageVariable]
     members: frozenset[str]
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
+    invoker_rights: bool = False              # AUTHID CURRENT_USER: names resolve in the caller's schema
 
 
 # The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name.
@@ -372,7 +373,8 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
                 initial=initial,
                 assigned=assigned,
             )
-    return PackageSymbols(name, variables, members, tuple(other_declarations))
+    return PackageSymbols(name, variables, members, tuple(other_declarations),
+                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)))
 
 
 def literal_value(source: str, package: PackageSymbols, variable: str) -> str:
@@ -562,6 +564,13 @@ def detect_features(
         references = list(references)
         for detail in schema_map_findings(references):
             report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
+        own_package = packages.get(package.lower()) if package else None
+        invoker = _INVOKER_RIGHTS.search(masked) or (own_package is not None and own_package.invoker_rights)
+        if invoker and _several_schemas(references):
+            report.add(INVOKER_RIGHTS, Handling.REVIEW,
+                       "AUTHID CURRENT_USER: Oracle resolves its unqualified names in the schema of whoever calls "
+                       "it, and with several schemas that is not known; PixelVyne resolves names in the owner's "
+                       "schema, so it does not convert it (D3)")
         if report.handling is Handling.LLM:
             for detail in _beyond_gemini(references):
                 report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
@@ -569,6 +578,20 @@ def detect_features(
 
 
 OUTSIDE_SCHEMA_MAP = "OUTSIDE_SCHEMA_MAP"
+INVOKER_RIGHTS = "INVOKER_RIGHTS"
+_INVOKER_RIGHTS = re.compile(r"\bAUTHID\s+CURRENT_USER\b", re.I)
+
+
+def _several_schemas(references: list[str]) -> bool:
+    """Whether more than one schema is in play for an object: the map in force has several, or the object
+    uses another schema than its own (decision D3: invoker rights go to review only then)."""
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.active import active_schema_map
+
+    if len(active_schema_map()) > 1:
+        return True
+    own = parse_object_id(references[0]).schema if references else None
+    return any(parse_object_id(r).schema not in (None, own) for r in references[1:])
 _ROUTINE_KINDS = {"function", "procedure", "view", "trigger", "package"}
 
 

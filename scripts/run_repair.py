@@ -103,6 +103,7 @@ from app.orchestration.repair_loop import (  # noqa: E402
 from app.orchestration.run_order import in_test_order  # noqa: E402
 from app.safe_errors import describe  # noqa: E402
 from app.orchestration.scripted_converter import ScriptedConverter  # noqa: E402
+from app.orchestration.stages import _tables as watched_tables  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
 from app.validation.golden_tests import (  # noqa: E402
     GOLDEN_TESTS,
@@ -282,7 +283,7 @@ def main() -> int:
     sources = {p.name: p.read_text(encoding="utf-8") for p in sorted((ROOT / "samples" / "oracle").glob("*.sql"))}
     objects = parse_sources(sources)
     by_id = {o.object_id: o for o in objects}
-    tables = sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
+    tables = watched_tables(objects)     # by key (employees, hr.employees), mapped schemas only (F3)
     wanted = args.object.lower()
     if args.converter == "real":
         targets = [o for o in in_test_order(objects, golden_tests_for)

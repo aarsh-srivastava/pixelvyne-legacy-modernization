@@ -21,7 +21,7 @@ part of the schema-aware migration milestone; translation, routing and target pl
 
 | Rule | Why |
 |---|---|
-| Oracle names are normalised as object ids are: quotes removed, lower case (`LEGACY` = `legacy` = `"Legacy"`). Two spellings of one schema in a map are refused. | The map and every object id must agree. PixelVyne does not tell apart Oracle schemas that differ only by quoted case (a known limitation). |
+| Oracle names are normalised as object ids are: lower case, quotes removed only where Oracle would fold them (`LEGACY` = `legacy` = `"LEGACY"`). A quoted, case-sensitive name (`"Legacy"`, `"legacy"`) is a different schema to Oracle; it can never be a map key, and nothing ever maps it to its upper-case look-alike (F1). Two spellings of one schema in a map are refused. | The map and every object id must agree, and object ids fold case, so a quoted look-alike is refused or sent to a person rather than mixed up with LEGACY. |
 | PostgreSQL names must pass `check_target_schema`: plain lower-case identifiers, not reserved, not `pg_*` or `information_schema`, at most 63 characters. | They are written unquoted into generated SQL. Nothing is quoted or escaped: an unsafe name is refused. |
 | Two Oracle schemas may not share a PostgreSQL schema. | Their objects could collide by name. |
 | The upload schema must be in the map and map to `public`. | The deployer and the test runner create and run every object in `public`; another target comes with restricted deployment (M3a part 2). |
@@ -41,7 +41,8 @@ fails the run before anything runs: "The run's schema map cannot be used: ...".
 | Oracle | PostgreSQL |
 |---|---|
 | `legacy.emp_seq.NEXTVAL`, `HR.EMP_SEQ.CURRVAL` | `NEXTVAL('public.emp_seq')`, `CURRVAL('hr_target.emp_seq')` |
-| `"Legacy"."EmpSeq".NEXTVAL` | `NEXTVAL('public."EmpSeq"')`: the object's quoted case is kept (#32) |
+| `LEGACY."EmpSeq".NEXTVAL`, `"LEGACY"."EmpSeq".NEXTVAL` | `NEXTVAL('public."EmpSeq"')`: the object's quoted case is kept (#32) |
+| `"Legacy".t`, `"Legacy".s.NEXTVAL`, `"Hr".x%TYPE` | not converted: `"Legacy"` is another schema to Oracle, never LEGACY (F1) |
 | `FROM hr.employees e JOIN legacy.depts d`, `INSERT INTO hr.employees`, `UPDATE`, `DELETE` | `hr_target.employees`, `public.depts` |
 | `"SALARY"`, `"USER"`, `"Mixed"` | `salary`, `"user"` (reserved), `"Mixed"`: Oracle's case rule |
 | `v hr.employees.salary%TYPE`, `p IN hr.employees.emp_id%TYPE`, `r legacy.audit_log%ROWTYPE` | `hr_target.employees.salary%TYPE`, ..., `public.audit_log%ROWTYPE` |
@@ -113,10 +114,52 @@ check finds each table in its own schema, the converter and the restricted deplo
 routines in `public` reading `hr_target`, and they pass their tests on PostgreSQL. Only Oracle's answers
 are written by hand there (no live Oracle runs are authorised).
 
+## Corrections and decisions (17 Dec review)
+
+* **F1 quoted schema identity.** `"Legacy"` (quoted, not all upper case) is never LEGACY: the map refuses
+  it as a key, the translator reports it, anchored types refuse it, and readiness stops an object using it
+  with the real reason ("a quoted, case-sensitive name, which Oracle keeps apart from LEGACY") instead of
+  "in no uploaded file". `"LEGACY"` is LEGACY, as in Oracle. A `CREATE` in such a schema refuses the upload
+  (part C).
+* **F2 views.** A view calls a parameterless function written without brackets (`SELECT cnt AS n`
+  becomes `CNT()`), as routines do. A column of an uploaded table **or view**, a column alias in the same
+  statement, or a local of the same name wins over the function, and the parser's dependencies follow
+  the same rules.
+* **F3 scripts.** `record_generic.py`, `run_repair.py`, `run_validation.py` and `run_edge_cases.py` watch and
+  sample tables by key (`employees`, `hr.employees`), mapped schemas only. A guard test fails if any script
+  or module lists tables by bare name again.
+* **D1** `--schema-map FILE` on `migrate.py` and `record_generic.py` (the scripts that take any folder): a
+  JSON object validated as `PUT /schema-map` validates it, in force for the whole run. Without it, the
+  default map (upload schema to `public`), as before. `run_repair.py`, `run_validation.py` and
+  `run_edge_cases.py` run the fixed single-schema sample, so they keep the default.
+* **D2** An upload with no object in the upload schema (`ORACLE_USER`) is not reinterpreted: each schema
+  keeps its name and needs its own map entry. Readiness adds one warning saying so.
+* **D3** A routine or package with `AUTHID CURRENT_USER` goes to review when several schemas are in play
+  (the map has more than one, or it uses another schema): Oracle resolves its names in the caller's
+  schema, which is not known. Single-schema projects are unchanged.
+* **D4** `GET /schema-map` returns the upload schema to viewers: it is metadata, not a credential.
+  Changing the map stays engineer-only.
+* **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
+  one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
+* **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is
+  not guessed; the parser keeps it unresolved and readiness asks a person, and the translator refuses it.
+
+## What the tests prove, and what they do not
+
+The LEGACY / HR / FINANCE scenario checks every PixelVyne stage against PostgreSQL, with Oracle's answers
+**written by hand** from the seed rows. It shows the stages carry schema identity correctly; it does not
+show that Oracle returns those answers, and it is not evidence of Oracle-to-PostgreSQL result parity.
+Oracle's name-resolution rules (owner's schema, invoker rights, bare calls, schema-versus-package
+precedence, quoted names) are implemented from Oracle's documented behaviour and are unverified against a
+live Oracle database.
+
 Not yet:
 
 * Routines, views and triggers outside the upload schema are not deployed (REVIEW).
+* The upload schema must map to `public` until the restricted deployment role exists (an interim rule,
+  not a lasting assumption: part 2 lifts it).
 * Creating the plan in a target with the restricted role (M3a part 2) is the next part.
+* Quoted mixed-case **table** names in column types and test keys fold like unquoted ones (schemas do not).
 * Real runs need Oracle, which is not authorised here; generated cases for HR tables are untested on Oracle.
 
 ## API

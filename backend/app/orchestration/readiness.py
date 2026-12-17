@@ -89,6 +89,21 @@ def _map_note(path: str) -> str:
     return f"the schema map sends {schema} to {target}, but no uploaded file defines this object"
 
 
+def _noted(why: str, written: str, path: str) -> str:
+    """The real problem with a reference whose unresolved id cannot say it (ParseResult.reference_notes)."""
+    if why == "quoted_schema":       # F1, 17 Dec
+        schema = written.split(".", 1)[0]
+        return (f"refers to {written}, in Oracle schema {schema}: a quoted, case-sensitive name, which Oracle keeps "
+                f"apart from {schema.strip(chr(34)).upper()}. PixelVyne cannot tell the two apart, so it never maps "
+                "one to the other")
+    if why == "schema_or_package":
+        head = written.split(".", 1)[0]
+        return (f"refers to {written}: {head} is both an uploaded schema and a package here, and which one Oracle "
+                "takes is not verified, so PixelVyne does not guess")
+    return (f"refers to {path}, which the upload defines as a synonym for {written}: synonyms are not supported, "
+            "so PixelVyne does not follow it to its target")
+
+
 def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     """features.py's report for each routine, view and trigger, as the converter makes it."""
     packages = package_symbols(objects)
@@ -105,6 +120,8 @@ def build_readiness(
     graph: DependencyGraph,
     references: Mapping[str, ObjectReferences],
     locations: Mapping[str, object] | None = None,
+    *,
+    reference_notes: Mapping[str, Mapping[str, tuple[str, str]]] | None = None,
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -127,6 +144,12 @@ def build_readiness(
         for ref in sorted(refs):
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
+            note = (reference_notes or {}).get(root, {}).get(ref)
+            if note is not None:             # what the id cannot say: never "in no uploaded file" for these
+                findings.append(_finding(
+                    FindingCode.EXTERNAL_REFERENCE, obj, location, hit.line if hit else None,
+                    hit.text if hit else None, "requires a decision: " + _noted(*note, path), [root, *downstream[root]]))
+                continue
             detail = (f"refers to {path}, which is in no uploaded file" if kinds[ref] == "missing"
                       else f"requires a decision: refers to {path}, in another schema ({_map_note(path)})")
             findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
@@ -159,6 +182,20 @@ def build_readiness(
             if not reason.startswith("refers to "):
                 findings.append(_finding(FindingCode.ANALYSIS_INCOMPLETE, by_id[object_id], locations.get(object_id),
                                          None, None, reason))
+    # Decision D2 (17 Dec): an upload with no object in the upload schema (ORACLE_USER) is not
+    # reinterpreted: every schema keeps its name and its own entry in the map. Say so once.
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
+    schemas = sorted({parse_object_id(o.object_id).schema for o in objects})
+    if objects and upload not in schemas:
+        first = min(objects, key=lambda o: o.object_id)
+        findings.append(_finding(
+            FindingCode.ANALYSIS_INCOMPLETE, first, locations.get(first.object_id), None, None,
+            f"no uploaded object is in the upload schema {upload.upper()} (from ORACLE_USER); every object is in "
+            f"{', '.join(s.upper() for s in schemas)}. PixelVyne does not treat another schema as the upload "
+            "schema: check ORACLE_USER, or map those schemas in the project's schema map"))
+
     for cycle in graph.cycles:
         for object_id in cycle:
             findings.append(_finding(FindingCode.DEPENDENCY_CYCLE, by_id[object_id], locations.get(object_id),

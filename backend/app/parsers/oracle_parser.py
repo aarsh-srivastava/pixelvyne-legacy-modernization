@@ -596,6 +596,13 @@ def name_regex(canonical: str) -> str:
 UPLOAD_SCHEMA = oracle_canonical(DEFAULT_SCHEMA)
 
 
+def _quoted_lookalike(written: str) -> bool:
+    """A quoted schema name that is not all upper case ("Legacy"): a different schema from LEGACY."""
+    from app.schema.schema_map import quoted_lookalike
+
+    return quoted_lookalike(written)
+
+
 class NameResolver:
     """Resolves references as written to uploaded object ids, by Oracle's rules.
 
@@ -623,6 +630,9 @@ class NameResolver:
         self.package_canonical: dict[tuple[str, str], str] = {}   # (schema, normalized package) -> canonical
         self.routines: dict[tuple[str, str | None, str], list[str]] = defaultdict(list)
         self.schemas: set[str] = {UPLOAD_SCHEMA}
+        #: unresolved id -> (why, the reference as written): "quoted_schema" for "Legacy".t (F1),
+        #: "schema_or_package" for a name that is both an uploaded schema and a package here.
+        self.notes: dict[str, tuple[str, str]] = {}
 
         def declared(obj: IRObject) -> str:
             return declared_names.get(obj.object_id) or obj.name.upper()
@@ -670,7 +680,12 @@ class NameResolver:
         return (current, canonical) if len(canonical) == size else None
 
     def _unresolved(self, parts: list[str], current: str | None = None) -> str:
-        return make_unresolved_id(_normalized(parts), default_schema=normalize_name(current or self.schema))
+        found = make_unresolved_id(_normalized(parts), default_schema=normalize_name(current or self.schema))
+        if len(parts) >= 2 and _quoted_lookalike(parts[0]):
+            # "Legacy".t: an id folds it to legacy.t, the look-alike of an uploaded schema's table. Kept
+            # beside the id, so readiness names the real problem instead of "in no uploaded file" (F1).
+            self.notes[found] = ("quoted_schema", ".".join(p.strip() for p in parts))
+        return found
 
     def table(self, reference: str, current: str | None = None) -> str:
         """A table or view reference ([schema.]name): its object_id, or an unresolved id."""
@@ -706,6 +721,12 @@ class NameResolver:
         """
         current = current or self.schema
         canonical = [oracle_canonical(p) for p in parts]
+        if len(canonical) >= 2 and canonical[0] in self.schemas and (current, canonical[0]) in self.packages:
+            # HR.f where HR is both an uploaded schema and a package of this schema: which one Oracle
+            # takes is not verified here, so neither is guessed (kept unresolved, readiness asks a person).
+            found = make_unresolved_id(_normalized(parts[:3]), default_schema=normalize_name(current))
+            self.notes[found] = ("schema_or_package", ".".join(p.strip() for p in parts))
+            return found
         if len(canonical) >= 2 and canonical[0] in self.schemas:
             schema, rest = canonical[0], canonical[1:]
             if (schema, rest[0]) in self.packages:
@@ -777,13 +798,22 @@ def _column_block(table_source: str) -> str:
 
 def _hidden(code: str, name: str) -> bool:
     """Whether a parameter, variable or loop index of ``code`` is called ``name``: in Oracle it hides a
-    function of that name, so ``name`` and ``name;`` there mean the local, not a call."""
+    function of that name, so ``name`` and ``name;`` there mean the local, not a call. Column aliases
+    hide it only in their own statement (_aliased_here)."""
     pattern = name_regex(name)
     declared = re.compile(
         rf"(?<![\w$#.\"]){pattern}\s+(?:CONSTANT\s+)?(?:IN\s+OUT\s+|IN\s+|OUT\s+)?"
         rf"[A-Za-z_][\w$#.]*(?:%(?:ROW)?TYPE)?\s*(?:\(|;|:=|,|\)|\bDEFAULT\b|\bNOT\b)", re.I)
     loop_index = re.compile(rf"\bFOR\s+{pattern}\s+IN\b", re.I)
     return bool(declared.search(code) or loop_index.search(code))
+
+
+def _aliased_here(code: str, at: int, name: str) -> bool:
+    """Whether the statement around position ``at`` gives a column the alias ``name`` (SELECT 1 AS cnt
+    ... ORDER BY cnt): there ``name`` is that column, as the translator decides per statement."""
+    start, end = code.rfind(";", 0, at) + 1, code.find(";", at)
+    statement = code[start:end if end >= 0 else len(code)]
+    return bool(re.search(rf"\bAS\s+{name_regex(name)}(?![\w$#\"])", statement, re.I))
 
 
 _STATEMENT_START = re.compile(r"(?:^|[;]|\b(?:BEGIN|THEN|ELSE|LOOP|DECLARE)\b)\s*$", re.I)
@@ -798,9 +828,40 @@ def _called_with_semicolon(code: str, name: str) -> bool:
             return True
         if hidden is None:
             hidden = _hidden(code, name)
-        if not hidden:
+        if not hidden and not _aliased_here(code, match.start(), name):
             return True
     return False
+
+
+_VIEW_HEAD = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NO)?FORCE\s+)?(?:EDITIONABLE\s+)?VIEW\s+"
+    r"(?:[\w$#\"]+\s*\.\s*)?[\w$#\"]+\s*(\([^)]*\))?\s+AS\s+(.*?)[\s;/]*$", re.I | re.S)
+
+
+def uploaded_column_names(objects: Iterable[IRObject]) -> set[str]:
+    """Lower-case names of every column of the uploaded tables and views. In SQL such a column wins over a
+    function of the same name (Oracle resolves the column first), so a parameterless function with one
+    of these names is never taken for a call without brackets (F2: a view's own columns count too, for
+    code that reads the view)."""
+    import sqlglot
+
+    names: set[str] = set()
+    for obj in objects:
+        if obj.type == ObjectType.TABLE:
+            names |= {c.lower() for c in re.findall(r"^\s*\(?\s*([A-Za-z_][\w$#]*)\s+[A-Za-z]",
+                                                    _column_block(obj.source_code), re.M)}
+        elif obj.type == ObjectType.VIEW:
+            match = _VIEW_HEAD.match(obj.source_code)
+            if not match:
+                continue
+            if match.group(1):
+                names |= {c.strip().strip('"').lower() for c in match.group(1)[1:-1].split(",") if c.strip()}
+                continue
+            try:
+                names |= {c.lower() for c in sqlglot.parse_one(match.group(2), read="oracle").named_selects}
+            except Exception:  # noqa: BLE001 - an unparsable view adds no names; its own conversion reports it
+                continue
+    return names
 
 
 def _called_bare(code: str, name: str) -> bool:
@@ -812,26 +873,59 @@ def _called_bare(code: str, name: str) -> bool:
         return False
     use = re.compile(rf"(?<![\w$#.\"]){pattern}(?![\w$#\"])(?!\s*(?:\(|\.|:=|=>))", re.I)
     return any(not re.search(r"\b(?:FUNCTION|PROCEDURE|END|AS|IS)\s*$", code[:m.start()], re.I)
+               and not _aliased_here(code, m.start(), name)
                for m in use.finditer(code))
+
+
+_SYNONYM = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(PUBLIC\s+)?SYNONYM\s+((?:\"?[\w$#]+\"?\s*\.\s*)?\"?[\w$#]+\"?)"
+    r"\s+FOR\s+([^\s;]+)", re.I)
+
+
+def _declared_synonyms(sources: dict[str, str], schemas: set[str]) -> dict[str, str]:
+    """{unresolved id a reference to it gets: what it is a synonym for} for each CREATE SYNONYM in the
+    upload. Synonyms are not followed (not supported): a reference to one stays unresolved, and readiness
+    says it is a synonym instead of "in no uploaded file". A PUBLIC synonym counts in every schema."""
+    found: dict[str, str] = {}
+    for text in sources.values():
+        try:
+            masked = mask_oracle(text)
+        except ValueError:
+            continue
+        for match in _SYNONYM.finditer(masked):
+            name, target = match.group(2), text[match.start(3):match.end(3)]
+            parts = split_reference(name)
+            owners = schemas if match.group(1) or len(parts) == 1 else {normalize_name(parts[0])}
+            for owner in owners:
+                try:
+                    found[make_unresolved_id(_normalized(parts[-1:]), default_schema=owner)] = target
+                except ValueError:
+                    continue
+    return found
 
 
 def resolve_object_dependencies(
     objects: list[IRObject],
     declared_names: dict[str, str] | None = None,
     declared_schemas: dict[str, str] | None = None,
-) -> None:
+    synonyms: dict[str, str] | None = None,
+) -> dict[str, dict[str, tuple[str, str]]]:
     """Resolve extracted SQL references to canonical object IDs.
 
     Mutates each IRObject.depends_on after all objects have been discovered.
     Unknown references are retained as unresolved IDs. ``declared_names`` is
-    ParseResult.declared_names; see NameResolver for the rules.
+    ParseResult.declared_names; see NameResolver for the rules. ``synonyms``: unresolved
+    id -> what the upload's CREATE SYNONYM names it for (synonyms are not followed).
+    Returns, per object, the unresolved references that need a note in readiness
+    (ParseResult.reference_notes): {unresolved id: (why, as written)}.
     """
 
     resolver = NameResolver(objects, declared_names, declared_schemas)
+    notes: dict[str, dict[str, tuple[str, str]]] = {}   # object_id -> {unresolved id: (why, as written)}
+    synonyms = synonyms or {}
     # Functions without parameters, which Oracle code may call without brackets; one whose name is also
     # a column of an uploaded table is left out (in SQL the column wins), as the translator does.
-    column_names = {c.lower() for o in objects if o.type == ObjectType.TABLE
-                    for c in re.findall(r"^\s*\(?\s*([A-Za-z_][\w$#]*)\s+[A-Za-z]", _column_block(o.source_code), re.M)}
+    column_names = uploaded_column_names(objects)
     bare_callable = {o.object_id for o in objects
                      if o.type == ObjectType.FUNCTION and o.package is None and not o.params
                      and o.name.lower() not in column_names}
@@ -921,6 +1015,11 @@ def resolve_object_dependencies(
                     )
         # Store the resolved canonical dependencies on the IR object.
         obj.depends_on = sorted(dependencies)
+        found = {d: resolver.notes[d] for d in dependencies if d in resolver.notes}
+        found |= {d: ("synonym", synonyms[d]) for d in dependencies if d in synonyms and d not in found}
+        if found:
+            notes[obj.object_id] = found
+    return notes
 
 
 ORACLE_FEATURE_PATTERNS = {
@@ -1111,6 +1210,10 @@ class ParseResult:
     declared_names: dict[str, str] = field(default_factory=dict)
     #: schema as in object ids -> as declared (HR for unquoted hr; "Hr" -> Hr). Several per upload.
     declared_schemas: dict[str, str] = field(default_factory=dict)
+    #: object_id -> {unresolved id: (why, as written)}: references an id cannot describe, so readiness says
+    #: what they really are. why = "quoted_schema" ("Legacy".t, F1), "schema_or_package" (a name that is
+    #: both), or "synonym" (a CREATE SYNONYM of the upload, which is not followed).
+    reference_notes: dict[str, dict[str, tuple[str, str]]] = field(default_factory=dict)
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
@@ -1338,13 +1441,15 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         for obj in objects
     )
 
-    resolve_object_dependencies(objects, declared_names, declared_schemas)
+    synonyms = _declared_synonyms(sources, {DEFAULT_SCHEMA, *declared_schemas})
+    reference_notes = resolve_object_dependencies(objects, declared_names, declared_schemas, synonyms)
 
     return ParseResult(
         objects=sorted(objects, key=lambda obj: (obj.type.value, obj.object_id)),
         locations=locations,
         declared_names=declared_names,
         declared_schemas=declared_schemas,
+        reference_notes=reference_notes,
     )
 
 

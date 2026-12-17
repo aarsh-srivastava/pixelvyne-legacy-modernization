@@ -169,17 +169,27 @@ def _fold_quoted(ident: exp.Identifier) -> None:
 
 
 def _schema_of(ident: exp.Expression) -> str | None:
-    """The canonical Oracle schema an identifier names (as object ids write it), or None."""
+    """The canonical Oracle schema an identifier names (as object ids write it), or None.
+
+    A quoted, case-sensitive name ("Legacy") comes back quoted, as written: it is never a map key, so it
+    is never mapped to the target of its upper-case look-alike LEGACY (F1, 17 Dec)."""
     from app.contracts.object_ids import normalize_identifier
 
+    if not isinstance(ident, exp.Identifier):
+        return None
+    if ident.quoted and ident.this != ident.this.upper():
+        return '"' + ident.this.replace('"', '""') + '"'
     try:
-        return normalize_identifier(ident.this if ident.quoted is False else f'"{ident.this}"') \
-            if isinstance(ident, exp.Identifier) else None
+        return normalize_identifier(ident.this if ident.quoted is False else f'"{ident.this}"')
     except ValueError:
         return None
 
 
 def _outside_map(what: str, written: str, schema: str) -> str:
+    if schema.startswith('"'):
+        return (f"{what} {written} is in Oracle schema {schema}: a quoted, case-sensitive name, which Oracle keeps "
+                f"apart from {schema[1:-1].replace(chr(34) * 2, chr(34)).upper()}. PixelVyne cannot tell the two "
+                "apart, so it maps neither to the other: review the object.")
     return (f"{what} {written} is in Oracle schema {schema}, which is not in the project's schema map: "
             "add the schema to the map, or review the object.")
 
@@ -244,8 +254,15 @@ def _map_schemas(tree: exp.Expression, schema_map: Mapping[str, str],
         while isinstance(head, exp.Dot):
             head = head.this
         schema = _schema_of(head)
+        if schema is not None and schema.startswith('"'):
+            problems.append(_outside_map("Call", dot.sql(dialect="oracle"), schema))
+            continue
         if schema is None or schema not in schema_map:
             continue                    # a package call, or an unknown prefix (reported as an unknown routine)
+        if dot.this is head and schema in packages:
+            problems.append(f"Call {dot.sql(dialect='oracle')}: {schema} is both a schema in the map and an uploaded "
+                            "package, and which one Oracle takes is not verified, so it is not guessed.")
+            continue
         if schema == upload_schema() and schema_map[schema] == UPLOAD_TARGET:
             if dot.this is head:        # schema.f(...)  ->  f(...)
                 dot.replace(call)

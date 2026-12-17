@@ -29,7 +29,8 @@ def test_the_default_is_the_upload_schema_to_public():
 
 
 def test_keys_are_normalised_like_object_ids_and_the_result_is_sorted():
-    got = validate_schema_map({"LEGACY": "public", '"Hr"': "hr_target", "Sales$1": "sales"})
+    # "HR" quoted in upper case is HR; a quoted mixed-case "Hr" is another schema and is refused (F1).
+    got = validate_schema_map({"LEGACY": "public", '"HR"': "hr_target", "Sales$1": "sales"})
     assert got == {"hr": "hr_target", "legacy": "public", "sales$1": "sales"}
     assert list(got) == sorted(got)
 
@@ -37,7 +38,8 @@ def test_keys_are_normalised_like_object_ids_and_the_result_is_sorted():
 @pytest.mark.parametrize("raw, problem", [
     (None, "must be an object"), ([], "must be an object"), ({}, "empty"),
     ({"legacy": "public", "LEGACY": "public"}, "are the same Oracle schema"),
-    ({"legacy": "public", '"Legacy"': "x"}, "are the same Oracle schema"),
+    ({"legacy": "public", '"LEGACY"': "x"}, "are the same Oracle schema"),
+    ({"legacy": "public", '"Legacy"': "x"}, "quoted, case-sensitive Oracle schema name"),
     ({"legacy": "public", "my schema": "x"}, "not an Oracle schema name PixelVyne can map"),
     ({"legacy": "public", "a.b": "x"}, "not an Oracle schema name"),
     ({"legacy": "public", 1: "x"}, "not an Oracle schema name"),
@@ -74,7 +76,8 @@ def test_too_many_entries_are_refused():
 
 def test_lookups_never_fall_back_to_public():
     schema_map = validate_schema_map({"legacy": "public", "hr": "hr_target"})
-    assert target_for(schema_map, "HR") == "hr_target" and target_for(schema_map, '"Legacy"') == "public"
+    assert target_for(schema_map, "HR") == "hr_target" and target_for(schema_map, '"HR"') == "hr_target"
+    assert target_for(schema_map, '"Legacy"') is None and target_for(schema_map, '"legacy"') is None    # F1
     assert target_for(schema_map, "finance") is None and target_for(schema_map, "bad name") is None
 
 

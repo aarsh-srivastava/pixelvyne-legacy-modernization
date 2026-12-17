@@ -41,7 +41,7 @@ def problems(text: str, schema_map=MAP) -> list[str]:
     ("SELECT hr.emp_seq.NEXTVAL FROM dual", "SELECT NEXTVAL('hr_target.emp_seq')"),
     ("SELECT HR.EMP_SEQ.CURRVAL FROM dual", "SELECT CURRVAL('hr_target.emp_seq')"),
     ('SELECT "LEGACY"."EMP_SEQ".NEXTVAL FROM dual', "SELECT NEXTVAL('public.emp_seq')"),
-    ('SELECT "Legacy"."EmpSeq".NEXTVAL FROM dual', "SELECT NEXTVAL('public.\"EmpSeq\"')"),
+    ('SELECT LEGACY."EmpSeq".NEXTVAL FROM dual', "SELECT NEXTVAL('public.\"EmpSeq\"')"),
     ('SELECT legacy."Emp""Seq".NEXTVAL FROM dual', "SELECT NEXTVAL('public.\"Emp\"\"Seq\"')"),
     ("SELECT emp_seq.NEXTVAL FROM dual", "SELECT NEXTVAL('emp_seq')"),        # unqualified: unchanged
 ])

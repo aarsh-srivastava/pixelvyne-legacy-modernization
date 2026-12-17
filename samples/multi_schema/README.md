@@ -17,4 +17,6 @@ The demonstration upload for schema-aware migration. Schema map: `LEGACY → pub
 Three tables are called `employees` (LEGACY, HR, FINANCE). They stay separate everywhere.
 
 `backend/tests/test_multi_schema_pipeline.py` runs this upload through the whole pipeline on
-PostgreSQL. Only Oracle's answers are written by hand: no live Oracle runs are authorised.
+PostgreSQL. Oracle's answers there are written by hand from the seed rows, because no live Oracle runs
+are authorised: "tests pass" above means PostgreSQL matched those hand-written answers. It is not
+evidence that Oracle returns them, and not a claim of Oracle-to-PostgreSQL parity.

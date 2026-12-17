@@ -57,6 +57,7 @@ class ParsedSources:
     locations: Mapping[str, Any] = field(default_factory=dict)
     declared_names: Mapping[str, str] = field(default_factory=dict)
     declared_schemas: Mapping[str, str] = field(default_factory=dict)
+    reference_notes: Mapping[str, Mapping[str, tuple[str, str]]] = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

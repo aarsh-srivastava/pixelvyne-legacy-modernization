@@ -95,7 +95,7 @@ def _anchor(text: str, *, parts_with_schema: int) -> tuple[str, str]:
     an unmapped schema."""
     from app.migration.sql_translator import POSTGRES_RESERVED, _ORACLE_CANONICAL, _PG_PLAIN
     from app.schema.active import active_schema_map
-    from app.schema.schema_map import target_for
+    from app.schema.schema_map import quoted_lookalike, target_for
 
     parts = [p.strip() for p in re.findall(r'"(?:[^"]|"")*"|[^.]+', text.strip())]
     written = []
@@ -110,6 +110,10 @@ def _anchor(text: str, *, parts_with_schema: int) -> tuple[str, str]:
     oracle_key = ".".join(w.strip('"').lower() for w in written)
     if len(parts) == parts_with_schema:
         target = target_for(active_schema_map(), parts[0])
+        if target is None and quoted_lookalike(parts[0]):
+            raise ValueError(f"{text.strip()} is in Oracle schema {parts[0]}: a quoted, case-sensitive name, which "
+                             f"Oracle keeps apart from {parts[0].strip(chr(34)).upper()}; PixelVyne cannot tell the "
+                             "two apart, so it maps neither to the other")
         if target is None:
             raise ValueError(f"{text.strip()} is in Oracle schema {written[0].strip(chr(34))}, which is not in the "
                              "project's schema map")
@@ -1119,7 +1123,9 @@ def build_contexts(objects: Iterable) -> dict[str, ConversionContext]:
     )
     # Functions without parameters, which Oracle code may call without brackets; a column name shadows one
     # in SQL (Oracle resolves the column first), so those are left as written.
-    column_names = {key.rsplit(".", 1)[-1] for key in column_types}
+    from app.parsers.oracle_parser import uploaded_column_names
+
+    column_names = {key.rsplit(".", 1)[-1] for key in column_types} | uploaded_column_names(objs)
     bare = frozenset(
         (f"{o.package.lower()}.{o.name.lower()}" if o.package else o.name.lower())
         for o in own_schema if o.type == ObjectType.FUNCTION and not o.params and o.name.lower() not in column_names
