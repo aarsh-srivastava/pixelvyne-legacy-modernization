@@ -223,6 +223,9 @@ class OracleTable:
     primary_key: list[str] = field(default_factory=list)
     unique: set[tuple[str, ...]] = field(default_factory=set)
     foreign_keys: set[OracleForeignKey] = field(default_factory=set)
+    #: declared with a quoted, case-sensitive name ("Emp"): its key folds case, so the test harness
+    #: never samples, seeds or watches it (oracle_tables leaves it out)
+    quoted_case: bool = False
 
 
 @dataclass(frozen=True)
@@ -260,7 +263,8 @@ def oracle_tables(sources: Iterable[str]) -> dict[str, OracleTable]:
     """{table key: its definition} from the Oracle CREATE TABLE statements of the sources: ``employees``
     for the upload schema's table, ``hr.employees`` for another schema's (multi-schema uploads), so two
     tables of one name never merge or pass for each other. ``oracle_tables_by_schema`` keys by pairs."""
-    return {_key(schema, name): table for (schema, name), table in oracle_tables_by_schema(sources).items()}
+    return {_key(schema, name): table for (schema, name), table in oracle_tables_by_schema(sources).items()
+            if not table.quoted_case}     # "Emp" would be read as EMP / emp: never sampled, seeded or watched
 
 
 def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], OracleTable]:
@@ -280,7 +284,9 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
                 continue
             owner = stmt.this.this.args.get("db")
             key = (owner.name.lower() if owner is not None else upload, stmt.this.this.name.lower())
-            table = tables.setdefault(key, OracleTable(key[1]))
+            ident = stmt.this.this.this
+            quoted_case = bool(getattr(ident, "quoted", False)) and ident.name != ident.name.upper()
+            table = tables.setdefault(key, OracleTable(key[1], quoted_case=quoted_case))
             for item in stmt.this.expressions:
                 if isinstance(item, exp.ColumnDef) and item.args.get("kind") is not None:
                     name, not_null, default = item.name.lower(), False, None

@@ -235,6 +235,23 @@ def _outside_schema_map(object_ids: list[str]) -> frozenset[str]:
     return frozenset(i for i in object_ids if parse_object_id(i).schema not in schema_map)
 
 
+def _not_supported_names(result: SchemaMigrationResult, objects) -> tuple[SchemaMigrationResult, frozenset[str]]:
+    """The result with every table or sequence declared with a quoted, case-sensitive name made
+    ``missing`` with the reason, and their ids. Its target check (and its plan) go by the folded name, so a
+    ``present`` there could be another table; never trusted."""
+    from app.migration.features import quoted_case_names, quoted_name_reason
+
+    quoted = quoted_case_names(objects)
+    if not any(o.object_id in quoted for o in result.objects):
+        return result, frozenset()
+    status = "missing" if result.mode == "prepared" else "failed"
+    objects_out = [o if o.object_id not in quoted else SchemaObjectOutcome(
+        object_id=o.object_id, status=status, reason=quoted_name_reason(o.object_id, quoted[o.object_id], own=True))
+        for o in result.objects]
+    return (result.model_copy(update={"objects": objects_out}),
+            frozenset(o.object_id for o in result.objects if o.object_id in quoted))
+
+
 def _selected(obj, wanted: set[str] | None) -> bool:
     if wanted is None:
         return True
@@ -302,6 +319,10 @@ class PipelineEngine:
         # A table or sequence of a schema the map leaves out is not expected in the target: it needs a
         # person (its own outcome says why) and blocks what uses it, but never stops the rest of the run.
         unmapped = _outside_schema_map([*expected["table"], *expected["sequence"]])
+        # The same for one declared with a quoted, case-sensitive name ("Emp"): a lookup by its folded
+        # name could find another table, so whatever the migrator said, it is not checked (17 Dec).
+        schema_result, quoted = _not_supported_names(schema_result, objects)
+        unmapped = unmapped | quoted
         problems = gaps + self._not_ready(schema_result, options, env, unmapped)
 
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}

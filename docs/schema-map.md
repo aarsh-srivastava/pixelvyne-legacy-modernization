@@ -144,6 +144,38 @@ are written by hand there (no live Oracle runs are authorised).
 * **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is
   not guessed; the parser keeps it unresolved and readiness asks a person, and the translator refuses it.
 
+## Quoted, case-sensitive object names (17 Dec validation)
+
+A table, view or sequence declared with a quoted name that is not all upper case (`CREATE TABLE "Emp"`) is a
+different object to Oracle from `EMP`, but object ids, test keys, the prepared-target check and the M3a plan
+all fold names to lower case. Traced end to end, that could make the test harness sample, seed and watch
+`EMP` / `emp` instead of `"Emp"`, so a routine writing `"Emp"` could pass with its writes never compared.
+Until such names are supported:
+
+* readiness gives the object a REVIEW finding (`QUOTED_NAME`), and every routine or view using it goes to
+  REVIEW with the reason;
+* a run marks it `missing` whatever the target check found (a `present` by its folded name could be another
+  table) and blocks what uses it, without stopping the rest of the run;
+* the harness never samples, seeds or watches it, and `record_generic.py` does not record the routines that
+  use it (it prints which, and why);
+* a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
+  with "the upload declares "Emp"", never "in no uploaded file".
+
+A quoted upper-case name (`"EMP"`, `"DEPT"`) is `EMP` to Oracle and is handled as before. #32's translation
+of quoted sequence names (`NEXTVAL('public."EmpSeq"')`) is unchanged, but a routine using an uploaded
+`"EmpSeq"` now goes to review, because the target check could not verify that sequence.
+
+**Invoker rights in a single-schema project.** A routine or package member with `AUTHID CURRENT_USER` is
+converted, but needs a person's sign-off (`passed_needs_review`): it was tested with the owner as the caller,
+and a caller from another schema would resolve its names differently in Oracle. With several schemas in play
+it goes to review before conversion (D3).
+
+**The command-line scripts.** `migrate.py` and `record_generic.py` take `--schema-map FILE`; a map that fails
+validation stops them before they read the target environment or connect to either database. Without it they
+use the default map, as before. `run_repair.py`, `run_validation.py` and `run_edge_cases.py` run the fixed
+single-schema sample: they refuse `--schema-map` (an argument error, before any connection) rather than ignore
+it, and watch the sample's tables by key, which for one schema are the table names they used before.
+
 ## What the tests prove, and what they do not
 
 The LEGACY / HR / FINANCE scenario checks every PixelVyne stage against PostgreSQL, with Oracle's answers
@@ -159,7 +191,7 @@ Not yet:
 * The upload schema must map to `public` until the restricted deployment role exists (an interim rule,
   not a lasting assumption: part 2 lifts it).
 * Creating the plan in a target with the restricted role (M3a part 2) is the next part.
-* Quoted mixed-case **table** names in column types and test keys fold like unquoted ones (schemas do not).
+* Quoted mixed-case table, view and sequence names (`"Emp"`, `"EmpSeq"`) are not supported (see below).
 * Real runs need Oracle, which is not authorised here; generated cases for HR tables are untested on Oracle.
 
 ## API

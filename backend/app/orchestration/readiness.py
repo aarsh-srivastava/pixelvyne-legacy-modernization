@@ -44,12 +44,15 @@ from app.contracts import (
 )
 from app.migration.features import (
     OUTSIDE_SCHEMA_MAP,
+    QUOTED_NAME,
     UNKNOWN_CONSTRUCT,
     Handling,
     package_symbols,
     column_types,
     detect_features,
     known_names,
+    quoted_case_names,
+    quoted_name_reason,
     schema_map_findings,
     semantic_risks,
 )
@@ -89,7 +92,7 @@ def _map_note(path: str) -> str:
     return f"the schema map sends {schema} to {target}, but no uploaded file defines this object"
 
 
-def _noted(why: str, written: str, path: str) -> str:
+def _noted(why: str, written: str, detail: str, path: str) -> str:
     """The real problem with a reference whose unresolved id cannot say it (ParseResult.reference_notes)."""
     if why == "quoted_schema":       # F1, 17 Dec
         schema = written.split(".", 1)[0]
@@ -100,6 +103,9 @@ def _noted(why: str, written: str, path: str) -> str:
         head = written.split(".", 1)[0]
         return (f"refers to {written}: {head} is both an uploaded schema and a package here, and which one Oracle "
                 "takes is not verified, so PixelVyne does not guess")
+    if why == "other_spelling":
+        return (f"refers to {written}, but the upload declares {detail}: to Oracle a quoted, case-sensitive name and "
+                "an unquoted one are different objects, so PixelVyne does not link them")
     return (f"refers to {path}, which the upload defines as a synonym for {written}: synonyms are not supported, "
             "so PixelVyne does not follow it to its target")
 
@@ -109,8 +115,10 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     packages = package_symbols(objects)
     names = known_names(objects)
     columns = column_types(objects)
+    unsupported = quoted_case_names(objects)
     return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names,
-                                         columns=columns, references=[o.object_id, *o.depends_on])
+                                         columns=columns, references=[o.object_id, *o.depends_on],
+                                         unsupported=unsupported)
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
@@ -121,7 +129,7 @@ def build_readiness(
     references: Mapping[str, ObjectReferences],
     locations: Mapping[str, object] | None = None,
     *,
-    reference_notes: Mapping[str, Mapping[str, tuple[str, str]]] | None = None,
+    reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -155,12 +163,18 @@ def build_readiness(
             findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
                                      hit.text if hit else None, detail, [root, *downstream[root]]))
 
-    # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3).
+    # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3);
+    # and those declared with a quoted, case-sensitive name, which nothing downstream can check safely.
+    quoted = quoted_case_names(objects)
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
             for detail in schema_map_findings([obj.object_id]):
                 findings.append(_finding(FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None,
                                          f"{OUTSIDE_SCHEMA_MAP}: {detail}"))
+            if obj.object_id in quoted:
+                findings.append(_finding(FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None,
+                                         f"{QUOTED_NAME}: "
+                                         + quoted_name_reason(obj.object_id, quoted[obj.object_id], own=True)))
 
     # Constructs, from the same feature report the converter routes by.
     for object_id, report in feature_reports(objects).items():

@@ -37,6 +37,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
+from app.migration.features import quoted_case_names  # noqa: E402
 from app.orchestration.stages import _tables as watched_tables  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
 from app.schema.active import schema_map_in_use  # noqa: E402
@@ -162,7 +163,16 @@ def _record(args) -> int:
         data = generic.sample_data(ora.cursor(), generic.sample_columns(objects),
                                    templates=generic.templates_for(objects))
         ora.rollback()
-        generated = generic.generate(objects, columns, data, seed=args.seed, per_object=args.per_object)
+        # A routine using a table declared with a quoted, case-sensitive name ("Emp") is not recorded: the
+        # harness cannot watch or seed that table safely, so its answers would be incomplete (17 Dec).
+        quoted = quoted_case_names(objects)
+        skipped = {o.object_id: next(d for d in o.depends_on if d in quoted) for o in objects
+                   if o.object_id not in quoted and any(d in quoted for d in o.depends_on)}
+        for object_id, table in sorted(skipped.items()):
+            print(f"  Not recorded: {object_id} uses {table}, declared as {quoted[table]} (quoted, case-sensitive "
+                  "names are not supported yet).")
+        generated = generic.generate([o for o in objects if o.object_id not in skipped], columns, data,
+                                     seed=args.seed, per_object=args.per_object)
         cases = generic.all_cases(generated)
         version = ora.version
 

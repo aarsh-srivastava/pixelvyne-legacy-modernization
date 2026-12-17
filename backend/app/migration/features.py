@@ -501,6 +501,7 @@ def detect_features(
     names: Iterable[str] | None = None,
     columns: Mapping[str, str] | None = None,
     references: Iterable[str] | None = None,
+    unsupported: Mapping[str, str] | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -564,6 +565,10 @@ def detect_features(
         references = list(references)
         for detail in schema_map_findings(references):
             report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
+        for i, object_id in enumerate(references):
+            declared = (unsupported or {}).get(object_id)
+            if declared is not None:
+                report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(object_id, declared, own=i == 0))
         own_package = packages.get(package.lower()) if package else None
         invoker = _INVOKER_RIGHTS.search(masked) or (own_package is not None and own_package.invoker_rights)
         if invoker and _several_schemas(references):
@@ -579,6 +584,38 @@ def detect_features(
 
 OUTSIDE_SCHEMA_MAP = "OUTSIDE_SCHEMA_MAP"
 INVOKER_RIGHTS = "INVOKER_RIGHTS"
+QUOTED_NAME = "QUOTED_NAME"
+_QUOTED_HEAD = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
+    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(?:\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+
+
+def quoted_case_names(objects: Iterable) -> dict[str, str]:
+    """{object_id: its name as declared} for each table, view or sequence declared with a quoted,
+    case-sensitive name ("Emp", "emp"): to Oracle not EMP. Object ids, test keys, target checks and the
+    M3a plan fold names to lower case, so such an object cannot be checked or tested safely: it and
+    everything that uses it go to review (17 Dec validation of #53). A quoted upper-case name ("EMP") is
+    EMP, and fine."""
+    found: dict[str, str] = {}
+    for obj in objects:
+        if getattr(obj.type, "value", obj.type) not in ("table", "view", "sequence"):
+            continue
+        try:
+            head = _QUOTED_HEAD.match(mask_oracle(obj.source_code))
+        except ValueError:
+            continue
+        if head:
+            inner = head.group(1)[1:-1].replace('""', '"')
+            if inner != inner.upper():
+                found[obj.object_id] = head.group(1)
+    return found
+
+
+def quoted_name_reason(object_id: str, declared: str, *, own: bool) -> str:
+    what = "it is" if own else f"it uses {object_id.split(':', 1)[1]}, which is"
+    return (f"{what} declared as {declared}, a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
+            "and test data fold names to lower case, so it cannot check or test this safely: quoted mixed-case "
+            "names are not supported yet")
 _INVOKER_RIGHTS = re.compile(r"\bAUTHID\s+CURRENT_USER\b", re.I)
 
 

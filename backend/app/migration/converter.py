@@ -96,6 +96,7 @@ from app.migration.features import (
     column_types,
     detect_features,
     known_names,
+    quoted_case_names,
     semantic_risks,
 )
 from app.migration.llm_fallback import (
@@ -156,6 +157,7 @@ class OracleToPostgresConverter:
         self.objects = {o.object_id: o for o in objects}
         self._contexts = build_contexts(objects)
         self._packages = package_symbols(objects)
+        self._quoted = quoted_case_names(objects)
         self._names = known_names(objects)
         self._columns = column_types(objects)
 
@@ -201,7 +203,8 @@ class OracleToPostgresConverter:
 
         report = detect_features(obj.source_code, package=obj.package, packages=self._packages,
                                  names=self._names, columns=self._columns,
-                                 references=[obj.object_id, *obj.depends_on])
+                                 references=[obj.object_id, *obj.depends_on],
+                                 unsupported=self._quoted)
         if report.handling is Handling.REVIEW:
             return self._result(obj, version, error=report.review_reason(), needs_review=True,
                                 failure="review_required")

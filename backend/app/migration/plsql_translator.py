@@ -58,6 +58,8 @@ class ConversionContext:
     constants: Mapping[str, str] = field(default_factory=dict)  # name -> literal, inlined (R13)
     #: functions without parameters, callable without brackets in Oracle (f, pkg.f): written as f()
     bare_functions: frozenset[str] = frozenset()
+    #: a member of an AUTHID CURRENT_USER package: it needs the same sign-off as such a routine
+    invoker_rights: bool = False
 
 
 @dataclass
@@ -912,7 +914,10 @@ def _routine(tr: _Translator, kind: str, name: str) -> PlsqlResult:
         if option == "PIPELINED":
             raise _Unsupported("pipelined functions have no rule yet")
         if option == "AUTHID":
-            tr.warnings.append("AUTHID ignored: converted routines run with the caller's rights")
+            if tr.word() == "CURRENT_USER":
+                tr.review.append(INVOKER_RIGHTS_REVIEW)
+            else:
+                tr.warnings.append("AUTHID ignored: converted routines run with the caller's rights")
     tr.expect_word("IS", "AS")
     decls = tr.declarations()
 
@@ -1076,6 +1081,14 @@ def _trigger(tr: _Translator, name: str) -> PlsqlResult:
     )
 
 
+#: Why an invoker-rights routine is converted only with a person's sign-off, in a single-schema project
+#: (with several schemas it goes to review before conversion: features.INVOKER_RIGHTS, decision D3).
+INVOKER_RIGHTS_REVIEW = (
+    "AUTHID CURRENT_USER: Oracle resolves this routine's unqualified names in the schema of whoever calls it. "
+    "It was converted and tested with the owner as the caller; a caller from another schema would resolve "
+    "names differently in Oracle, which PixelVyne does not model. Sign off before it is used that way")
+
+
 def translate_plsql(source: str, *, kind: str, name: str, context: ConversionContext | None = None) -> PlsqlResult:
     """Translate one Oracle function, procedure or trigger. ``name`` is its IR name (lower case)."""
     ctx = context or ConversionContext()
@@ -1085,6 +1098,8 @@ def translate_plsql(source: str, *, kind: str, name: str, context: ConversionCon
         tr = _Translator(source, ctx, trigger=kind == "trigger")
         if not tr.toks:
             raise _Unsupported("empty source")
+        if ctx.invoker_rights:
+            tr.review.append(INVOKER_RIGHTS_REVIEW)
         return _trigger(tr, name.lower()) if kind == "trigger" else _routine(tr, kind, name.lower())
     except _Unsupported as exc:
         return PlsqlResult("", None, unsupported=[str(exc)])
@@ -1154,5 +1169,6 @@ def build_contexts(objects: Iterable) -> dict[str, ConversionContext]:
             function_renames=renames,
             constants=constants,
             bare_functions=own_bare,
+            invoker_rights=bool(own and own in packages and packages[own].invoker_rights),
         )
     return contexts

@@ -482,3 +482,198 @@ def test_harness_ordering_and_link_helpers_never_fold_a_quoted_lookalike():
                    source_code="x")
     assert _written(obj, '"Hr".emp') == ('"Hr"', "emp") and _written(obj, "HR.emp") == ("hr", "emp")
     assert _place('"Hr".emp', "legacy") == ('"Hr"', "emp") and _place("HR.EMP", "legacy") == ("hr", "emp")
+
+
+# ================================================================== quoted, case-sensitive table names (17 Dec)
+
+QUOTED_TABLE = {
+    "t.sql": 'CREATE TABLE "Emp" (emp_id NUMBER PRIMARY KEY, salary NUMBER);\n'
+             'CREATE TABLE "DEPT" (dept_id NUMBER PRIMARY KEY);\n'
+             'CREATE SEQUENCE "EmpSeq";\n',
+    "c.sql": """CREATE OR REPLACE FUNCTION pay(p_emp IN NUMBER) RETURN NUMBER AS v NUMBER;
+BEGIN SELECT salary INTO v FROM "Emp" WHERE emp_id = p_emp; RETURN v; END;
+/
+CREATE OR REPLACE PROCEDURE raise_all AS BEGIN UPDATE "Emp" SET salary = salary + 1; END;
+/
+CREATE OR REPLACE FUNCTION unquoted RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM emp; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION next_id RETURN NUMBER AS BEGIN RETURN "EmpSeq".NEXTVAL; END;
+/
+CREATE OR REPLACE FUNCTION depts RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM "DEPT"; RETURN v; END;
+/
+""",
+}
+
+
+def test_quoted_case_names_are_found_and_upper_case_quoted_names_are_not():
+    from app.migration.features import quoted_case_names
+
+    objects = parse_sources_detailed(QUOTED_TABLE).objects
+    assert quoted_case_names(objects) == {"table:legacy.emp": '"Emp"', "sequence:legacy.empseq": '"EmpSeq"'}
+
+
+def test_the_harness_never_samples_seeds_or_watches_a_quoted_case_table():
+    from app.migration.prepared_target import oracle_tables
+    from app.orchestration.stages import _tables
+    from app.validation.fixtures import allowed_columns
+    from app.validation.generic import columns_of, key_columns, sample_columns
+
+    objects = parse_sources_detailed(QUOTED_TABLE).objects
+    pay = next(o for o in objects if o.name == "pay")
+    assert list(oracle_tables([QUOTED_TABLE["t.sql"]])) == ["dept"]            # "DEPT" is DEPT: kept
+    assert "emp" not in columns_of(objects) and "emp" not in allowed_columns(objects)
+    assert key_columns(pay, columns_of(objects)) == {} and ("emp", "emp_id") not in sample_columns(objects)
+    with schema_map_in_use({"legacy": "public"}):
+        assert _tables(objects) == ["dept"]
+
+
+def test_users_of_a_quoted_case_table_or_sequence_go_to_review_with_the_reason():
+    analysis = analysed(QUOTED_TABLE, {"legacy": "public"})
+    routes = {k: v.value for k, v in analysis.routes.items()}
+    assert routes["function:legacy.pay"] == routes["procedure:legacy.raise_all"] == "review"
+    assert routes["function:legacy.next_id"] == "review" and routes["function:legacy.depts"] == "rules"
+    assert ("REVIEW_FEATURE", 'QUOTED_NAME: it is declared as "Emp", a quoted, case-sensitive name. PixelVyne\'s '
+            "target checks, schema plans and test data fold names to lower case, so it cannot check or test this "
+            "safely: quoted mixed-case names are not supported yet") in findings_for(analysis, "table:legacy.emp")
+    assert findings_for(analysis, "function:legacy.unquoted") == [(
+        "EXTERNAL_REFERENCE", 'requires a decision: refers to emp, but the upload declares "Emp": to Oracle a quoted, '
+        "case-sensitive name and an unquoted one are different objects, so PixelVyne does not link them")]
+
+
+def test_a_run_never_trusts_a_target_check_of_a_quoted_case_table():
+    from app.contracts import ConversionResult, ConversionTool
+    from tests.test_pipeline_engine import FakeStages, run, statuses
+
+    class RoutingStages(FakeStages):
+        def convert(self, obj, feedback=None, *, context=None, run_id=None):
+            from app.migration.features import quoted_case_names
+
+            report = detect_features(obj.source_code, references=[obj.object_id, *obj.depends_on],
+                                     unsupported=quoted_case_names(objects))
+            if report.handling is Handling.REVIEW:
+                return ConversionResult(object_id=obj.object_id, version=1, tool=ConversionTool.SQLGLOT,
+                                        target_code="", compiled_ok=False, compile_error=report.review_reason(),
+                                        needs_review=True, failure_code="review_required")
+            return super().convert(obj, feedback, context=context, run_id=run_id)
+
+    objects = parse_sources_detailed(QUOTED_TABLE).objects
+    stages = RoutingStages()
+    with schema_map_in_use({"legacy": "public"}):
+        result = run(QUOTED_TABLE, stages=stages)          # the fake migrator says every table is present
+    got = statuses(result)
+    assert result.status.value == "completed" and result.problems == []
+    assert got["table:legacy.emp"] == "needs_human" and got["sequence:legacy.empseq"] == "needs_human"
+    emp = next(o for o in result.schema_result.objects if o.object_id == "table:legacy.emp")
+    assert emp.status.value == "missing" and "quoted, case-sensitive" in emp.reason
+    assert got["table:legacy.dept"] == "passed" and got["function:legacy.depts"] == "passed"
+    for user in ("function:legacy.pay", "procedure:legacy.raise_all", "function:legacy.next_id"):
+        assert got[user] == "not_converted", (user, got[user])
+    assert {"function:legacy.pay", "procedure:legacy.raise_all"}.isdisjoint(stages.converted)
+
+
+def test_record_generic_skips_routines_using_a_quoted_case_table(monkeypatch, tmp_path, capsys):
+    folder = tmp_path / "quoted"
+    folder.mkdir()
+    for name, text in QUOTED_TABLE.items():
+        (folder / name).write_text(text, encoding="utf-8")
+    import oracledb
+
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+    m = _script("record_generic")
+    conn = _Conn()
+    monkeypatch.setattr(oracledb, "connect", lambda **_kw: conn)
+    seen = {}
+
+    def stop(objects, columns, data, **_kw):
+        seen["objects"] = {o.object_id for o in objects}
+        raise _Stop
+
+    monkeypatch.setattr(m.generic, "generate", stop)
+    with pytest.raises(_Stop):
+        m.main([str(folder), "-o", str(tmp_path / "out.json")])
+    assert {"function:legacy.pay", "procedure:legacy.raise_all", "function:legacy.next_id"}.isdisjoint(seen["objects"])
+    assert "function:legacy.depts" in seen["objects"]
+    out = capsys.readouterr().out
+    assert 'Not recorded: function:legacy.pay uses table:legacy.emp, declared as "Emp"' in out
+    assert not any('"Emp"' in q or " EMP " in f" {q} " for q in conn.log)       # never read as EMP
+
+
+# ================================================================== the CLI scripts and --schema-map
+
+def _no_database(monkeypatch):
+    import oracledb
+    import psycopg
+
+    monkeypatch.setattr(oracledb, "connect", lambda *a, **k: pytest.fail("connected to Oracle"))
+    monkeypatch.setattr(psycopg, "connect", lambda *a, **k: pytest.fail("connected to PostgreSQL"))
+
+
+def test_migrate_uses_the_default_map_or_the_files_and_refuses_before_any_connection(monkeypatch, tmp_path, capsys):
+    from app.schema.active import active_schema_map
+
+    m = _script("migrate")
+    _no_database(monkeypatch)
+    monkeypatch.setattr(m, "environment", lambda *a, **k: pytest.fail("read the target environment"))
+    (tmp_path / "bad.json").write_text("[1]", encoding="utf-8")
+    assert m.main([str(MULTI), "--schema-map", str(tmp_path / "bad.json")]) == m.EXIT_NOT_RUN
+    assert "Nothing was run." in capsys.readouterr().out
+    seen = []
+    monkeypatch.setattr(m, "_migrate", lambda args, dialect: seen.append(active_schema_map()) or 0)
+    (tmp_path / "good.json").write_text(json.dumps(MAP), encoding="utf-8")
+    assert m.main([str(MULTI)]) == 0 and m.main([str(MULTI), "--schema-map", str(tmp_path / "good.json")]) == 0
+    assert seen == [{"legacy": "public"}, MAP]
+    assert active_schema_map() == {"legacy": "public"}                     # nothing left in force afterwards
+
+
+@pytest.mark.parametrize("script", ["run_repair", "run_edge_cases"])
+def test_sample_only_scripts_refuse_the_option_rather_than_ignore_it(script, monkeypatch, capsys):
+    m = _script(script)
+    _no_database(monkeypatch)
+    monkeypatch.setattr(sys, "argv", [f"{script}.py", "all", "--schema-map", "x.json"])
+    with pytest.raises(SystemExit) as stopped:
+        m.main() if script == "run_repair" else m.main(["all", "--schema-map", "x.json"])
+    assert stopped.value.code == 2 and "unrecognized arguments: --schema-map" in capsys.readouterr().err
+
+
+def test_run_validation_refuses_extra_arguments(monkeypatch, capsys):
+    m = _script("run_validation")
+    _no_database(monkeypatch)
+    monkeypatch.setattr(sys, "argv", ["run_validation.py", "all", "--schema-map", "x.json"])
+    assert m.main() == 2
+
+
+def test_the_sample_only_scripts_watch_the_samples_tables_by_key():
+    from app.orchestration.stages import _tables
+
+    sample = {p.name: p.read_text(encoding="utf-8") for p in sorted((ROOT / "samples" / "oracle").glob("*.sql"))}
+    objects = parse_sources_detailed(sample).objects
+    with schema_map_in_use({"legacy": "public"}):
+        keys = _tables(objects)
+    assert keys == sorted(o.name for o in objects if o.type.value == "table")   # single schema: keys = names
+
+
+# ================================================================== invoker rights, single schema
+
+def test_a_single_schema_invoker_rights_routine_is_converted_only_with_sign_off():
+    from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+    with schema_map_in_use({"legacy": "public"}):
+        result = translate_plsql(INVOKER.replace("FROM t", "FROM dual"), kind="function", name="inv")
+    assert result.unsupported == [] and result.review_reasons == [INVOKER_RIGHTS_REVIEW]
+    definer = translate_plsql(INVOKER.replace("CURRENT_USER", "DEFINER").replace("FROM t", "FROM dual"),
+                              kind="function", name="inv")
+    assert definer.review_reasons == [] and any("AUTHID ignored" in w for w in definer.warnings)
+
+
+def test_members_of_an_invoker_rights_package_need_the_same_sign_off():
+    from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+    parsed = parse_sources_detailed({"p.sql": (
+        "CREATE OR REPLACE PACKAGE pay AUTHID CURRENT_USER AS\n  FUNCTION f RETURN NUMBER;\nEND pay;\n/\n"
+        "CREATE OR REPLACE PACKAGE BODY pay AS\n  FUNCTION f RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n"
+        "  END f;\nEND pay;\n/\n")})
+    member = next(o for o in parsed.objects if o.object_id == "function:legacy.pay.f")
+    context = build_contexts(parsed.objects)[member.object_id]
+    assert context.invoker_rights
+    result = translate_plsql(member.source_code, kind="function", name="f", context=context)
+    assert INVOKER_RIGHTS_REVIEW in result.review_reasons

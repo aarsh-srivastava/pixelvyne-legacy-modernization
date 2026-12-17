@@ -630,9 +630,12 @@ class NameResolver:
         self.package_canonical: dict[tuple[str, str], str] = {}   # (schema, normalized package) -> canonical
         self.routines: dict[tuple[str, str | None, str], list[str]] = defaultdict(list)
         self.schemas: set[str] = {UPLOAD_SCHEMA}
-        #: unresolved id -> (why, the reference as written): "quoted_schema" for "Legacy".t (F1),
-        #: "schema_or_package" for a name that is both an uploaded schema and a package here.
-        self.notes: dict[str, tuple[str, str]] = {}
+        #: unresolved id -> (why, the reference as written, detail): "quoted_schema" for "Legacy".t (F1),
+        #: "schema_or_package" for a name that is both an uploaded schema and a package here,
+        #: "other_spelling" for emp when the upload declares "Emp" (detail: the declared spelling).
+        self.notes: dict[str, tuple[str, str, str]] = {}
+        #: (schema as in ids, name as in ids) -> the object's name as declared, quoted when it must be
+        self.spellings: dict[tuple[str, str], str] = {}
 
         def declared(obj: IRObject) -> str:
             return declared_names.get(obj.object_id) or obj.name.upper()
@@ -643,6 +646,11 @@ class NameResolver:
             if obj.type == ObjectType.PACKAGE:
                 self.packages[(schema, declared(obj))] = obj.object_id
                 self.package_canonical[(schema, obj.name)] = declared(obj)
+        for obj in objects:
+            name = declared(obj)
+            ref = parse_object_id(obj.object_id)
+            if obj.type in {ObjectType.TABLE, ObjectType.VIEW, ObjectType.SEQUENCE}:
+                self.spellings[(ref.schema, ref.name)] = name if name == name.upper() else f'"{name}"'
         for obj in objects:
             schema = self.schema_of(obj, declared_schemas)
             if obj.type in {ObjectType.TABLE, ObjectType.VIEW}:
@@ -681,10 +689,18 @@ class NameResolver:
 
     def _unresolved(self, parts: list[str], current: str | None = None) -> str:
         found = make_unresolved_id(_normalized(parts), default_schema=normalize_name(current or self.schema))
+        written = ".".join(p.strip() for p in parts)
         if len(parts) >= 2 and _quoted_lookalike(parts[0]):
             # "Legacy".t: an id folds it to legacy.t, the look-alike of an uploaded schema's table. Kept
             # beside the id, so readiness names the real problem instead of "in no uploaded file" (F1).
-            self.notes[found] = ("quoted_schema", ".".join(p.strip() for p in parts))
+            self.notes[found] = ("quoted_schema", written, "")
+        elif len(parts) <= 2:
+            # emp where the upload declares "Emp" (or "Emp" where it declares EMP): one id, two objects to
+            # Oracle. Say which spelling the upload has instead of "in no uploaded file".
+            schema = normalize_name(parts[0]) if len(parts) == 2 else normalize_name(current or self.schema)
+            declared = self.spellings.get((schema, normalize_name(parts[-1])))
+            if declared is not None:
+                self.notes[found] = ("other_spelling", written, declared)
         return found
 
     def table(self, reference: str, current: str | None = None) -> str:
@@ -725,7 +741,7 @@ class NameResolver:
             # HR.f where HR is both an uploaded schema and a package of this schema: which one Oracle
             # takes is not verified here, so neither is guessed (kept unresolved, readiness asks a person).
             found = make_unresolved_id(_normalized(parts[:3]), default_schema=normalize_name(current))
-            self.notes[found] = ("schema_or_package", ".".join(p.strip() for p in parts))
+            self.notes[found] = ("schema_or_package", ".".join(p.strip() for p in parts), "")
             return found
         if len(canonical) >= 2 and canonical[0] in self.schemas:
             schema, rest = canonical[0], canonical[1:]
@@ -909,7 +925,7 @@ def resolve_object_dependencies(
     declared_names: dict[str, str] | None = None,
     declared_schemas: dict[str, str] | None = None,
     synonyms: dict[str, str] | None = None,
-) -> dict[str, dict[str, tuple[str, str]]]:
+) -> dict[str, dict[str, tuple[str, str, str]]]:
     """Resolve extracted SQL references to canonical object IDs.
 
     Mutates each IRObject.depends_on after all objects have been discovered.
@@ -921,7 +937,7 @@ def resolve_object_dependencies(
     """
 
     resolver = NameResolver(objects, declared_names, declared_schemas)
-    notes: dict[str, dict[str, tuple[str, str]]] = {}   # object_id -> {unresolved id: (why, as written)}
+    notes: dict[str, dict[str, tuple[str, str, str]]] = {}   # object_id -> {unresolved id: (why, as written, detail)}
     synonyms = synonyms or {}
     # Functions without parameters, which Oracle code may call without brackets; one whose name is also
     # a column of an uploaded table is left out (in SQL the column wins), as the translator does.
@@ -1016,7 +1032,7 @@ def resolve_object_dependencies(
         # Store the resolved canonical dependencies on the IR object.
         obj.depends_on = sorted(dependencies)
         found = {d: resolver.notes[d] for d in dependencies if d in resolver.notes}
-        found |= {d: ("synonym", synonyms[d]) for d in dependencies if d in synonyms and d not in found}
+        found |= {d: ("synonym", synonyms[d], "") for d in dependencies if d in synonyms and d not in found}
         if found:
             notes[obj.object_id] = found
     return notes
@@ -1210,10 +1226,11 @@ class ParseResult:
     declared_names: dict[str, str] = field(default_factory=dict)
     #: schema as in object ids -> as declared (HR for unquoted hr; "Hr" -> Hr). Several per upload.
     declared_schemas: dict[str, str] = field(default_factory=dict)
-    #: object_id -> {unresolved id: (why, as written)}: references an id cannot describe, so readiness says
-    #: what they really are. why = "quoted_schema" ("Legacy".t, F1), "schema_or_package" (a name that is
-    #: both), or "synonym" (a CREATE SYNONYM of the upload, which is not followed).
-    reference_notes: dict[str, dict[str, tuple[str, str]]] = field(default_factory=dict)
+    #: object_id -> {unresolved id: (why, as written, detail)}: references an id cannot describe, so readiness
+    #: says what they really are. why = "quoted_schema" ("Legacy".t, F1), "schema_or_package" (a name that
+    #: is both), "synonym" (a CREATE SYNONYM of the upload, not followed; detail empty, written = its target),
+    #: or "other_spelling" (emp where the upload declares "Emp"; detail = the declared spelling).
+    reference_notes: dict[str, dict[str, tuple[str, str, str]]] = field(default_factory=dict)
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
