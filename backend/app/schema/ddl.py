@@ -265,7 +265,14 @@ def plan_schema(sources: Iterable[str], *, expected_tables: list[str], expected_
     oracle_seqs = oracle_sequences_by_schema(sources)
     texts = _table_texts(sources)
 
+    from app.migration.features import quoted_case_declarations, quoted_name_reason
+
+    quoted = quoted_case_declarations(sources)
+
     def unmapped(object_id: str) -> bool:
+        if object_id in quoted:          # "Emp" is not emp: never planned under its folded name (17 Dec)
+            plan.refused[object_id] = quoted_name_reason(object_id, quoted[object_id], own=True)
+            return True
         schema = parse_object_id(object_id).schema
         if schema in targets:
             return False

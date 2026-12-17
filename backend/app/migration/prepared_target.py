@@ -434,8 +434,18 @@ class PreparedTargetSchema:
                     found[(target, ref.name)] = object_id
             return found, unmapped
 
-        tables, unmapped = placed(expected_tables)
-        sequences, unmapped_sequences = placed(expected_sequences)
+        # A table or sequence declared with a quoted, case-sensitive name ("Emp"): looking for it by its
+        # folded name could find another table, and a missing one would stop the whole run. Neither: it is
+        # missing with the reason, without looking, and blocks only what uses it (17 Dec review).
+        from app.migration.features import quoted_case_names, quoted_name_reason
+        from app.parsers.oracle_parser import parse_sources
+
+        quoted = quoted_case_names(parse_sources({s.name: s.text for s in sources}))
+        not_checked = [SchemaObjectOutcome(object_id=i, status=SchemaObjectStatus.MISSING,
+                                           reason=quoted_name_reason(i, quoted[i], own=True))
+                       for i in [*expected_tables, *expected_sequences] if i in quoted]
+        tables, unmapped = placed([i for i in expected_tables if i not in quoted])
+        sequences, unmapped_sequences = placed([i for i in expected_sequences if i not in quoted])
         oracle = oracle_tables_by_schema(s.text for s in sources)
         oracle_seqs = oracle_sequences_by_schema(s.text for s in sources)
         with self._connect(env.deployer_url.get_secret_value()) as deployer, \
@@ -449,9 +459,11 @@ class PreparedTargetSchema:
                                     f"replace them: {', '.join(foreign)}: {RESET_HINT}")
                 table_outcomes = [self._table(deployer, place, object_id, oracle, tables)
                                   for place, object_id in tables.items()] + unmapped
+                table_outcomes += [o for o in not_checked if o.object_id in expected_tables]
                 sequence_outcomes = [self._sequence(deployer, place, object_id,
                                                     oracle_seqs.get((parse_object_id(object_id).schema, place[1])))
                                      for place, object_id in sequences.items()] + unmapped_sequences
+                sequence_outcomes += [o for o in not_checked if o.object_id in expected_sequences]
                 outcomes = (sorted(table_outcomes, key=lambda o: o.object_id)
                             + sorted(sequence_outcomes, key=lambda o: o.object_id))
             finally:

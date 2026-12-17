@@ -611,6 +611,37 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
     return found
 
 
+_QUOTED_ANYWHERE = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
+    r"(TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+
+
+def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
+    """{object_id: name as declared} for every table, view or sequence the texts CREATE with a quoted,
+    case-sensitive name, read from raw DDL (no parse needed), for code that has only the sources, such
+    as the M3a plan. Same rule as quoted_case_names."""
+    from app.contracts.object_ids import make_object_id, normalize_identifier
+    from app.schema.schema_map import upload_schema
+
+    found: dict[str, str] = {}
+    for text in texts:
+        try:
+            masked = mask_oracle(text)
+        except ValueError:
+            continue
+        for match in _QUOTED_ANYWHERE.finditer(masked):
+            declared = match.group(3)
+            inner = declared[1:-1].replace('""', '"')
+            if inner == inner.upper():
+                continue
+            try:
+                schema = normalize_identifier(match.group(2)) if match.group(2) else upload_schema()
+                found[make_object_id(match.group(1).lower(), normalize_identifier(declared), schema=schema)] = declared
+            except ValueError:
+                continue
+    return found
+
+
 def quoted_name_reason(object_id: str, declared: str, *, own: bool) -> str:
     what = "it is" if own else f"it uses {object_id.split(':', 1)[1]}, which is"
     return (f"{what} declared as {declared}, a quoted, case-sensitive name. PixelVyne's target checks, schema plans "

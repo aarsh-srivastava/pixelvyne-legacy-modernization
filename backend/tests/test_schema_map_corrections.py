@@ -677,3 +677,97 @@ def test_members_of_an_invoker_rights_package_need_the_same_sign_off():
     assert context.invoker_rights
     result = translate_plsql(member.source_code, kind="function", name="f", context=context)
     assert INVOKER_RIGHTS_REVIEW in result.review_reasons
+
+
+# ================================================================== final review (17 Dec): bypasses closed
+
+def test_the_m3a_plan_never_creates_a_quoted_case_table_under_its_folded_name():
+    from app.schema.ddl import plan_schema
+
+    ddl = ('CREATE TABLE "Emp" (emp_id NUMBER PRIMARY KEY);\nCREATE SEQUENCE "EmpSeq";\n'
+           'CREATE TABLE "DEPT" (id NUMBER PRIMARY KEY);\n'
+           'CREATE TABLE pay (id NUMBER PRIMARY KEY, emp_id NUMBER REFERENCES "Emp");\n')
+    plan = plan_schema([ddl], expected_tables=["table:legacy.emp", "table:legacy.dept", "table:legacy.pay"],
+                       expected_sequences=["sequence:legacy.empseq"], schema_map={"legacy": "public"})
+    assert [t.object_id for t in plan.tables] == ["table:legacy.dept"] and plan.sequences == []
+    assert 'declared as "Emp"' in plan.refused["table:legacy.emp"]
+    assert 'declared as "EmpSeq"' in plan.refused["sequence:legacy.empseq"]
+    assert plan.refused["table:legacy.pay"] == "references a table that is not created: table:legacy.emp"
+    assert not any(" public.emp " in f" {s} " or "public.empseq" in s for s in plan.statements)
+
+
+def test_a_human_fix_for_a_quoted_case_object_or_its_user_is_refused():
+    from types import SimpleNamespace
+
+    from app.contracts import MigrationOptions
+    from app.orchestration.human_fix import FixRefused, verify_fix
+    from app.orchestration.oracle_dialect import ORACLE
+
+    sources = [SourceFile.of(n, t) for n, t in QUOTED_TABLE.items()]
+    for object_id, words in (("function:legacy.pay", 'uses table:legacy.emp, declared as "Emp"'),
+                             ("table:legacy.emp", 'is table:legacy.emp, declared as "Emp"')):
+        run = SimpleNamespace(run_id="r", options=MigrationOptions(), sources=sources, objects=[],
+                              tickets=[SimpleNamespace(ticket_id="t1", object_id=object_id)])
+        with schema_map_in_use({"legacy": "public"}):
+            with pytest.raises(FixRefused, match=words):
+                verify_fix(run, "t1", "CREATE FUNCTION x() ...", sources=sources, env=None,
+                           engine=SimpleNamespace(dialect=ORACLE))
+
+
+def test_a_single_schema_invoker_rights_routine_leaves_the_converter_needing_review():
+    from tests.test_converter import FakeDeployer
+
+    from app.migration.converter import OracleToPostgresConverter
+    from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+    objects = parse_sources_detailed({"a.sql": INVOKER.replace("FROM t", "FROM dual") + "\n/\n"}).objects
+    with schema_map_in_use({"legacy": "public"}):
+        result = OracleToPostgresConverter(FakeDeployer(), objects).convert(objects[0])
+    assert result.needs_review and f"Needs review: {INVOKER_RIGHTS_REVIEW}" in result.warnings
+
+
+psycopg_for_target = pytest.importorskip("psycopg")
+
+
+def test_db_a_missing_quoted_case_table_never_stops_the_run_or_passes_by_its_folded_name():
+    import uuid
+
+    from app.migration.prepared_target import PreparedTargetSchema
+    from app.migration.target_roles import ensure_roles
+    from tests.target_pg import DEPLOYER_PASSWORD, RUNNER_PASSWORD, _admin_connect
+    from tests.test_prepared_target import environment
+
+    try:
+        server = _admin_connect()
+    except psycopg_for_target.OperationalError as exc:
+        pytest.skip(f"PostgreSQL for target tests not reachable ({type(exc).__name__})")
+    name = f"pv_q_{uuid.uuid4().hex[:8]}"
+    server.execute(f'CREATE DATABASE "{name}"')
+    try:
+        with _admin_connect(name) as admin:
+            admin.execute("CREATE TABLE public.dept (dept_id numeric PRIMARY KEY)")
+            admin.autocommit = False
+            ensure_roles(admin, deployer_password=DEPLOYER_PASSWORD, runner_password=RUNNER_PASSWORD)
+            admin.commit()
+        ddl = [SourceFile.of("t.sql", 'CREATE TABLE "Emp" (emp_id NUMBER PRIMARY KEY);\n'
+                                      "CREATE TABLE dept (dept_id NUMBER PRIMARY KEY);\n")]
+        with schema_map_in_use({"legacy": "public"}):
+            missing = PreparedTargetSchema().migrate(ddl, environment(name), expected_tables=[
+                "table:legacy.emp", "table:legacy.dept"], expected_sequences=[])
+            with _admin_connect(name) as admin:          # now a folded twin exists: still never "present"
+                admin.execute("CREATE TABLE public.emp (emp_id numeric PRIMARY KEY)")
+                admin.execute("GRANT SELECT, REFERENCES, TRIGGER ON public.emp TO pv_deployer")
+                admin.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON public.emp TO pv_runner")
+            twin = PreparedTargetSchema().migrate(ddl, environment(name), expected_tables=[
+                "table:legacy.emp", "table:legacy.dept"], expected_sequences=[])
+        for result in (missing, twin):
+            got = {o.object_id: o for o in result.objects}
+            assert result.problems == []
+            assert got["table:legacy.emp"].status.value == "missing"
+            assert 'declared as "Emp"' in got["table:legacy.emp"].reason
+            assert got["table:legacy.dept"].status.value == "present"
+    finally:
+        server.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                       "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
+        server.execute(f'DROP DATABASE IF EXISTS "{name}"')
+        server.close()

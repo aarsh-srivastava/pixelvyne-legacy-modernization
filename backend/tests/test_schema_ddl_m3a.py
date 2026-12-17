@@ -87,13 +87,19 @@ def test_a_type_without_a_rule_refuses_the_table_with_the_reason():
 
 @pytest.mark.parametrize("ddl, words", [
     ("CREATE TABLE orders (id NUMBER, \"order\" NUMBER);", "column order: the name is reserved"),
-    ("CREATE TABLE \"user\" (id NUMBER);", "table user: the name is reserved"),
+    ("CREATE TABLE \"USER\" (id NUMBER);", "table user: the name is reserved"),
     ("CREATE TABLE t (cost$ NUMBER);", "column cost$: not a plain lower-case name"),
 ])
 def test_reserved_or_unusual_names_are_refused_d6(ddl, words):
-    table = "table:legacy." + ("user" if '"user"' in ddl else ("orders" if "orders" in ddl else "t"))
+    table = "table:legacy." + ("user" if '"USER"' in ddl else ("orders" if "orders" in ddl else "t"))
     plan = _plan(ddl, [table])
     assert words in plan.refused[table]
+
+
+def test_a_quoted_lower_case_name_is_refused_as_case_sensitive_before_the_reserved_word_check():
+    # "user" (quoted, lower case) is not USER in Oracle: it is refused as a quoted name (17 Dec review)
+    plan = _plan('CREATE TABLE "user" (id NUMBER);', ["table:legacy.user"])
+    assert 'declared as "user", a quoted, case-sensitive name' in plan.refused["table:legacy.user"]
 
 
 def test_a_default_without_a_rule_refuses_and_known_ones_translate():

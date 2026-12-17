@@ -154,8 +154,13 @@ Until such names are supported:
 
 * readiness gives the object a REVIEW finding (`QUOTED_NAME`), and every routine or view using it goes to
   REVIEW with the reason;
-* a run marks it `missing` whatever the target check found (a `present` by its folded name could be another
-  table) and blocks what uses it, without stopping the rest of the run;
+* the prepared-target check does not look for it (its folded name could find another table) and does not
+  count it as a missing table of the target: it is `missing` with the reason, and blocks only what uses it;
+  a run also overrides any other migrator's answer for it the same way;
+* the M3a plan refuses it, and any table whose foreign key references it (the earlier name check looked only
+  at the folded id, so `"Emp"` would have been planned as `public.emp`);
+* a human fix for it, or for an object using it, is refused before any check, because the harness cannot
+  see it;
 * the harness never samples, seeds or watches it, and `record_generic.py` does not record the routines that
   use it (it prints which, and why);
 * a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
