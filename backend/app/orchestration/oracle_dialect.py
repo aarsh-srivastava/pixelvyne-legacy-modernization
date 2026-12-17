@@ -28,15 +28,16 @@ class OracleDialect:
     def parse(self, sources: Mapping[str, str]) -> ParsedSources:
         from app.parsers.oracle_parser import (
             DuplicateDefinitionError,
-            ForeignSchemaDefinitionError,
+            AmbiguousSchemaError,
             parse_sources_detailed,
         )
 
         try:
             parsed = parse_sources_detailed(dict(sources))
-        except (DuplicateDefinitionError, ForeignSchemaDefinitionError, ObjectIdCollisionError) as exc:
+        except (DuplicateDefinitionError, AmbiguousSchemaError, ObjectIdCollisionError) as exc:
             raise MigrationInputError(str(exc)) from exc
-        return ParsedSources(parsed.objects, parsed.locations, parsed.declared_names)
+        return ParsedSources(parsed.objects, parsed.locations, parsed.declared_names, parsed.declared_schemas,
+                             parsed.reference_notes)
 
     # 2 ------------------------------------------------------------------ detect
     def detect(self, parsed: ParsedSources, graph) -> Detection:
@@ -44,9 +45,11 @@ class OracleDialect:
         from app.orchestration.run_result import routes_for
         from app.parsers.references import references_by_line
 
-        references = references_by_line(parsed.objects, graph, parsed.locations, parsed.declared_names)
+        references = references_by_line(parsed.objects, graph, parsed.locations, parsed.declared_names,
+                                        parsed.declared_schemas)
         routes = routes_for(parsed.objects)
-        readiness = build_readiness(parsed.objects, routes, graph, references, parsed.locations)
+        readiness = build_readiness(parsed.objects, routes, graph, references, parsed.locations,
+                                    reference_notes=parsed.reference_notes)
         return Detection(routes=routes, references=references, readiness=readiness)
 
     # 3 ------------------------------------------------------------------ translate

@@ -128,6 +128,14 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     if obj is None:   # same files, but reading them again does not find the object (e.g. parser changed)
         raise FixRefused(f"the ticket's object {ticket.object_id} is not found when the run's sources are read "
                          "again, so the fix cannot be checked against it; start a new run")
+    from app.migration.features import quoted_case_names
+
+    quoted = quoted_case_names(objects)
+    unsafe = [i for i in (obj.object_id, *obj.depends_on) if i in quoted]
+    if unsafe:     # the harness cannot see "Emp" (it folds names), so a check would prove nothing (17 Dec)
+        raise FixRefused(f"{obj.object_id} {'is' if unsafe[0] == obj.object_id else 'uses'} {unsafe[0]}, declared as "
+                         f"{quoted[unsafe[0]]}: a quoted, case-sensitive name, which PixelVyne cannot test safely yet, "
+                         "so a fix for it cannot be verified")
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
     if fixed_object_cases is not None:   # the fix itself is judged by more than the run used (Option C);
         tests[obj.object_id] = fixed_object_cases(obj.object_id)   # objects re-tested keep the run's tests

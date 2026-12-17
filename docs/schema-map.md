@@ -1,0 +1,221 @@
+# Schema maps
+
+A project's **schema map** says which PostgreSQL schema each Oracle schema becomes. It is the first
+part of the schema-aware migration milestone; translation, routing and target planning build on it.
+
+## The map
+
+```json
+{"legacy": "public", "hr": "hr_target"}
+```
+
+* Kept with the project (`projects.schema_map`, with `projects.schema_map_version`). A new project
+  starts with the **upload schema to `public`**: `{"legacy": "public"}`, or the schema `ORACLE_USER`
+  names. The upload schema is the schema of every unqualified name in the uploaded files.
+* **Every run takes a snapshot** (`migration_runs.schema_map`) when it is created, and uses only that.
+  A map changed later never changes a run that is already queued, running or finished. Runs created
+  before schema maps existed have no snapshot (`null`) and used the upload schema to `public`.
+* An Oracle schema that is **not in the map is never given a default**: its objects go to REVIEW.
+
+## Rules (`app/schema/schema_map.py`)
+
+| Rule | Why |
+|---|---|
+| Oracle names are normalised as object ids are: lower case, quotes removed only where Oracle would fold them (`LEGACY` = `legacy` = `"LEGACY"`). A quoted, case-sensitive name (`"Legacy"`, `"legacy"`) is a different schema to Oracle; it can never be a map key, and nothing ever maps it to its upper-case look-alike (F1). Two spellings of one schema in a map are refused. | The map and every object id must agree, and object ids fold case, so a quoted look-alike is refused or sent to a person rather than mixed up with LEGACY. |
+| PostgreSQL names must pass `check_target_schema`: plain lower-case identifiers, not reserved, not `pg_*` or `information_schema`, at most 63 characters. | They are written unquoted into generated SQL. Nothing is quoted or escaped: an unsafe name is refused. |
+| Two Oracle schemas may not share a PostgreSQL schema. | Their objects could collide by name. |
+| The upload schema must be in the map and map to `public`. | The deployer and the test runner create and run every object in `public`; another target comes with restricted deployment (M3a part 2). |
+| At most 50 entries. | |
+
+Every problem is reported at once.
+
+## Translation and routing (part B)
+
+A run, and every fix check of it, is analysed, translated and routed with the run's snapshot
+(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run the default map applies).
+A snapshot that no longer validates (for example, `ORACLE_USER` changed since the run was queued)
+fails the run before anything runs: "The run's schema map cannot be used: ...".
+
+**What the rules write** (with `{"legacy": "public", "hr": "hr_target"}`):
+
+| Oracle | PostgreSQL |
+|---|---|
+| `legacy.emp_seq.NEXTVAL`, `HR.EMP_SEQ.CURRVAL` | `NEXTVAL('public.emp_seq')`, `CURRVAL('hr_target.emp_seq')` |
+| `LEGACY."EmpSeq".NEXTVAL`, `"LEGACY"."EmpSeq".NEXTVAL` | `NEXTVAL('public."EmpSeq"')`: the object's quoted case is kept (#32) |
+| `"Legacy".t`, `"Legacy".s.NEXTVAL`, `"Hr".x%TYPE` | not converted: `"Legacy"` is another schema to Oracle, never LEGACY (F1) |
+| `FROM hr.employees e JOIN legacy.depts d`, `INSERT INTO hr.employees`, `UPDATE`, `DELETE` | `hr_target.employees`, `public.depts` |
+| `"SALARY"`, `"USER"`, `"Mixed"` | `salary`, `"user"` (reserved), `"Mixed"`: Oracle's case rule |
+| `v hr.employees.salary%TYPE`, `p IN hr.employees.emp_id%TYPE`, `r legacy.audit_log%ROWTYPE` | `hr_target.employees.salary%TYPE`, ..., `public.audit_log%ROWTYPE` |
+| `legacy.calc(1)`, `legacy.payroll_pkg.net_pay(1)` | `calc(1)`, `payroll_pkg.net_pay(1)` (members live in the package's schema, D1) |
+
+The same mapping applies inside PL/SQL bodies (`SELECT ... INTO`, assignments, cursor `FOR` loops, DML),
+views, and CONNECT BY (R14). An unqualified name is left as written.
+
+**What is never converted:**
+
+| Case | Where it stops |
+|---|---|
+| A reference to a schema that is **not in the map** (`finance.ledger`), in SQL, PL/SQL or an anchored type | The translator reports it, so no rule writes it. An object that uses such an uploaded object, or lives in such a schema, goes to REVIEW (`OUTSIDE_SCHEMA_MAP`). Gemini never sees it. |
+| A reference to another schema that **no uploaded file defines** (mapped or not) | Readiness stops it, as before (`EXTERNAL_REFERENCE`). The message now says what the map does with that schema: "the schema map sends hr to hr_target, but no uploaded file defines this object", or "schema finance is not in the project's schema map, so nothing says where it goes in PostgreSQL". |
+| A routine, view or trigger **outside the upload schema**, or a call to one (`hr.calc()`) | REVIEW: only the upload schema's routines are deployed (`pv_deployer` works in `public`). |
+| An object Gemini would convert that uses objects in **another schema** | REVIEW: the approved Gemini prompt does not apply the map, so only the rules may convert it. |
+| A three-part name (`db.hr.employees`) | Reported (database link or catalog). |
+
+## Multi-schema uploads (part C)
+
+One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
+
+* **Ownership.** Every object keeps the schema its `CREATE` names (`CREATE TABLE hr.employees` is
+  `table:hr.employees`); an unqualified `CREATE` belongs to the upload schema, as before.
+* **Identity.** The same name in two schemas is two objects (`hr.employees`, `finance.employees`,
+  `legacy.employees`). The same object twice in one schema is still a duplicate. Two spellings that
+  fold to one schema (`HR` and `"Hr"`, or `"legacy"` next to the upload schema `LEGACY`), or a schema
+  name that cannot be an object id, refuse the upload ("Schemas PixelVyne cannot tell apart") rather
+  than mixing their objects up.
+* **Resolution.** As Oracle resolves stored code: an unqualified name in the object's own schema
+  (`employees` in an HR function is `hr.employees`); `schema.name` in that schema. A name is never
+  looked up in another schema by itself, and another schema's routine or package is never callable
+  by its bare name. A reference to an uploaded schema that matches no object is *missing* (a file is
+  probably missing: it stops the object); a reference to a schema not in the upload stays *external*.
+* **Column types** are kept per schema (`hr.employees.salary` and `finance.employees.salary` never
+  overwrite each other); an unqualified `table.column` means the upload schema's table.
+* **Readiness.** Tables and sequences of a schema the map leaves out get a REVIEW finding
+  (`OUTSIDE_SCHEMA_MAP`), as does every routine using them.
+* **Prepared target.** Each table and sequence is checked in the PostgreSQL schema its Oracle schema
+  maps to (`hr.employees` in `hr_target`), never in `public` by its name; one of an unmapped schema is
+  `missing` without looking ("Oracle schema finance is not in the project's schema map, so it has no
+  PostgreSQL schema to be checked in"). The pre-flight also requires each mapped schema to exist and
+  `pv_deployer` and `pv_runner` to have `USAGE` on it, plus the usual table and sequence rights
+  (`CREATE` only on `public`, where the routines are deployed).
+
+## Planning, testing and running across schemas (part C2)
+
+* **M3a planning** (`app/schema/ddl.py`) puts every table and sequence in the schema its Oracle schema
+  maps to (`hr.employees` → `hr_target.employees`). A foreign key across schemas is created when both
+  tables are planned (`public.employees.hr_emp_id → hr_target.employees`), and refused, with its table,
+  when the other side is unmapped or refused. `target_schema` moves only the upload schema's objects
+  (part 2 creates into an empty schema); two Oracle schemas may never share a target. The plan lists
+  its `target_schemas` and its foreign-key `references` (the dependency graph across schemas).
+* **The run** treats a table or sequence of an unmapped schema as *needs a person* and blocks what uses
+  it (G5), but no longer stops the whole run: the mapped schemas are converted and tested.
+* **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
+  another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
+  tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
+  routine reading HR tables gets HR's key columns, samples and fixture rows, and same-named tables never
+  share them. Tables of an unmapped schema are not watched (their users are not tested).
+* **Calls without brackets.** Oracle calls a function without parameters without brackets
+  (`RETURN fin_total + hr_total`). Such calls are now dependencies and are written `FIN_TOTAL()` in
+  PostgreSQL (which would read a bare name as a column). A parameter, variable, loop index, column or
+  alias of the same name hides the function, as in Oracle; a statement `log_run;` is always a call.
+
+The LEGACY / HR / FINANCE scenario (`samples/multi_schema/`) runs through the whole pipeline in
+`backend/tests/test_multi_schema_pipeline.py`: the M3a plan creates the target, the prepared-target
+check finds each table in its own schema, the converter and the restricted deployer put the LEGACY
+routines in `public` reading `hr_target`, and they pass their tests on PostgreSQL. Only Oracle's answers
+are written by hand there (no live Oracle runs are authorised).
+
+## Corrections and decisions (17 Dec review)
+
+* **F1 quoted schema identity.** `"Legacy"` (quoted, not all upper case) is never LEGACY: the map refuses
+  it as a key, the translator reports it, anchored types refuse it, and readiness stops an object using it
+  with the real reason ("a quoted, case-sensitive name, which Oracle keeps apart from LEGACY") instead of
+  "in no uploaded file". `"LEGACY"` is LEGACY, as in Oracle. A `CREATE` in such a schema refuses the upload
+  (part C).
+* **F2 views.** A view calls a parameterless function written without brackets (`SELECT cnt AS n`
+  becomes `CNT()`), as routines do. A column of an uploaded table **or view**, a column alias in the same
+  statement, or a local of the same name wins over the function, and the parser's dependencies follow
+  the same rules.
+* **F3 scripts.** `record_generic.py`, `run_repair.py`, `run_validation.py` and `run_edge_cases.py` watch and
+  sample tables by key (`employees`, `hr.employees`), mapped schemas only. A guard test fails if any script
+  or module lists tables by bare name again.
+* **D1** `--schema-map FILE` on `migrate.py` and `record_generic.py` (the scripts that take any folder): a
+  JSON object validated as `PUT /schema-map` validates it, in force for the whole run. Without it, the
+  default map (upload schema to `public`), as before. `run_repair.py`, `run_validation.py` and
+  `run_edge_cases.py` run the fixed single-schema sample, so they keep the default.
+* **D2** An upload with no object in the upload schema (`ORACLE_USER`) is not reinterpreted: each schema
+  keeps its name and needs its own map entry. Readiness adds one warning saying so.
+* **D3** A routine or package with `AUTHID CURRENT_USER` goes to review when several schemas are in play
+  (the map has more than one, or it uses another schema): Oracle resolves its names in the caller's
+  schema, which is not known. Single-schema projects are unchanged.
+* **D4** `GET /schema-map` returns the upload schema to viewers: it is metadata, not a credential.
+  Changing the map stays engineer-only.
+* **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
+  one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
+* **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is
+  not guessed; the parser keeps it unresolved and readiness asks a person, and the translator refuses it.
+
+## Quoted, case-sensitive object names (17 Dec validation)
+
+A table, view or sequence declared with a quoted name that is not all upper case (`CREATE TABLE "Emp"`) is a
+different object to Oracle from `EMP`, but object ids, test keys, the prepared-target check and the M3a plan
+all fold names to lower case. Traced end to end, that could make the test harness sample, seed and watch
+`EMP` / `emp` instead of `"Emp"`, so a routine writing `"Emp"` could pass with its writes never compared.
+Until such names are supported:
+
+* readiness gives the object a REVIEW finding (`QUOTED_NAME`), and every routine or view using it goes to
+  REVIEW with the reason;
+* the prepared-target check does not look for it (its folded name could find another table) and does not
+  count it as a missing table of the target: it is `missing` with the reason, and blocks only what uses it;
+  a run also overrides any other migrator's answer for it the same way;
+* the M3a plan refuses it, and any table whose foreign key references it (the earlier name check looked only
+  at the folded id, so `"Emp"` would have been planned as `public.emp`);
+* a human fix for it, or for an object using it, is refused before any check, because the harness cannot
+  see it;
+* the harness never samples, seeds or watches it, and `record_generic.py` does not record the routines that
+  use it (it prints which, and why);
+* a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
+  with "the upload declares "Emp"", never "in no uploaded file".
+
+A quoted upper-case name (`"EMP"`, `"DEPT"`) is `EMP` to Oracle and is handled as before. #32's translation
+of quoted sequence names (`NEXTVAL('public."EmpSeq"')`) is unchanged, but a routine using an uploaded
+`"EmpSeq"` now goes to review, because the target check could not verify that sequence.
+
+**Invoker rights in a single-schema project.** A routine or package member with `AUTHID CURRENT_USER` is
+converted, but needs a person's sign-off (`passed_needs_review`): it was tested with the owner as the caller,
+and a caller from another schema would resolve its names differently in Oracle. With several schemas in play
+it goes to review before conversion (D3).
+
+**The command-line scripts.** `migrate.py` and `record_generic.py` take `--schema-map FILE`; a map that fails
+validation stops them before they read the target environment or connect to either database. Without it they
+use the default map, as before. `run_repair.py`, `run_validation.py` and `run_edge_cases.py` run the fixed
+single-schema sample: they refuse `--schema-map` (an argument error, before any connection) rather than ignore
+it, and watch the sample's tables by key, which for one schema are the table names they used before.
+
+## What the tests prove, and what they do not
+
+The LEGACY / HR / FINANCE scenario checks every PixelVyne stage against PostgreSQL, with Oracle's answers
+**written by hand** from the seed rows. It shows the stages carry schema identity correctly; it does not
+show that Oracle returns those answers, and it is not evidence of Oracle-to-PostgreSQL result parity.
+Oracle's name-resolution rules (owner's schema, invoker rights, bare calls, schema-versus-package
+precedence, quoted names) are implemented from Oracle's documented behaviour and are unverified against a
+live Oracle database.
+
+Not yet:
+
+* Routines, views and triggers outside the upload schema are not deployed (REVIEW).
+* The upload schema must map to `public` until the restricted deployment role exists (an interim rule,
+  not a lasting assumption: part 2 lifts it).
+* Creating the plan in a target with the restricted role (M3a part 2) is the next part.
+* Quoted mixed-case table, view and sequence names (`"Emp"`, `"EmpSeq"`) are not supported (see below).
+* Real runs need Oracle, which is not authorised here; generated cases for HR tables are untested on Oracle.
+
+## API
+
+| | |
+|---|---|
+| `GET /api/v1/projects/{id}/schema-map` | `{"schema_map": {...}, "version": 3, "upload_schema": "legacy"}`. Viewers may read it. |
+| `PUT /api/v1/projects/{id}/schema-map` | Body `{"schema_map": {...}, "version": 3}`, the version that was read. Engineers only. 422 lists every problem; **409** if the map changed since that version (one conditional UPDATE, so of two concurrent changes exactly one wins). Each change is audited (`schema_map_changed`, with the map before and after). |
+| `POST /api/v1/projects/{id}/runs` | Checks the stored map again: 422 if it cannot be used (for example, changed outside the API). |
+| `GET /api/v1/runs/{id}` | Includes the run's `schema_map` snapshot (`null` for runs from before schema maps). |
+
+## Database migration `0006`
+
+Additive and backward compatible:
+
+* `projects.schema_map` JSONB NOT NULL; existing projects are given the default map.
+* `projects.schema_map_version` INTEGER NOT NULL DEFAULT 1.
+* `migration_runs.schema_map` JSONB NULL; existing runs keep NULL.
+
+`alembic downgrade 0005` drops the three columns (non-default maps are lost; nothing else changes).
+The migration runs where `alembic upgrade head` runs (the api container on start). It has not been run
+against any shared or production database.

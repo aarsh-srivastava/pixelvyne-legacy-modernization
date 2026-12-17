@@ -37,8 +37,11 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.contracts import ObjectType  # noqa: E402
+from app.migration.features import quoted_case_names  # noqa: E402
+from app.orchestration.stages import _tables as watched_tables  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
+from app.schema.active import schema_map_in_use  # noqa: E402
+from app.schema.cli import SchemaMapFileError, add_schema_map_argument, load_schema_map  # noqa: E402
 from app.validation import edge_corpus, generic  # noqa: E402
 
 HOST_DEFAULTS = {"ORACLE_DSN": "localhost:1521/FREEPDB1", "ORACLE_USER": "legacy", "ORACLE_PASSWORD": "legacy"}
@@ -95,15 +98,27 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("-o", "--out", type=Path, default=ROOT / "reports" / "generic_corpus.json")
     parser.add_argument("--seed", type=int, default=generic.DEFAULT_SEED)
     parser.add_argument("--per-object", type=int, default=generic.DEFAULT_PER_OBJECT)
+    add_schema_map_argument(parser)
     args = parser.parse_args(argv)
     if not args.folder.is_dir():
         print(f"{args.folder} is not a folder. Nothing was run.")
         return 2
+    try:
+        schema_map = load_schema_map(args.schema_map)
+    except SchemaMapFileError as exc:
+        print(f"{exc} Nothing was run.")
+        return 2
+    with schema_map_in_use(schema_map):      # the watched tables, samples and keys follow it (D1, F3)
+        return _record(args)
+
+
+def _record(args) -> int:
     sources = {p.relative_to(args.folder).as_posix(): p.read_text(encoding="utf-8")
                for p in sorted(args.folder.rglob("*.sql"))}
     objects = parse_sources(sources)
     by_id = {o.object_id: o for o in objects}
-    tables = sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
+    # By key (employees, hr.employees), mapped schemas only: never HR's table read as LEGACY's (F3).
+    tables = watched_tables(objects)
     columns = generic.columns_of(objects)
 
     if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
@@ -148,15 +163,25 @@ def main(argv: list[str] | None = None) -> int:
         data = generic.sample_data(ora.cursor(), generic.sample_columns(objects),
                                    templates=generic.templates_for(objects))
         ora.rollback()
-        generated = generic.generate(objects, columns, data, seed=args.seed, per_object=args.per_object)
+        # A routine using a table declared with a quoted, case-sensitive name ("Emp") is not recorded: the
+        # harness cannot watch or seed that table safely, so its answers would be incomplete (17 Dec).
+        quoted = quoted_case_names(objects)
+        skipped = {o.object_id: next(d for d in o.depends_on if d in quoted) for o in objects
+                   if o.object_id not in quoted and any(d in quoted for d in o.depends_on)}
+        for object_id, table in sorted(skipped.items()):
+            print(f"  Not recorded: {object_id} uses {table}, declared as {quoted[table]} (quoted, case-sensitive "
+                  "names are not supported yet).")
+        generated = generic.generate([o for o in objects if o.object_id not in skipped], columns, data,
+                                     seed=args.seed, per_object=args.per_object)
         cases = generic.all_cases(generated)
         version = ora.version
 
         def exists(table: str, column: str, value) -> bool:
             from app.validation.table_diff import check_identifier
+            from app.validation.table_names import oracle_table
 
             cur = ora.cursor()
-            cur.execute(f"SELECT 1 FROM {check_identifier(table)} WHERE {check_identifier(column)} = :v "
+            cur.execute(f"SELECT 1 FROM {oracle_table(table)} WHERE {check_identifier(column)} = :v "
                         "FETCH FIRST 1 ROWS ONLY", v=value)
             return cur.fetchone() is not None
 
