@@ -82,6 +82,10 @@ class HumanFix:
     def __init__(self, base, obj: IRObject, code: str):
         self.base, self.obj, self.code = base, obj, code
         self.calls = 0
+        from app.migration.features import invoker_rights, package_symbols
+
+        # An invoker-rights routine is tested with the owner as the caller only: it keeps its sign-off
+        self.invoker = invoker_rights(obj, package_symbols(getattr(base, "objects", {}).values()))
 
     def convert(self, obj, feedback=None, *, context=None, run_id=None) -> ConversionResult:
         self.calls += 1
@@ -96,7 +100,7 @@ class HumanFix:
         return ConversionResult(object_id=obj.object_id, version=self.calls, tool=ConversionTool.MANUAL,
                                 target_code=self.code, compiled_ok=result.ok, compile_error=result.error,
                                 failure_code=None if result.ok else ("refused" if result.refused else "compile_error"),
-                                needs_review=False)
+                                needs_review=self.invoker)
 
 
 def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: list[SourceFile],
@@ -128,14 +132,10 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     if obj is None:   # same files, but reading them again does not find the object (e.g. parser changed)
         raise FixRefused(f"the ticket's object {ticket.object_id} is not found when the run's sources are read "
                          "again, so the fix cannot be checked against it; start a new run")
-    from app.migration.features import quoted_case_names
-
-    quoted = quoted_case_names(objects)
-    unsafe = [i for i in (obj.object_id, *obj.depends_on) if i in quoted]
-    if unsafe:     # the harness cannot see "Emp" (it folds names), so a check would prove nothing (17 Dec)
-        raise FixRefused(f"{obj.object_id} {'is' if unsafe[0] == obj.object_id else 'uses'} {unsafe[0]}, declared as "
-                         f"{quoted[unsafe[0]]}: a quoted, case-sensitive name, which PixelVyne cannot test safely yet, "
-                         "so a fix for it cannot be verified")
+    unsafe = _quoted_reach(objects)
+    if obj.object_id in unsafe:   # the harness cannot see "Emp" (it folds names): a check would prove nothing
+        raise FixRefused(f"{obj.object_id} {unsafe[obj.object_id]}: a quoted, case-sensitive name, which PixelVyne "
+                         "cannot test safely yet, so a fix for it cannot be verified")
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
     if fixed_object_cases is not None:   # the fix itself is judged by more than the run used (Option C);
         tests[obj.object_id] = fixed_object_cases(obj.object_id)   # objects re-tested keep the run's tests
@@ -158,6 +158,11 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                 if upstream_broken:
                     retested.append(Retest(other.object_id, _value(was_status), None,
                                            f"not re-tested: depends on {', '.join(upstream_broken)}, which fails now"))
+                    continue
+                if other.object_id in unsafe:     # a test of it would run against the folded name (21 Dec)
+                    retested.append(Retest(other.object_id, _value(was_status), None,
+                                           f"not re-tested: it {unsafe[other.object_id]}, a quoted, case-sensitive "
+                                           "name PixelVyne cannot test safely"))
                     continue
                 if was_status in _WORKED:
                     version = (was.repair.last_deployed_version or 1) if was and was.repair else 1
@@ -187,12 +192,54 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                     broken.add(other.object_id)
 
     status, reason = _verdict(fixed, fix, retested, ticket)
+    from app.migration.features import invoker_rights, package_symbols
+
+    if status is not TicketStatus.STILL_NEEDS_INTERVENTION and invoker_rights(obj, package_symbols(objects)):
+        # Tested with the owner as the caller only, as a converted one is: never a plain "verified" (21 Dec)
+        from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+        status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE
+        reason = f"{reason}; needs sign-off: {INVOKER_RIGHTS_REVIEW}"
     # The record is shown and stored: no credential from the human's code in it (as for the run).
     from app.orchestration.run_result import _redact_strings
 
     fix = RepairRun.model_validate(_redact_strings(fix.model_dump(mode="python")))
     return FixVerification(ticket=ticket.model_copy(update={"status": status}), status=status,
                            reason=redact(reason), fix=fix, retested=retested, submitted_by=submitted_by)
+
+
+def _quoted_reach(objects) -> dict[str, str]:
+    """{object id: why} for every object that is, or reaches, a table, view or sequence declared with a
+    quoted, case-sensitive name: through its dependencies, directly or not (a routine using a view of
+    "Emp"), or through a string of dynamic SQL naming it (21 Dec validation)."""
+    from app.migration.features import quoted_case_names, quoted_names_in_strings
+
+    by_id = {o.object_id: o for o in objects}
+    quoted = quoted_case_names(objects)
+    found: dict[str, str] = {i: f"is {i}, declared as {d}" for i, d in quoted.items()}
+    if not quoted:
+        return found
+
+    def why(object_id: str, seen: frozenset[str]) -> str | None:
+        if object_id in found:
+            return found[object_id]
+        obj = by_id[object_id]
+        for ref in quoted_names_in_strings(obj.source_code, quoted):
+            return f"has dynamic SQL naming {ref}, declared as {quoted[ref]}"
+        for ref in obj.depends_on:
+            if ref in quoted:
+                return f"uses {ref}, declared as {quoted[ref]}"
+            if ref in by_id and ref not in seen:
+                hit = why(ref, seen | {ref})
+                if hit:
+                    return f"uses {ref}, which {hit}"
+        return None
+
+    for object_id in by_id:
+        hit = why(object_id, frozenset({object_id}))
+        if hit:
+            found[object_id] = hit
+    return found
 
 
 def connected_paths(connected: dict[str, list[str]], object_id: str) -> list[str]:

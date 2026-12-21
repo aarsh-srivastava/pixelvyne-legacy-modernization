@@ -771,3 +771,203 @@ def test_db_a_missing_quoted_case_table_never_stops_the_run_or_passes_by_its_fol
                        "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
         server.execute(f'DROP DATABASE IF EXISTS "{name}"')
         server.close()
+
+
+# ================================================================== 21 Dec: independent validation findings
+
+FK_TO_QUOTED = {
+    "t.sql": 'CREATE TABLE "Emp" (emp_id NUMBER PRIMARY KEY);\n'
+             'CREATE TABLE ok_t (id NUMBER PRIMARY KEY, emp_id NUMBER REFERENCES "Emp");\n'
+             "CREATE TABLE ok_t2 (id NUMBER PRIMARY KEY, ok_id NUMBER REFERENCES ok_t);\n"
+             "CREATE TABLE plain (id NUMBER PRIMARY KEY);\n",
+    "v.sql": 'CREATE OR REPLACE VIEW v_emp AS SELECT emp_id FROM "Emp";\n/\n',
+    "c.sql": """CREATE OR REPLACE FUNCTION f_view RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM v_emp; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION f_direct RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM "Emp"; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION f_calls RETURN NUMBER AS BEGIN RETURN f_direct(); END;
+/
+CREATE OR REPLACE FUNCTION f_dyn RETURN NUMBER AS v NUMBER; BEGIN EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM "Emp"' INTO v; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION f_plain RETURN NUMBER AS v NUMBER; BEGIN SELECT COUNT(*) INTO v FROM plain; RETURN v; END;
+/
+""",
+}
+
+
+def _fk_objects():
+    with schema_map_in_use({"legacy": "public"}):
+        return parse_sources_detailed(FK_TO_QUOTED).objects
+
+
+def test_tables_whose_foreign_keys_lead_to_a_quoted_table_are_found_directly_or_not():
+    from app.migration.features import quoted_case_names, quoted_case_referrers
+
+    objects = _fk_objects()
+    assert quoted_case_referrers(objects, quoted_case_names(objects)) == {
+        "table:legacy.ok_t": "table:legacy.emp", "table:legacy.ok_t2": "table:legacy.emp"}
+
+
+def test_a_table_referencing_a_quoted_table_is_missing_with_the_reason_and_never_stops_the_run():
+    from app.contracts.schema_defs import ColumnDef, SchemaMigrationResult, SchemaObjectOutcome, TableDef
+    from app.orchestration.pipeline import _not_supported_names
+    from app.orchestration.stages import _tables
+
+    objects = _fk_objects()
+    ids = ["table:legacy.emp", "table:legacy.ok_t", "table:legacy.ok_t2", "table:legacy.plain"]
+    present = SchemaMigrationResult(mode="prepared", migrator="m", database="d", problems=[], objects=[
+        SchemaObjectOutcome(object_id=i, status="present", reason="found", definition=TableDef(
+            object_id=i, target_name=i.rsplit(".", 1)[1],
+            columns=[ColumnDef(name="id", oracle_type="NUMBER", pg_type="numeric")])) for i in ids])
+    with schema_map_in_use({"legacy": "public"}):
+        result, affected = _not_supported_names(present, objects)
+        assert _tables(objects) == ["plain"]          # neither "Emp" nor its referrers are watched
+    got = {o.object_id: o for o in result.objects}
+    assert affected == {"table:legacy.emp", "table:legacy.ok_t", "table:legacy.ok_t2"}
+    assert got["table:legacy.ok_t"].status.value == "missing"
+    assert got["table:legacy.ok_t2"].reason.startswith('it references legacy.emp, which is declared as "Emp"')
+    assert got["table:legacy.plain"].status.value == "present"
+
+
+def test_dynamic_sql_naming_a_quoted_table_goes_to_review_with_the_reason():
+    from app.migration.features import QUOTED_NAME, quoted_case_names
+
+    objects = _fk_objects()
+    dyn = next(o for o in objects if o.name == "f_dyn")
+    plain = next(o for o in objects if o.name == "f_plain")
+    with schema_map_in_use({"legacy": "public"}):
+        quoted = quoted_case_names(objects)
+        report = detect_features(dyn.source_code, references=[dyn.object_id, *dyn.depends_on], unsupported=quoted)
+        clean = detect_features(plain.source_code, references=[plain.object_id], unsupported=quoted)
+    found = [f for f in report.findings if f.feature == QUOTED_NAME]
+    assert found and found[0].handling is Handling.REVIEW
+    assert "a string in it (dynamic SQL) names legacy.emp" in found[0].detail
+    assert not [f for f in clean.findings if f.feature == QUOTED_NAME]
+
+
+@pytest.mark.parametrize("name, words", [
+    ("f_view", "uses view:legacy.v_emp, which uses table:legacy.emp"),
+    ("f_calls", "uses function:legacy.f_direct, which uses table:legacy.emp"),
+    ("f_dyn", "has dynamic SQL naming table:legacy.emp"),
+    ("ok_t2", "uses table:legacy.ok_t, which uses table:legacy.emp"),
+])
+def test_a_human_fix_for_an_indirect_or_dynamic_user_of_a_quoted_name_is_refused(name, words):
+    from types import SimpleNamespace
+
+    from app.contracts import MigrationOptions
+    from app.orchestration.human_fix import FixRefused, verify_fix
+    from app.orchestration.oracle_dialect import ORACLE
+
+    sources = [SourceFile.of(n, t) for n, t in FK_TO_QUOTED.items()]
+    object_id = next(o.object_id for o in _fk_objects() if o.name == name)
+    run = SimpleNamespace(run_id="r", options=MigrationOptions(), sources=sources, objects=[],
+                          tickets=[SimpleNamespace(ticket_id="t1", object_id=object_id)])
+    with schema_map_in_use({"legacy": "public"}):
+        with pytest.raises(FixRefused, match=words):
+            verify_fix(run, "t1", "CREATE FUNCTION x() ...", sources=sources, env=None,
+                       engine=SimpleNamespace(dialect=ORACLE))
+
+
+def test_a_human_fix_for_an_invoker_rights_routine_keeps_its_sign_off():
+    from app.migration.postgres_deployer import DeployResult
+    from app.orchestration.human_fix import HumanFix
+
+    class Base:
+        def __init__(self, objects):
+            self.objects = {o.object_id: o for o in objects}
+            self.deployer = SimpleDeployer()
+
+        def target_for(self, obj):
+            return "target", None
+
+    class SimpleDeployer:
+        def deploy(self, code, target):
+            return DeployResult(ok=True)
+
+    pkg = ("CREATE OR REPLACE PACKAGE pk AUTHID CURRENT_USER AS\n  FUNCTION m RETURN NUMBER;\nEND pk;\n/\n"
+           "CREATE OR REPLACE PACKAGE BODY pk AS\n  FUNCTION m RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n"
+           "  END m;\nEND pk;\n/\n")
+    with schema_map_in_use({"legacy": "public", "hr": "hr_t"}):
+        objects = parse_sources_detailed({"t.sql": "CREATE TABLE t (id NUMBER PRIMARY KEY);\n",
+                                          "c.sql": INVOKER + "\n/\n", "p.sql": pkg}).objects
+    by_name = {o.name: o for o in objects}
+    base = Base(objects)
+    for name, expected in (("inv", True), ("m", True), ("t", False)):
+        result = HumanFix(base, by_name[name], "code").convert(by_name[name])
+        assert result.compiled_ok and result.needs_review is expected, name
+
+
+def test_the_gemini_route_says_when_invoker_rights_are_a_reason_for_review():
+    from tests.test_converter_gemini import FakeDeployer as GeminiDeployer, FakeGenerate
+
+    from app.config import settings
+    from app.migration.converter import OracleToPostgresConverter
+    from app.migration.llm_fallback import GeminiFallback
+    from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+    reply = json.dumps({"postgresql": "CREATE OR REPLACE FUNCTION public.{n}() RETURNS numeric LANGUAGE sql AS "
+                                      "$$ SELECT 1 $$", "explanation": "e", "warnings": [], "unsupported": [],
+                        "requires_human_review": False})
+    old, settings.GEMINI_MODEL = settings.GEMINI_MODEL, "fake-model"
+    try:
+        for name, authid, expected in (("invl", " AUTHID CURRENT_USER", True), ("defl", "", False)):
+            source = (f"CREATE OR REPLACE FUNCTION {name} RETURN NUMBER{authid} AS v NUMBER; BEGIN "
+                      "SELECT COUNT(*) INTO v FROM t CONNECT BY PRIOR id = id; RETURN v; END;\n/\n")
+            with schema_map_in_use({"legacy": "public"}):
+                objects = parse_sources_detailed({"t.sql": "CREATE TABLE t (id NUMBER PRIMARY KEY);\n",
+                                                  "c.sql": source}).objects
+                fn = next(o for o in objects if o.name == name)
+                converter = OracleToPostgresConverter(GeminiDeployer(), objects,
+                                                      llm=GeminiFallback(FakeGenerate(reply.replace("{n}", name))))
+                result = converter.convert(fn)
+            assert result.tool.value == "gemini" and result.compiled_ok and result.needs_review, name
+            assert (f"Needs review: {INVOKER_RIGHTS_REVIEW}" in result.warnings) is expected, name
+    finally:
+        settings.GEMINI_MODEL = old
+
+
+def test_db_a_table_referencing_a_quoted_table_is_missing_and_the_rest_is_checked():
+    import uuid
+
+    from app.migration.prepared_target import PreparedTargetSchema
+    from app.migration.target_roles import ensure_roles
+    from tests.target_pg import DEPLOYER_PASSWORD, RUNNER_PASSWORD, _admin_connect
+    from tests.test_prepared_target import environment
+
+    try:
+        server = _admin_connect()
+    except psycopg_for_target.OperationalError as exc:
+        pytest.skip(f"PostgreSQL for target tests not reachable ({type(exc).__name__})")
+    name = f"pv_q_{uuid.uuid4().hex[:8]}"
+    server.execute(f'CREATE DATABASE "{name}"')
+    ddl = [SourceFile.of("t.sql", FK_TO_QUOTED["t.sql"])]
+    expected = ["table:legacy.emp", "table:legacy.ok_t", "table:legacy.ok_t2", "table:legacy.plain"]
+    try:
+        with _admin_connect(name) as admin:
+            admin.execute("CREATE TABLE public.plain (id numeric PRIMARY KEY)")
+            admin.autocommit = False
+            ensure_roles(admin, deployer_password=DEPLOYER_PASSWORD, runner_password=RUNNER_PASSWORD)
+            admin.commit()
+        results = []
+        with schema_map_in_use({"legacy": "public"}):
+            results.append(PreparedTargetSchema().migrate(ddl, environment(name), expected_tables=expected,
+                                                          expected_sequences=[]))
+            with _admin_connect(name) as admin:      # folded twins: still never checked or "present"
+                admin.execute("CREATE TABLE public.emp (emp_id numeric PRIMARY KEY); "
+                              "CREATE TABLE public.ok_t (id numeric PRIMARY KEY, emp_id numeric REFERENCES public.emp)")
+                admin.execute("GRANT SELECT, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA public TO pv_deployer")
+                admin.execute("GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA public TO pv_runner")
+            results.append(PreparedTargetSchema().migrate(ddl, environment(name), expected_tables=expected,
+                                                          expected_sequences=[]))
+        for result in results:
+            got = {o.object_id: o for o in result.objects}
+            assert result.problems == []
+            assert got["table:legacy.ok_t"].status.value == "missing"
+            assert 'it references legacy.emp, which is declared as "Emp"' in got["table:legacy.ok_t"].reason
+            assert got["table:legacy.ok_t2"].status.value == "missing"
+            assert got["table:legacy.plain"].status.value == "present"
+    finally:
+        server.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                       "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
+        server.execute(f'DROP DATABASE IF EXISTS "{name}"')
+        server.close()

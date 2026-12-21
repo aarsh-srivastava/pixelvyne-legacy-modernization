@@ -298,6 +298,7 @@ class OracleToPostgresConverter:
             f"Gemini explanation: {answer.explanation.strip()}" if answer.explanation.strip() else "",
             *(f"Gemini warning: {w}" for w in answer.warnings),
             *risks,
+            *self._invoker_note(obj),
         ]
         if deployed.ok:
             return self._gemini_result(obj, version, model=model, code=answer.postgresql, compiled_ok=True,
@@ -382,6 +383,15 @@ class OracleToPostgresConverter:
             column_types={k: v for k, v in context.column_types.items()
                           if k.count(".") == 1 and k.split(".", 1)[0] in tables},   # the upload schema's
         )
+
+    def _invoker_note(self, obj: IRObject) -> list[str]:
+        """The reason an invoker-rights routine needs sign-off, said on the Gemini route too (21 Dec):
+        its result always needs review, but the reviewer should know this is one of the reasons."""
+        from app.migration.features import invoker_rights
+        from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+        context = self._contexts.get(obj.object_id) or ConversionContext()
+        return [f"Needs review: {INVOKER_RIGHTS_REVIEW}"] if context.invoker_rights or invoker_rights(obj) else []
 
     @staticmethod
     def _gemini_result(

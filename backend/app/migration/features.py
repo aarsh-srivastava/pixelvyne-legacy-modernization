@@ -569,6 +569,10 @@ def detect_features(
             declared = (unsupported or {}).get(object_id)
             if declared is not None:
                 report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(object_id, declared, own=i == 0))
+        for object_id in quoted_names_in_strings(source, unsupported or {}):
+            if object_id not in references:     # dynamic SQL naming "Emp": no dependency records it
+                report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(
+                    object_id, (unsupported or {})[object_id], own=False, how="names in a string"))
         own_package = packages.get(package.lower()) if package else None
         invoker = _INVOKER_RIGHTS.search(masked) or (own_package is not None and own_package.invoker_rights)
         if invoker and _several_schemas(references):
@@ -642,12 +646,73 @@ def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
     return found
 
 
-def quoted_name_reason(object_id: str, declared: str, *, own: bool) -> str:
-    what = "it is" if own else f"it uses {object_id.split(':', 1)[1]}, which is"
+def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "uses") -> str:
+    """Why an object cannot be checked: it is ``object_id`` (``own``), or it reaches it, ``how`` being
+    "uses", "references" (a foreign key, directly or through other tables) or "names in a string"
+    (dynamic SQL)."""
+    name = object_id.split(':', 1)[1]
+    what = ("it is" if own else f"a string in it (dynamic SQL) names {name}, which is" if how == "names in a string"
+            else f"it {how} {name}, which is")
     return (f"{what} declared as {declared}, a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
             "and test data fold names to lower case, so it cannot check or test this safely: quoted mixed-case "
             "names are not supported yet")
 _INVOKER_RIGHTS = re.compile(r"\bAUTHID\s+CURRENT_USER\b", re.I)
+
+
+def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[str, str]:
+    """{table id: the quoted-case table it reaches} for each table whose foreign keys lead, directly or
+    through other tables, to a table declared with a quoted, case-sensitive name. The M3a plan refuses
+    such a table and its target check could not be trusted, so it is missing with the reason, like the
+    quoted table, and blocks only what uses it (21 Dec validation)."""
+    tables = {o.object_id: o for o in objects if getattr(o.type, "value", o.type) == "table"}
+    found: dict[str, str] = {}
+
+    def reaches(object_id: str, seen: frozenset[str]) -> str | None:
+        for ref in tables[object_id].depends_on:
+            if ref in quoted:
+                return ref
+            if ref in tables and ref not in seen:
+                hit = found.get(ref) or reaches(ref, seen | {ref})
+                if hit:
+                    return hit
+        return None
+
+    for object_id in tables:
+        if object_id not in quoted:
+            hit = reaches(object_id, frozenset({object_id}))
+            if hit:
+                found[object_id] = hit
+    return found
+
+
+_MASKED_STRING = re.compile(r"'(x[x\n]*)'")
+
+
+def quoted_names_in_strings(source: str, quoted: Mapping[str, str]) -> list[str]:
+    """The ids of the quoted-case objects whose declared name ("Emp") appears inside a string literal of
+    ``source``: dynamic SQL that reaches them, which no dependency records (21 Dec validation). A match in
+    a string that only mentions the name is also counted: the check is conservative."""
+    if not quoted:
+        return []
+    try:
+        masked = mask_oracle(source, keep_positions=True)
+    except ValueError:
+        return []
+    strings = [source[m.start(1):m.end(1)] for m in _MASKED_STRING.finditer(masked)]
+    return sorted(i for i, declared in quoted.items() if any(declared in text for text in strings))
+
+
+def invoker_rights(obj, packages: Mapping[str, "PackageSymbols"] | None = None) -> bool:
+    """Whether ``obj`` runs with invoker rights: AUTHID CURRENT_USER in its own source, or it is a member
+    of a package declared so."""
+    try:
+        if _INVOKER_RIGHTS.search(mask_oracle(obj.source_code)):
+            return True
+    except ValueError:
+        pass
+    own = (getattr(obj, "package", None) or "").lower()
+    symbols = {k.lower(): v for k, v in (packages or {}).items()}.get(own)
+    return bool(symbols is not None and symbols.invoker_rights)
 
 
 def _several_schemas(references: list[str]) -> bool:

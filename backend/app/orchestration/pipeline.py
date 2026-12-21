@@ -236,20 +236,28 @@ def _outside_schema_map(object_ids: list[str]) -> frozenset[str]:
 
 
 def _not_supported_names(result: SchemaMigrationResult, objects) -> tuple[SchemaMigrationResult, frozenset[str]]:
-    """The result with every table or sequence declared with a quoted, case-sensitive name made
-    ``missing`` with the reason, and their ids. Its target check (and its plan) go by the folded name, so a
+    """The result with every table or sequence declared with a quoted, case-sensitive name, and every
+    table whose foreign keys lead to one, made ``missing`` with the reason, and their ids. Its target
+    check (and its plan) go by the folded name, so a
     ``present`` there could be another table; never trusted."""
-    from app.migration.features import quoted_case_names, quoted_name_reason
+    from app.migration.features import quoted_case_names, quoted_case_referrers, quoted_name_reason
 
+    objects = list(objects)
     quoted = quoted_case_names(objects)
-    if not any(o.object_id in quoted for o in result.objects):
+    referrers = quoted_case_referrers(objects, quoted)     # tables whose foreign keys lead to one (21 Dec)
+
+    def reason(object_id: str) -> str:
+        if object_id in quoted:
+            return quoted_name_reason(object_id, quoted[object_id], own=True)
+        return quoted_name_reason(referrers[object_id], quoted[referrers[object_id]], own=False, how="references")
+
+    affected = {o.object_id for o in result.objects if o.object_id in quoted or o.object_id in referrers}
+    if not affected:
         return result, frozenset()
     status = "missing" if result.mode == "prepared" else "failed"
-    objects_out = [o if o.object_id not in quoted else SchemaObjectOutcome(
-        object_id=o.object_id, status=status, reason=quoted_name_reason(o.object_id, quoted[o.object_id], own=True))
-        for o in result.objects]
-    return (result.model_copy(update={"objects": objects_out}),
-            frozenset(o.object_id for o in result.objects if o.object_id in quoted))
+    objects_out = [o if o.object_id not in affected else SchemaObjectOutcome(
+        object_id=o.object_id, status=status, reason=reason(o.object_id)) for o in result.objects]
+    return result.model_copy(update={"objects": objects_out}), frozenset(affected)
 
 
 def _selected(obj, wanted: set[str] | None) -> bool:

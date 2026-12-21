@@ -152,17 +152,30 @@ all fold names to lower case. Traced end to end, that could make the test harnes
 `EMP` / `emp` instead of `"Emp"`, so a routine writing `"Emp"` could pass with its writes never compared.
 Until such names are supported:
 
-* readiness gives the object a REVIEW finding (`QUOTED_NAME`), and every routine or view using it goes to
-  REVIEW with the reason;
-* the prepared-target check does not look for it (its folded name could find another table) and does not
-  count it as a missing table of the target: it is `missing` with the reason, and blocks only what uses it;
-  a run also overrides any other migrator's answer for it the same way;
+What happens to each kind of object (checked again on 21 Dec):
+
+| Object | Readiness route | In a run |
+| --- | --- | --- |
+| the quoted-case table or sequence itself | `schema` (decided by the target check) | `needs_human` (schema outcome `missing`, with the reason) |
+| a table whose foreign keys lead to it, directly or through other tables | `schema` | `needs_human` (schema outcome `missing`, "it references ...") |
+| a quoted-case view itself | REVIEW (`QUOTED_NAME`) | `needs_human` |
+| a routine, view or trigger that uses it directly | REVIEW (`QUOTED_NAME`) | **blocked**: `not_converted`, `blocked_by` names it |
+| an object that reaches it through others (a routine using a view of `"Emp"`) | `rules` | **blocked**: `not_converted`, `blocked_by` names it |
+| a routine whose dynamic SQL names it (`EXECUTE IMMEDIATE '... "Emp"'`) | REVIEW (`QUOTED_NAME`, `DYNAMIC_SQL`) | `needs_human` (never converted) |
+
+Blocked objects are never converted or tested; REVIEW objects go to a person. Neither can pass. In detail:
+
+* the prepared-target check does not look for the object, or for a table whose foreign keys lead to it (a
+  folded name could find another table): each is `missing` with the reason and blocks only what uses it, and
+  never stops the rest of the run; a run also overrides any other migrator's answer for them the same way;
 * the M3a plan refuses it, and any table whose foreign key references it (the earlier name check looked only
   at the folded id, so `"Emp"` would have been planned as `public.emp`);
-* a human fix for it, or for an object using it, is refused before any check, because the harness cannot
-  see it;
-* the harness never samples, seeds or watches it, and `record_generic.py` does not record the routines that
-  use it (it prints which, and why);
+* a human fix is refused before any check for the object, for anything that reaches it directly or through
+  other objects, and for a routine whose dynamic SQL names it, because the harness cannot see it; when a fix
+  for another object is verified, a connected object that reaches it is not re-tested, and the verdict says so;
+* the harness never samples, seeds or watches it, or a table whose foreign keys lead to it, and
+  `record_generic.py` does not record the routines that use it directly (it prints which, and why);
+* the dynamic-SQL check is conservative: the declared name (`"Emp"`) anywhere in a string literal counts.
 * a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
   with "the upload declares "Emp"", never "in no uploaded file".
 
@@ -173,7 +186,9 @@ of quoted sequence names (`NEXTVAL('public."EmpSeq"')`) is unchanged, but a rout
 **Invoker rights in a single-schema project.** A routine or package member with `AUTHID CURRENT_USER` is
 converted, but needs a person's sign-off (`passed_needs_review`): it was tested with the owner as the caller,
 and a caller from another schema would resolve its names differently in Oracle. With several schemas in play
-it goes to review before conversion (D3).
+it goes to review before conversion (D3). A human fix for an invoker-rights routine keeps the same caveat: at
+best it is `verified_impact_incomplete`, "needs sign-off", never plainly `verified`; on the Gemini route the
+result's warnings name invoker rights as a reason for review.
 
 **The command-line scripts.** `migrate.py` and `record_generic.py` take `--schema-map FILE`; a map that fails
 validation stops them before they read the target environment or connect to either database. Without it they

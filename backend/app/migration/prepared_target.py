@@ -437,13 +437,20 @@ class PreparedTargetSchema:
         # A table or sequence declared with a quoted, case-sensitive name ("Emp"): looking for it by its
         # folded name could find another table, and a missing one would stop the whole run. Neither: it is
         # missing with the reason, without looking, and blocks only what uses it (17 Dec review).
-        from app.migration.features import quoted_case_names, quoted_name_reason
+        # A table whose foreign keys lead to one is refused by the plan and could only be checked against
+        # the folded name, so it is the same: missing with the reason, never a stop (21 Dec validation).
+        from app.migration.features import quoted_case_names, quoted_case_referrers, quoted_name_reason
         from app.parsers.oracle_parser import parse_sources
 
-        quoted = quoted_case_names(parse_sources({s.name: s.text for s in sources}))
+        parsed = parse_sources({s.name: s.text for s in sources})
+        quoted = quoted_case_names(parsed)
+        referrers = quoted_case_referrers(parsed, quoted)
         not_checked = [SchemaObjectOutcome(object_id=i, status=SchemaObjectStatus.MISSING,
-                                           reason=quoted_name_reason(i, quoted[i], own=True))
-                       for i in [*expected_tables, *expected_sequences] if i in quoted]
+                                           reason=quoted_name_reason(i, quoted[i], own=True) if i in quoted else
+                                           quoted_name_reason(referrers[i], quoted[referrers[i]], own=False,
+                                                              how="references"))
+                       for i in [*expected_tables, *expected_sequences] if i in quoted or i in referrers]
+        quoted = {**quoted, **dict.fromkeys(referrers, "")}     # neither is looked up below
         tables, unmapped = placed([i for i in expected_tables if i not in quoted])
         sequences, unmapped_sequences = placed([i for i in expected_sequences if i not in quoted])
         oracle = oracle_tables_by_schema(s.text for s in sources)
