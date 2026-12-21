@@ -177,10 +177,20 @@ Blocked objects are never converted or tested; REVIEW objects go to a person. Ne
 * the harness never samples, seeds or watches it; a table whose foreign keys lead to it is not watched
   either (its rows may still be sampled, but everything that uses it is blocked, so no test reads them);
   `record_generic.py` does not record the routines that use it directly (it prints which, and why);
-* the dynamic-SQL check is conservative: the declared name (`"Emp"`) anywhere in a string literal gives a
-  REVIEW finding; and while the upload declares any quoted-case name, a human fix for a routine with any
-  dynamic SQL (`EXECUTE IMMEDIATE`, `DBMS_SQL`, `OPEN ... FOR` a string) is refused, because a name built at
-  run time (`'"Em' || 'p"'`, `DBMS_ASSERT.ENQUOTE_NAME`) cannot be ruled out.
+* the dynamic-SQL check is conservative. The declared name (`"Emp"`) anywhere in a string literal gives a
+  REVIEW finding. While the upload declares any quoted-case name, a human fix is also refused for:
+  * a routine with a string holding the name, quoted or not, as a whole word (`'Emp'` in
+    `CHR(34) || 'Emp' || CHR(34)` or `DBMS_ASSERT.ENQUOTE_NAME('Emp')`);
+  * a routine with any dynamic SQL: `EXECUTE IMMEDIATE`; `DBMS_SQL`, `DBMS_XMLGEN`, `DBMS_XMLQUERY`,
+    `DBMS_XMLSTORE`, `DBMS_SCHEDULER`, `DBMS_JOB`, `DBMS_DDL`; `DBMS_UTILITY.EXEC_DDL_STATEMENT`; and
+    `OPEN cursor FOR` a string or a variable. A static `OPEN cursor FOR SELECT` / `WITH` is not counted,
+    however it is laid out;
+  * a routine whose source cannot be read;
+  * anything that uses one of these, directly or not.
+
+  A name built at run time (`'"Em' || 'p"'`) cannot be ruled out, so the rule goes by what the routine can
+  do. Not covered: a routine that only writes to a table whose trigger runs such SQL. That routine is blocked
+  in a run anyway (it gets no fix ticket), because its table's trigger is in its failure path.
 * a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
   with "the upload declares "Emp"", never "in no uploaded file".
 

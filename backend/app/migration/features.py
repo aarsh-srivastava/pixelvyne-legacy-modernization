@@ -570,7 +570,11 @@ def detect_features(
             declared = (unsupported or {}).get(object_id)
             if declared is not None:
                 report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(object_id, declared, own=i == 0))
-        for object_id in quoted_names_in_strings(source, unsupported or {}):
+        try:
+            in_strings = quoted_names_in_strings(source, unsupported or {})
+        except ValueError:                  # unreadable: UNREADABLE is already a REVIEW finding above
+            in_strings = []
+        for object_id in in_strings:
             if object_id not in references:     # dynamic SQL naming "Emp": no dependency records it
                 report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(
                     object_id, (unsupported or {})[object_id], own=False, how="names in a string"))
@@ -681,25 +685,37 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
     return found
 
 
-#: Dynamic SQL in any form a string can reach a table through (wider than the DYNAMIC_SQL finding: also
-#: OPEN cursor FOR a string or variable). Used where a quoted-case name could hide in it (human_fix).
-_DYNAMIC_SQL = re.compile(r"\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\s*\.|\bOPEN\s+[\w$#.]+\s+FOR\s+(?!SELECT\b|WITH\b|\()",
-                          re.I)
+#: Dynamic SQL in any form a string can reach a table through (wider than the DYNAMIC_SQL finding): EXECUTE
+#: IMMEDIATE, DBMS_SQL, the packages that run SQL or DDL given as text, and OPEN cursor FOR a string or a
+#: variable (never a static SELECT / WITH, however it is laid out: the whitespace match is possessive).
+#: Used where a quoted-case name could hide in it (human_fix), with quoted_names_in_strings(bare=True).
+_DYNAMIC_SQL = re.compile(
+    r"\bEXECUTE\s+IMMEDIATE\b"
+    r"|\bDBMS_(?:SQL|XMLGEN|XMLQUERY|XMLSTORE|SCHEDULER|JOB|DDL)\s*\."
+    r"|\bDBMS_UTILITY\s*\.\s*EXEC_DDL_STATEMENT\b"
+    r"|\bOPEN\s+(?:[\w$#.]+|\"(?:[^\"]|\"\")+\")\s+FOR\s++(?!SELECT\b|WITH\b|\(\s*+(?:SELECT|WITH)\b)",
+    re.I)
 _MASKED_STRING = re.compile(r"'(x[x\n]*)'")
 
 
-def quoted_names_in_strings(source: str, quoted: Mapping[str, str]) -> list[str]:
+def quoted_names_in_strings(source: str, quoted: Mapping[str, str], *, bare: bool = False) -> list[str]:
     """The ids of the quoted-case objects whose declared name ("Emp") appears inside a string literal of
     ``source``: dynamic SQL that reaches them, which no dependency records (21 Dec validation). A match in
-    a string that only mentions the name is also counted: the check is conservative."""
+    a string that only mentions the name is also counted: the check is conservative. With ``bare``, the
+    name without its quotes counts too, as a whole word ('Emp' in CHR(34) || 'Emp' || CHR(34), or in
+    DBMS_ASSERT.ENQUOTE_NAME('Emp')). Unreadable source raises ValueError: the caller decides."""
     if not quoted:
         return []
-    try:
-        masked = mask_oracle(source, keep_positions=True)
-    except ValueError:
-        return []
+    masked = mask_oracle(source, keep_positions=True)
     strings = [source[m.start(1):m.end(1)] for m in _MASKED_STRING.finditer(masked)]
-    return sorted(i for i, declared in quoted.items() if any(declared in text for text in strings))
+
+    def named(declared: str) -> bool:
+        if any(declared in text for text in strings):
+            return True
+        inner = re.compile(r"(?<![\w$#])" + re.escape(declared[1:-1].replace('""', '"')) + r"(?![\w$#])")
+        return bare and any(inner.search(text) for text in strings)
+
+    return sorted(i for i, declared in quoted.items() if named(declared))
 
 
 def invoker_rights(obj, packages: Mapping[str, "PackageSymbols"] | None = None) -> bool:

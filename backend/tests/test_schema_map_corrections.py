@@ -848,7 +848,7 @@ def test_dynamic_sql_naming_a_quoted_table_goes_to_review_with_the_reason():
 @pytest.mark.parametrize("name, words", [
     ("f_view", "uses view:legacy.v_emp, which uses table:legacy.emp"),
     ("f_calls", "uses function:legacy.f_direct, which uses table:legacy.emp"),
-    ("f_dyn", "has dynamic SQL naming table:legacy.emp"),
+    ("f_dyn", "has a string naming table:legacy.emp"),
     ("ok_t2", "uses table:legacy.ok_t, which uses table:legacy.emp"),
 ])
 def test_a_human_fix_for_an_indirect_or_dynamic_user_of_a_quoted_name_is_refused(name, words):
@@ -978,6 +978,9 @@ def test_db_a_table_referencing_a_quoted_table_is_missing_and_the_rest_is_checke
     "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ' || CHR(34) || 'Emp' || CHR(34) INTO v",
     "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ' || DBMS_ASSERT.ENQUOTE_NAME('Emp', FALSE) INTO v",
     "OPEN rc FOR 'SELECT 1 FROM dual'; CLOSE rc; v := 1",
+    "v := DBMS_XMLGEN.GETXML('SELECT * FROM ' || CHR(34) || 'Emp' || CHR(34))",
+    "DBMS_UTILITY.EXEC_DDL_STATEMENT(v_sql); v := 1",
+    "OPEN \"Rc\" FOR v_sql; CLOSE \"Rc\"; v := 1",
 ])
 def test_a_fix_for_any_dynamic_sql_routine_is_refused_while_quoted_names_are_uploaded(dynamic):
     # Names built at run time are not found in the strings (21 Dec recheck): any dynamic SQL is counted
@@ -990,10 +993,27 @@ def test_a_fix_for_any_dynamic_sql_routine_is_refused_while_quoted_names_are_upl
         plain_upload = parse_sources_detailed({"t.sql": "CREATE TABLE plain (id NUMBER PRIMARY KEY);\n",
                                                "d.sql": code}).objects
     reach = _quoted_reach(objects)
-    assert reach["function:legacy.f_built"].startswith("has dynamic SQL")
-    assert reach["function:legacy.f_caller"].startswith("uses function:legacy.f_built, which has dynamic SQL")
+    assert reach["function:legacy.f_built"].startswith(("has dynamic SQL", "has a string naming table:legacy.emp"))
+    assert reach["function:legacy.f_caller"].startswith("uses function:legacy.f_built, which has ")
     assert "function:legacy.f_plain" not in reach
     assert _quoted_reach(plain_upload) == {}            # no quoted names uploaded: nothing changes
+
+
+@pytest.mark.parametrize("cursor", [
+    "OPEN rc FOR SELECT id FROM plain",
+    "OPEN rc FOR\n      SELECT id\n        FROM plain",
+    "OPEN rc FOR  /* rows */  SELECT id FROM plain",
+    "OPEN rc FOR\n  WITH w AS (SELECT id FROM plain) SELECT id FROM w",
+])
+def test_a_static_cursor_is_never_counted_as_dynamic_sql(cursor):
+    # 21 Dec recheck: a static OPEN ... FOR on its own lines was wrongly counted as dynamic
+    from app.orchestration.human_fix import _quoted_reach
+
+    code = (f"CREATE OR REPLACE FUNCTION f_static RETURN NUMBER AS rc SYS_REFCURSOR; BEGIN {cursor}; CLOSE rc; "
+            "RETURN 1; END;\n/\n")
+    with schema_map_in_use({"legacy": "public"}):
+        objects = parse_sources_detailed({**FK_TO_QUOTED, "d.sql": code}).objects
+    assert "function:legacy.f_static" not in _quoted_reach(objects)
 
 
 def test_the_quoted_name_walks_stay_fast_on_dense_graphs():
@@ -1024,5 +1044,18 @@ def test_the_quoted_name_walks_stay_fast_on_dense_graphs():
                                   [d.replace("table:", "function:") if d != "table:legacy.q" else d
                                    for d in o.depends_on]) for o in tables[1:])]
     reach = _quoted_reach(routines)
+    # The case the first versions were slow in: nothing reaches the quoted table (fan-out 3, depth 11 took
+    # about 10 s; each layer about 3 times more)
+    unreached = [node("function:legacy.q", "table", [], 'CREATE TABLE "Qx" (id NUMBER);')]
+    below = []
+    for level in range(11):
+        here = [f"function:legacy.u{level}_{i}" for i in range(3)]
+        unreached += [node(i, "function", list(below)) for i in here]
+        below = here
+    nothing = _quoted_reach(unreached)
+    fk_nothing = quoted_case_referrers([node(o.object_id.replace("function:", "table:"), "table",
+                                             [d.replace("function:", "table:") for d in o.depends_on])
+                                        for o in unreached[1:]], {"table:legacy.q": '"Qx"'})
     assert time.perf_counter() - started < 2
     assert len(found) == 14 * 4 and len(reach) == 14 * 4 + 1
+    assert set(nothing) == {"function:legacy.q"} and fk_nothing == {}

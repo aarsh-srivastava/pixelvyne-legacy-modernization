@@ -229,15 +229,15 @@ def _quoted_reach(objects) -> dict[str, str]:
             users.setdefault(ref, []).append(obj.object_id)
         if obj.object_id in found:
             continue
-        named = quoted_names_in_strings(obj.source_code, quoted)
-        if named:
-            found[obj.object_id] = f"has dynamic SQL naming {named[0]}, declared as {quoted[named[0]]}"
-            continue
         try:
+            named = quoted_names_in_strings(obj.source_code, quoted, bare=True)
             dynamic = _DYNAMIC_SQL.search(mask_oracle(obj.source_code))
-        except ValueError:
-            dynamic = None
-        if dynamic:
+        except ValueError:                  # cannot be read: nothing can be ruled out (fails closed)
+            found[obj.object_id] = "cannot be read to rule out a quoted, case-sensitive name in it"
+            continue
+        if named:
+            found[obj.object_id] = f"has a string naming {named[0]}, declared as {quoted[named[0]]}"
+        elif dynamic:
             found[obj.object_id] = ("has dynamic SQL, and the upload declares quoted, case-sensitive names "
                                     f"({', '.join(sorted(quoted.values()))}) whose use in it cannot be ruled out")
     queue = deque(found)
