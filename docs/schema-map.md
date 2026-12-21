@@ -171,11 +171,16 @@ Blocked objects are never converted or tested; REVIEW objects go to a person. Ne
 * the M3a plan refuses it, and any table whose foreign key references it (the earlier name check looked only
   at the folded id, so `"Emp"` would have been planned as `public.emp`);
 * a human fix is refused before any check for the object, for anything that reaches it directly or through
-  other objects, and for a routine whose dynamic SQL names it, because the harness cannot see it; when a fix
+  other objects, and for a routine whose dynamic SQL names it or could (below), because the harness cannot
+  see it; when a fix
   for another object is verified, a connected object that reaches it is not re-tested, and the verdict says so;
-* the harness never samples, seeds or watches it, or a table whose foreign keys lead to it, and
+* the harness never samples, seeds or watches it; a table whose foreign keys lead to it is not watched
+  either (its rows may still be sampled, but everything that uses it is blocked, so no test reads them);
   `record_generic.py` does not record the routines that use it directly (it prints which, and why);
-* the dynamic-SQL check is conservative: the declared name (`"Emp"`) anywhere in a string literal counts.
+* the dynamic-SQL check is conservative: the declared name (`"Emp"`) anywhere in a string literal gives a
+  REVIEW finding; and while the upload declares any quoted-case name, a human fix for a routine with any
+  dynamic SQL (`EXECUTE IMMEDIATE`, `DBMS_SQL`, `OPEN ... FOR` a string) is refused, because a name built at
+  run time (`'"Em' || 'p"'`, `DBMS_ASSERT.ENQUOTE_NAME`) cannot be ruled out.
 * a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
   with "the upload declares "Emp"", never "in no uploaded file".
 

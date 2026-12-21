@@ -971,3 +971,58 @@ def test_db_a_table_referencing_a_quoted_table_is_missing_and_the_rest_is_checke
                        "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
         server.execute(f'DROP DATABASE IF EXISTS "{name}"')
         server.close()
+
+
+@pytest.mark.parametrize("dynamic", [
+    "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM \"Em' || 'p\"' INTO v",
+    "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ' || CHR(34) || 'Emp' || CHR(34) INTO v",
+    "EXECUTE IMMEDIATE 'SELECT COUNT(*) FROM ' || DBMS_ASSERT.ENQUOTE_NAME('Emp', FALSE) INTO v",
+    "OPEN rc FOR 'SELECT 1 FROM dual'; CLOSE rc; v := 1",
+])
+def test_a_fix_for_any_dynamic_sql_routine_is_refused_while_quoted_names_are_uploaded(dynamic):
+    # Names built at run time are not found in the strings (21 Dec recheck): any dynamic SQL is counted
+    from app.orchestration.human_fix import _quoted_reach
+
+    code = (f"CREATE OR REPLACE FUNCTION f_built RETURN NUMBER AS v NUMBER; rc SYS_REFCURSOR; BEGIN {dynamic}; "
+            "RETURN v; END;\n/\nCREATE OR REPLACE FUNCTION f_caller RETURN NUMBER AS BEGIN RETURN f_built(); END;\n/\n")
+    with schema_map_in_use({"legacy": "public"}):
+        objects = parse_sources_detailed({**FK_TO_QUOTED, "d.sql": code}).objects
+        plain_upload = parse_sources_detailed({"t.sql": "CREATE TABLE plain (id NUMBER PRIMARY KEY);\n",
+                                               "d.sql": code}).objects
+    reach = _quoted_reach(objects)
+    assert reach["function:legacy.f_built"].startswith("has dynamic SQL")
+    assert reach["function:legacy.f_caller"].startswith("uses function:legacy.f_built, which has dynamic SQL")
+    assert "function:legacy.f_plain" not in reach
+    assert _quoted_reach(plain_upload) == {}            # no quoted names uploaded: nothing changes
+
+
+def test_the_quoted_name_walks_stay_fast_on_dense_graphs():
+    # 21 Dec recheck: the first versions took tens of seconds at depth 12 (fan-out 3); now one linear walk
+    import time
+    from types import SimpleNamespace
+
+    from app.migration.features import quoted_case_referrers
+    from app.orchestration.human_fix import _quoted_reach
+
+    def node(object_id, kind, deps, source="BEGIN NULL; END;"):
+        return SimpleNamespace(object_id=object_id, type=SimpleNamespace(value=kind), depends_on=deps,
+                               source_code=source)
+
+    def layers(kind, depth=14, fan=4):
+        objects, below = [node(f"{kind}:legacy.q", kind, [], 'CREATE TABLE "Qx" (id NUMBER);')], ["table:legacy.q"]
+        for level in range(depth):
+            here = [f"{kind}:legacy.n{level}_{i}" for i in range(fan)]
+            objects += [node(i, kind, list(below)) for i in here]
+            below = here
+        return objects
+
+    tables = layers("table")
+    tables[0] = node("table:legacy.q", "table", [], 'CREATE TABLE "Qx" (id NUMBER);')
+    started = time.perf_counter()
+    found = quoted_case_referrers(tables, {"table:legacy.q": '"Qx"'})
+    routines = [tables[0], *(node(o.object_id.replace("table:", "function:"), "function",
+                                  [d.replace("table:", "function:") if d != "table:legacy.q" else d
+                                   for d in o.depends_on]) for o in tables[1:])]
+    reach = _quoted_reach(routines)
+    assert time.perf_counter() - started < 2
+    assert len(found) == 14 * 4 and len(reach) == 14 * 4 + 1

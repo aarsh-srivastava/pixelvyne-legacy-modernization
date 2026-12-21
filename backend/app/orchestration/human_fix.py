@@ -211,34 +211,43 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
 def _quoted_reach(objects) -> dict[str, str]:
     """{object id: why} for every object that is, or reaches, a table, view or sequence declared with a
     quoted, case-sensitive name: through its dependencies, directly or not (a routine using a view of
-    "Emp"), or through a string of dynamic SQL naming it (21 Dec validation)."""
-    from app.migration.features import quoted_case_names, quoted_names_in_strings
+    "Emp"), or through dynamic SQL. With such names in the upload, a routine with any dynamic SQL is counted
+    too: what its strings reach cannot be told for sure ('"Em' || 'p"', DBMS_ASSERT.ENQUOTE_NAME), so a fix
+    for it is never verified against the folded names (21 Dec validation). One walk back from those
+    objects over the dependency graph: linear in its size."""
+    from collections import deque
 
-    by_id = {o.object_id: o for o in objects}
+    from app.migration.features import _DYNAMIC_SQL, mask_oracle, quoted_case_names, quoted_names_in_strings
+
     quoted = quoted_case_names(objects)
     found: dict[str, str] = {i: f"is {i}, declared as {d}" for i, d in quoted.items()}
     if not quoted:
         return found
-
-    def why(object_id: str, seen: frozenset[str]) -> str | None:
-        if object_id in found:
-            return found[object_id]
-        obj = by_id[object_id]
-        for ref in quoted_names_in_strings(obj.source_code, quoted):
-            return f"has dynamic SQL naming {ref}, declared as {quoted[ref]}"
+    users: dict[str, list[str]] = {}
+    for obj in objects:
         for ref in obj.depends_on:
-            if ref in quoted:
-                return f"uses {ref}, declared as {quoted[ref]}"
-            if ref in by_id and ref not in seen:
-                hit = why(ref, seen | {ref})
-                if hit:
-                    return f"uses {ref}, which {hit}"
-        return None
-
-    for object_id in by_id:
-        hit = why(object_id, frozenset({object_id}))
-        if hit:
-            found[object_id] = hit
+            users.setdefault(ref, []).append(obj.object_id)
+        if obj.object_id in found:
+            continue
+        named = quoted_names_in_strings(obj.source_code, quoted)
+        if named:
+            found[obj.object_id] = f"has dynamic SQL naming {named[0]}, declared as {quoted[named[0]]}"
+            continue
+        try:
+            dynamic = _DYNAMIC_SQL.search(mask_oracle(obj.source_code))
+        except ValueError:
+            dynamic = None
+        if dynamic:
+            found[obj.object_id] = ("has dynamic SQL, and the upload declares quoted, case-sensitive names "
+                                    f"({', '.join(sorted(quoted.values()))}) whose use in it cannot be ruled out")
+    queue = deque(found)
+    while queue:
+        node = queue.popleft()
+        for user in users.get(node, ()):
+            if user not in found:
+                found[user] = (f"uses {node}, declared as {quoted[node]}" if node in quoted
+                               else f"uses {node}, which {found[node]}")
+                queue.append(user)
     return found
 
 

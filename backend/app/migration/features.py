@@ -26,6 +26,7 @@ argument). Anything else that a member uses is REVIEW.
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -665,26 +666,25 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
     such a table and its target check could not be trusted, so it is missing with the reason, like the
     quoted table, and blocks only what uses it (21 Dec validation)."""
     tables = {o.object_id: o for o in objects if getattr(o.type, "value", o.type) == "table"}
+    referrers: dict[str, list[str]] = {}          # table id -> the tables whose foreign keys name it
+    for object_id, table in tables.items():
+        for ref in table.depends_on:
+            referrers.setdefault(ref, []).append(object_id)
     found: dict[str, str] = {}
-
-    def reaches(object_id: str, seen: frozenset[str]) -> str | None:
-        for ref in tables[object_id].depends_on:
-            if ref in quoted:
-                return ref
-            if ref in tables and ref not in seen:
-                hit = found.get(ref) or reaches(ref, seen | {ref})
-                if hit:
-                    return hit
-        return None
-
-    for object_id in tables:
-        if object_id not in quoted:
-            hit = reaches(object_id, frozenset({object_id}))
-            if hit:
-                found[object_id] = hit
+    queue = deque((q, q) for q in quoted)         # one walk back from the quoted tables: linear in the graph
+    while queue:
+        node, root = queue.popleft()
+        for user in referrers.get(node, ()):
+            if user not in quoted and user not in found:
+                found[user] = root
+                queue.append((user, root))
     return found
 
 
+#: Dynamic SQL in any form a string can reach a table through (wider than the DYNAMIC_SQL finding: also
+#: OPEN cursor FOR a string or variable). Used where a quoted-case name could hide in it (human_fix).
+_DYNAMIC_SQL = re.compile(r"\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\s*\.|\bOPEN\s+[\w$#.]+\s+FOR\s+(?!SELECT\b|WITH\b|\()",
+                          re.I)
 _MASKED_STRING = re.compile(r"'(x[x\n]*)'")
 
 
