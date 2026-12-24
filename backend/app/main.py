@@ -71,7 +71,9 @@ def _health() -> dict:
         checks["app_db"] = "ok"
     except Exception as exc:  # noqa: BLE001
         checks["app_db"] = f"error: {exc.__class__.__name__}"
-    checks["schema"] = revision.check(engine).message
+        checks["schema"] = "not checked"      # a second try would double the wait for an answer
+    else:
+        checks["schema"] = revision.check(engine).message
     try:
         redis.Redis.from_url(settings.REDIS_URL, socket_connect_timeout=2).ping()
         checks["redis"] = "ok"

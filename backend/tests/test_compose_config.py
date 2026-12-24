@@ -133,7 +133,10 @@ def test_health_stays_200_and_ready_is_503_while_a_dependency_is_down(monkeypatc
     from app import main
 
     class Down:
+        tries = 0
+
         def connect(self):
+            self.tries += 1
             raise ConnectionError("app-db went away")
 
     class Up:
@@ -142,10 +145,13 @@ def test_health_stays_200_and_ready_is_503_while_a_dependency_is_down(monkeypatc
 
     monkeypatch.setattr(main.redis.Redis, "from_url", staticmethod(lambda *a, **k: Up()))
     client = TestClient(main.app)
-    monkeypatch.setattr(main, "engine", Down())
+    down = Down()
+    monkeypatch.setattr(main, "engine", down)
     health, ready = client.get("/api/v1/health"), client.get("/api/v1/health/ready")
     assert health.status_code == 200 and health.json()["status"] == "degraded"
     assert ready.status_code == 503 and ready.json()["checks"]["app_db"] == "error: ConnectionError"
+    # one try per answer: during an outage a try can take seconds (Docker Desktop's name lookup)
+    assert down.tries == 2
 
     class Fine:
         def connect(self):
