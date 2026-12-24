@@ -7,6 +7,7 @@ basic metadata using regular expressions. It is not a complete PL/SQL compiler.
 
 from __future__ import annotations
 
+import functools
 import re
 from collections import defaultdict
 from dataclasses import dataclass, field
@@ -812,15 +813,29 @@ def _column_block(table_source: str) -> str:
     return "".join(out)
 
 
+@functools.lru_cache(maxsize=4096)
+def _name_patterns(name: str) -> tuple[re.Pattern, ...]:
+    """The compiled patterns the bare-call checks use for ``name``: compiled once per name, not once per
+    routine and name (160 parameterless functions took 18 s, almost all of it compiling; 24 Dec).
+    In order: declared local, loop index, column alias, use as an expression, ``name;``."""
+    pattern = name_regex(name)
+    return (
+        re.compile(rf"(?<![\w$#.\"]){pattern}\s+(?:CONSTANT\s+)?(?:IN\s+OUT\s+|IN\s+|OUT\s+)?"
+                   rf"[A-Za-z_][\w$#.]*(?:%(?:ROW)?TYPE)?\s*(?:\(|;|:=|,|\)|\bDEFAULT\b|\bNOT\b)", re.I),
+        re.compile(rf"\bFOR\s+{pattern}\s+IN\b", re.I),
+        re.compile(rf"\bAS\s+{pattern}(?![\w$#\"])", re.I),
+        re.compile(rf"(?<![\w$#.\"]){pattern}(?![\w$#\"])(?!\s*(?:\(|\.|:=|=>))", re.I),
+        re.compile(rf"(?<![\w$#.\"]){pattern}\s*;"),
+        re.compile(rf"(?<![\w$#.\"]){pattern}\s*\("),
+        re.compile(rf"(?<![\w$#.\"]){pattern}\s*(?:\(|;)"),
+    )
+
+
 def _hidden(code: str, name: str) -> bool:
     """Whether a parameter, variable or loop index of ``code`` is called ``name``: in Oracle it hides a
     function of that name, so ``name`` and ``name;`` there mean the local, not a call. Column aliases
     hide it only in their own statement (_aliased_here)."""
-    pattern = name_regex(name)
-    declared = re.compile(
-        rf"(?<![\w$#.\"]){pattern}\s+(?:CONSTANT\s+)?(?:IN\s+OUT\s+|IN\s+|OUT\s+)?"
-        rf"[A-Za-z_][\w$#.]*(?:%(?:ROW)?TYPE)?\s*(?:\(|;|:=|,|\)|\bDEFAULT\b|\bNOT\b)", re.I)
-    loop_index = re.compile(rf"\bFOR\s+{pattern}\s+IN\b", re.I)
+    declared, loop_index = _name_patterns(name)[:2]
     return bool(declared.search(code) or loop_index.search(code))
 
 
@@ -829,18 +844,37 @@ def _aliased_here(code: str, at: int, name: str) -> bool:
     ... ORDER BY cnt): there ``name`` is that column, as the translator decides per statement."""
     start, end = code.rfind(";", 0, at) + 1, code.find(";", at)
     statement = code[start:end if end >= 0 else len(code)]
-    return bool(re.search(rf"\bAS\s+{name_regex(name)}(?![\w$#\"])", statement, re.I))
+    return bool(_name_patterns(name)[2].search(statement))
 
 
-_STATEMENT_START = re.compile(r"(?:^|[;]|\b(?:BEGIN|THEN|ELSE|LOOP|DECLARE)\b)\s*$", re.I)
+_STATEMENT_START_WORDS = frozenset({"BEGIN", "THEN", "ELSE", "LOOP", "DECLARE"})
+_HEADER_WORDS = frozenset({"FUNCTION", "PROCEDURE", "END", "AS", "IS"})
+
+
+def _previous_token(code: str, at: int) -> str:
+    """What stands right before position ``at``, past any whitespace: "" at the start, the character if it
+    is not a word character, else the word (\\w, as a regex \\b sees it). Looks back only that far, where
+    a search of ``code[:at]`` would rescan the whole prefix for every match (24 Dec)."""
+    i = at
+    while i > 0 and code[i - 1].isspace():
+        i -= 1
+    if i == 0:
+        return ""
+    if not (code[i - 1].isalnum() or code[i - 1] == "_"):
+        return code[i - 1]
+    j = i
+    while j > 0 and (code[j - 1].isalnum() or code[j - 1] == "_"):
+        j -= 1
+    return code[j:i]
 
 
 def _called_with_semicolon(code: str, name: str) -> bool:
     """``name;``: as a statement it can only be a procedure call; inside an expression (``v := name;``)
     it is a call only when no local of that name hides the function."""
     hidden = None
-    for match in re.finditer(rf"(?<![\w$#.\"]){name_regex(name)}\s*;", code):
-        if _STATEMENT_START.search(code[:match.start()]):
+    for match in _name_patterns(name)[4].finditer(code):
+        before = _previous_token(code, match.start())
+        if before in ("", ";") or before.upper() in _STATEMENT_START_WORDS:
             return True
         if hidden is None:
             hidden = _hidden(code, name)
@@ -884,11 +918,10 @@ def _called_bare(code: str, name: str) -> bool:
     """Whether ``code`` (strings and comments blanked) uses function ``name`` without brackets, as an
     expression: not as a declaration, an assignment target, a named argument, a qualifier or a label,
     and not where a local of the same name hides it (``_hidden``)."""
-    pattern = name_regex(name)
     if _hidden(code, name):
         return False
-    use = re.compile(rf"(?<![\w$#.\"]){pattern}(?![\w$#\"])(?!\s*(?:\(|\.|:=|=>))", re.I)
-    return any(not re.search(r"\b(?:FUNCTION|PROCEDURE|END|AS|IS)\s*$", code[:m.start()], re.I)
+    use = _name_patterns(name)[3]
+    return any(_previous_token(code, m.start()).upper() not in _HEADER_WORDS
                and not _aliased_here(code, m.start(), name)
                for m in use.finditer(code))
 
@@ -980,6 +1013,8 @@ def resolve_object_dependencies(
             if dependency and dependency != obj.object_id:
                 dependencies.add(dependency)
 
+        code_lower = code.lower()
+
         # 4. Unqualified routine calls inside the same package, with or without arguments
         # (flush(1) or flush;), as in 4b. A qualified other_pkg.flush( is not this package's
         # member; step 3 handles qualified names (PR 1, G2). Names match by Oracle's rules:
@@ -990,7 +1025,7 @@ def resolve_object_dependencies(
             for (schema, package_name, routine_name), candidates in resolver.routines.items():
                 if schema != current or package_name != current_package:
                     continue
-                if re.search(rf"(?<![\w$#.\"]){name_regex(routine_name)}\s*(?:\(|;)", code):
+                if _name_patterns(routine_name)[6].search(code):
                     dependency = resolver.routine(routine_name, current_package, current)
                     if dependency and dependency != obj.object_id:
                         dependencies.add(dependency)
@@ -1002,7 +1037,9 @@ def resolve_object_dependencies(
                 continue
             if candidates[0] == obj.object_id:
                 continue
-            if re.search(rf"(?<![\w$#.\"]){name_regex(routine_name)}\s*\(", code):
+            if routine_name.lower() not in code_lower:   # every spelling of the name holds its letters: no
+                continue                                 # call possible (the checks below cost a regex each)
+            if _name_patterns(routine_name)[5].search(code):
                 dependencies.add(candidates[0])
             elif _called_with_semicolon(code, routine_name):
                 dependencies.add(candidates[0])   # log_run; (a call statement) or v := f; (unless a local hides it)

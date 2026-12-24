@@ -211,13 +211,15 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
 def _quoted_reach(objects) -> dict[str, str]:
     """{object id: why} for every object that is, or reaches, a table, view or sequence declared with a
     quoted, case-sensitive name: through its dependencies, directly or not (a routine using a view of
-    "Emp"), or through dynamic SQL. With such names in the upload, a routine with any dynamic SQL is counted
-    too: what its strings reach cannot be told for sure ('"Em' || 'p"', DBMS_ASSERT.ENQUOTE_NAME), so a fix
-    for it is never verified against the folded names (21 Dec validation). One walk back from those
-    objects over the dependency graph: linear in its size."""
+    "Emp"), or through SQL run from text. With such names in the upload, a routine that can run SQL given
+    as text (features.runs_sql_text: EXECUTE IMMEDIATE, OPEN ... FOR a string or variable, any DBMS_ / APEX_
+    / UTL_ package outside SQL_SAFE_PACKAGES) is counted: what it runs cannot be told for sure ('"Em' ||
+    'p"', DBMS_ASSERT.ENQUOTE_NAME), so a fix for it is never verified against the folded names. A string
+    that only mentions "Emp" in code that cannot run SQL text is not counted (21 and 24 Dec validation).
+    One walk back from those objects over the dependency graph: linear in its size."""
     from collections import deque
 
-    from app.migration.features import _DYNAMIC_SQL, mask_oracle, quoted_case_names, quoted_names_in_strings
+    from app.migration.features import quoted_case_names, quoted_names_in_strings, runs_sql_text
 
     quoted = quoted_case_names(objects)
     found: dict[str, str] = {i: f"is {i}, declared as {d}" for i, d in quoted.items()}
@@ -230,16 +232,19 @@ def _quoted_reach(objects) -> dict[str, str]:
         if obj.object_id in found:
             continue
         try:
-            named = quoted_names_in_strings(obj.source_code, quoted, bare=True)
-            dynamic = _DYNAMIC_SQL.search(mask_oracle(obj.source_code))
+            runs = runs_sql_text(obj.source_code)
+            named = quoted_names_in_strings(obj.source_code, quoted, bare=True) if runs else []
         except ValueError:                  # cannot be read: nothing can be ruled out (fails closed)
             found[obj.object_id] = "cannot be read to rule out a quoted, case-sensitive name in it"
             continue
         if named:
-            found[obj.object_id] = f"has a string naming {named[0]}, declared as {quoted[named[0]]}"
-        elif dynamic:
-            found[obj.object_id] = ("has dynamic SQL, and the upload declares quoted, case-sensitive names "
-                                    f"({', '.join(sorted(quoted.values()))}) whose use in it cannot be ruled out")
+            found[obj.object_id] = (f"has a string naming {named[0]}, declared as {quoted[named[0]]}, and can run "
+                                    f"SQL given as text ({runs})")
+        elif runs:
+            found[obj.object_id] = (f"has dynamic SQL ({runs}), and the upload declares quoted, case-sensitive "
+                                    f"names ({', '.join(sorted(set(quoted.values())))}) whose use in it cannot be "
+                                    "ruled out")
+        # a string that only mentions "Emp" (a message) in code that cannot run SQL text is harmless (24 Dec)
     queue = deque(found)
     while queue:
         node = queue.popleft()

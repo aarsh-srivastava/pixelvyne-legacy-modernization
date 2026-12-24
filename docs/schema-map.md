@@ -161,9 +161,11 @@ What happens to each kind of object (checked again on 21 Dec):
 | a quoted-case view itself | REVIEW (`QUOTED_NAME`) | `needs_human` |
 | a routine, view or trigger that uses it directly | REVIEW (`QUOTED_NAME`) | **blocked**: `not_converted`, `blocked_by` names it |
 | an object that reaches it through others (a routine using a view of `"Emp"`) | `rules` | **blocked**: `not_converted`, `blocked_by` names it |
-| a routine whose dynamic SQL names it (`EXECUTE IMMEDIATE '... "Emp"'`) | REVIEW (`QUOTED_NAME`, `DYNAMIC_SQL`) | `needs_human` (never converted) |
+| a routine that can run SQL given as text (`EXECUTE IMMEDIATE`, `OPEN rc FOR v_sql`, `DBMS_XMLGEN`, ...; see below), whether or not a string in it shows the name | REVIEW (`QUOTED_NAME`) | `needs_human` (never converted) |
 
-Blocked objects are never converted or tested; REVIEW objects go to a person. Neither can pass. In detail:
+Blocked objects are never converted or tested; REVIEW objects go to a person, so neither passes on its own
+(these rules apply only while the upload declares a quoted-case name; nothing changes for other uploads). In
+detail:
 
 * the prepared-target check does not look for the object, or for a table whose foreign keys lead to it (a
   folded name could find another table): each is `missing` with the reason and blocks only what uses it, and
@@ -171,26 +173,25 @@ Blocked objects are never converted or tested; REVIEW objects go to a person. Ne
 * the M3a plan refuses it, and any table whose foreign key references it (the earlier name check looked only
   at the folded id, so `"Emp"` would have been planned as `public.emp`);
 * a human fix is refused before any check for the object, for anything that reaches it directly or through
-  other objects, and for a routine whose dynamic SQL names it or could (below), because the harness cannot
+  other objects, and for a routine that can run SQL given as text (below), because the harness cannot
   see it; when a fix
   for another object is verified, a connected object that reaches it is not re-tested, and the verdict says so;
 * the harness never samples, seeds or watches it; a table whose foreign keys lead to it is not watched
   either (its rows may still be sampled, but everything that uses it is blocked, so no test reads them);
   `record_generic.py` does not record the routines that use it directly (it prints which, and why);
-* the dynamic-SQL check is conservative. The declared name (`"Emp"`) anywhere in a string literal gives a
-  REVIEW finding. While the upload declares any quoted-case name, a human fix is also refused for:
-  * a routine with a string holding the name, quoted or not, as a whole word (`'Emp'` in
-    `CHR(34) || 'Emp' || CHR(34)` or `DBMS_ASSERT.ENQUOTE_NAME('Emp')`);
-  * a routine with any dynamic SQL: `EXECUTE IMMEDIATE`; `DBMS_SQL`, `DBMS_XMLGEN`, `DBMS_XMLQUERY`,
-    `DBMS_XMLSTORE`, `DBMS_SCHEDULER`, `DBMS_JOB`, `DBMS_DDL`; `DBMS_UTILITY.EXEC_DDL_STATEMENT`; and
-    `OPEN cursor FOR` a string or a variable. A static `OPEN cursor FOR SELECT` / `WITH` is not counted,
-    however it is laid out;
-  * a routine whose source cannot be read;
-  * anything that uses one of these, directly or not.
-
-  A name built at run time (`'"Em' || 'p"'`) cannot be ruled out, so the rule goes by what the routine can
-  do. Not covered: a routine that only writes to a table whose trigger runs such SQL. That routine is blocked
-  in a run anyway (it gets no fix ticket), because its table's trigger is in its failure path.
+* SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
+  `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
+  it has `EXECUTE IMMEDIATE`, `DBMS_UTILITY.EXEC_DDL_STATEMENT`, `OPEN cursor FOR` a string or a variable, or
+  a call into any Oracle-supplied package (`DBMS_...`, `APEX_...`, `UTL_...`, also written `SYS.` or quoted)
+  except these, examined and unable to run SQL text: `DBMS_OUTPUT`, `DBMS_LOB`, `DBMS_RANDOM`, `DBMS_LOCK`,
+  `DBMS_APPLICATION_INFO`, `DBMS_ASSERT`, `DBMS_CRYPTO`, `DBMS_UTILITY` (but its `EXEC_DDL_STATEMENT` counts),
+  `UTL_RAW`, `UTL_ENCODE`, `UTL_I18N`. Any other such package counts until it is examined. A static
+  `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks) does not count. Such a
+  routine goes to REVIEW in a run; a human fix is refused for it, for anything that uses it, directly or not,
+  and for a routine whose source cannot be read. A string that only mentions the name (`'Emp not found'`) in
+  code that cannot run SQL text changes nothing. Not covered: a routine that only writes to a table whose
+  trigger runs such SQL. That routine is blocked in a run (it gets no fix ticket), because the trigger, which
+  goes to REVIEW, is in its failure path.
 * a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
   with "the upload declares "Emp"", never "in no uploaded file".
 

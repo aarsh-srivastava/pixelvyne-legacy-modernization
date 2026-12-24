@@ -570,14 +570,21 @@ def detect_features(
             declared = (unsupported or {}).get(object_id)
             if declared is not None:
                 report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(object_id, declared, own=i == 0))
-        try:
-            in_strings = quoted_names_in_strings(source, unsupported or {})
-        except ValueError:                  # unreadable: UNREADABLE is already a REVIEW finding above
-            in_strings = []
-        for object_id in in_strings:
-            if object_id not in references:     # dynamic SQL naming "Emp": no dependency records it
+        if unsupported:      # quoted case-sensitive names are uploaded: SQL run from text could reach them
+            try:
+                runs = runs_sql_text(source)
+                named = [i for i in quoted_names_in_strings(source, unsupported, bare=True) if i not in references]
+            except ValueError:              # unreadable: UNREADABLE is already a REVIEW finding above
+                runs, named = None, []
+            if runs and named:              # dynamic SQL naming "Emp": no dependency records it
                 report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(
-                    object_id, (unsupported or {})[object_id], own=False, how="names in a string"))
+                    named[0], unsupported[named[0]], own=False, how="names in a string"))
+            elif runs:                      # OPEN rc FOR v_sql, DBMS_XMLSAVE...: what it runs cannot be told
+                report.add(QUOTED_NAME, Handling.REVIEW, (
+                    f"it can run SQL given as text ({runs}), and the upload declares quoted, case-sensitive names "
+                    f"({', '.join(sorted(set(unsupported.values())))}) that such SQL could reach; PixelVyne cannot "
+                    "test them safely yet"))
+            # A string that only mentions "Emp" (a message) in code that cannot run SQL text changes nothing
         own_package = packages.get(package.lower()) if package else None
         invoker = _INVOKER_RIGHTS.search(masked) or (own_package is not None and own_package.invoker_rights)
         if invoker and _several_schemas(references):
@@ -685,17 +692,51 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
     return found
 
 
-#: Dynamic SQL in any form a string can reach a table through (wider than the DYNAMIC_SQL finding): EXECUTE
-#: IMMEDIATE, DBMS_SQL, the packages that run SQL or DDL given as text, and OPEN cursor FOR a string or a
-#: variable (never a static SELECT / WITH, however it is laid out: the whitespace match is possessive).
-#: Used where a quoted-case name could hide in it (human_fix), with quoted_names_in_strings(bare=True).
+#: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE,
+#: DBMS_UTILITY.EXEC_DDL_STATEMENT, and OPEN cursor FOR a string or a variable (never a static SELECT /
+#: WITH, however it is laid out: the whitespace match is possessive). Packages: _SQL_TEXT_PACKAGE.
 _DYNAMIC_SQL = re.compile(
     r"\bEXECUTE\s+IMMEDIATE\b"
-    r"|\bDBMS_(?:SQL|XMLGEN|XMLQUERY|XMLSTORE|SCHEDULER|JOB|DDL)\s*\."
     r"|\bDBMS_UTILITY\s*\.\s*EXEC_DDL_STATEMENT\b"
-    r"|\bOPEN\s+(?:[\w$#.]+|\"(?:[^\"]|\"\")+\")\s+FOR\s++(?!SELECT\b|WITH\b|\(\s*+(?:SELECT|WITH)\b)",
+    r"|\bOPEN\s+(?:[\w$#]+|\"(?:[^\"]|\"\")+\")(?:\s*\.\s*(?:[\w$#]+|\"(?:[^\"]|\"\")+\"))*\s+FOR\s++"
+    r"(?!(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#]))",
     re.I)
-_MASKED_STRING = re.compile(r"'(x[x\n]*)'")
+
+#: A call into an Oracle-supplied package (DBMS_*, APEX_*, UTL_*, also SYS. and quoted). Many of them run
+#: SQL text (DBMS_SQL, DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC, DBMS_SCHEDULER, ...), and
+#: new ones keep appearing, so while an upload declares quoted case-sensitive names every such package
+#: counts as able to run SQL text, except the few in SQL_SAFE_PACKAGES (24 Dec).
+_SQL_TEXT_PACKAGE = re.compile(
+    r"(?<![\w$#.\"])(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL)_[A-Za-z0-9_$#]*)\"?\s*\.", re.I)
+
+#: Oracle packages examined and found unable to run SQL text, so a call to one never counts (24 Dec):
+#: DBMS_OUTPUT (text output), DBMS_LOB (LOB locators), DBMS_RANDOM, DBMS_LOCK (sleep, user locks),
+#: DBMS_APPLICATION_INFO (session labels), DBMS_ASSERT (checks and quotes names, runs nothing), DBMS_CRYPTO
+#: (hashes, encryption), DBMS_UTILITY (timing, error stacks, name parsing; its EXEC_DDL_STATEMENT is
+#: counted by _DYNAMIC_SQL), UTL_RAW, UTL_ENCODE and UTL_I18N (byte and character conversions). Any other
+#: DBMS_ / APEX_ / UTL_ package counts until examined.
+SQL_SAFE_PACKAGES = frozenset({
+    "DBMS_OUTPUT", "DBMS_LOB", "DBMS_RANDOM", "DBMS_LOCK", "DBMS_APPLICATION_INFO", "DBMS_ASSERT",
+    "DBMS_CRYPTO", "DBMS_UTILITY", "UTL_RAW", "UTL_ENCODE", "UTL_I18N"})
+
+_MASKED_STRING = re.compile(r"'([x\n]+)'")       # a blanked string literal, also one starting with a newline
+
+
+def runs_sql_text(source: str) -> str | None:
+    """What in ``source`` can run SQL given as text, named for a reason ("EXECUTE IMMEDIATE",
+    "DBMS_XMLSAVE", "OPEN ... FOR a string or variable"), or None. Unreadable source raises ValueError:
+    the caller decides (both callers fail closed)."""
+    masked = mask_oracle(source)
+    match = _DYNAMIC_SQL.search(masked)
+    if match:
+        word = " ".join(match.group(0).split()).upper()
+        return ("OPEN ... FOR a string or variable" if word.startswith("OPEN") else
+                "DBMS_UTILITY.EXEC_DDL_STATEMENT" if word.startswith("DBMS_UTILITY") else "EXECUTE IMMEDIATE")
+    for package in _SQL_TEXT_PACKAGE.finditer(masked):
+        name = package.group(1).upper()
+        if name not in SQL_SAFE_PACKAGES:
+            return name
+    return None
 
 
 def quoted_names_in_strings(source: str, quoted: Mapping[str, str], *, bare: bool = False) -> list[str]:

@@ -1059,3 +1059,128 @@ def test_the_quoted_name_walks_stay_fast_on_dense_graphs():
     assert time.perf_counter() - started < 2
     assert len(found) == 14 * 4 and len(reach) == 14 * 4 + 1
     assert set(nothing) == {"function:legacy.q"} and fk_nothing == {}
+
+
+# ================================================================== 24 Dec: final round
+
+def test_parsing_many_parameterless_functions_compiles_each_name_once_and_stays_fast():
+    # #52's bare-call checks compiled new patterns for every routine and name pair: 160 parameterless
+    # functions took 18 s against 0.2 s on main (24 Dec). Patterns are now compiled once per name, and a
+    # name a routine never mentions is skipped before any regex.
+    import time
+
+    import app.parsers.oracle_parser as parser
+
+    funcs = "".join(f"CREATE OR REPLACE FUNCTION f{i} RETURN NUMBER AS\nBEGIN\n  RETURN {i};\nEND;\n/\n"
+                    for i in range(160))
+    calls = "".join(f"CREATE OR REPLACE FUNCTION g{i} RETURN NUMBER AS\n  v NUMBER;\nBEGIN\n  v := g{i - 1} + 1;"
+                    "\n  RETURN v;\nEND;\n/\n" for i in range(1, 160))
+    calls = "CREATE OR REPLACE FUNCTION g0 RETURN NUMBER AS\nBEGIN\n  RETURN 0;\nEND;\n/\n" + calls
+    parser._name_patterns.cache_clear()
+    started = time.perf_counter()
+    with schema_map_in_use({"legacy": "public"}):
+        plain = parse_sources_detailed({"f.sql": funcs}).objects
+        chain = parse_sources_detailed({"g.sql": calls}).objects
+    elapsed = time.perf_counter() - started
+    assert parser._name_patterns.cache_info().misses <= 320          # once per name, never per pair
+    assert all(not o.depends_on for o in plain)
+    by_name = {o.name: o for o in chain}
+    assert by_name["g7"].depends_on == ["function:legacy.g6"]       # bare calls still found
+    assert by_name["g0"].depends_on == []
+    assert elapsed < 2, f"parsing took {elapsed:.1f} s"
+
+
+def test_the_bare_call_lookback_matches_the_old_prefix_search():
+    # _previous_token replaces regex searches over code[:at] (24 Dec): same answers on the edge cases
+    from app.parsers.oracle_parser import _called_bare, _called_with_semicolon
+
+    cases = [("BEGIN F; END;", True, True), ("v := F;", True, True), ("F NUMBER; BEGIN v := F; END;", False, False),
+             ("FUNCTION F RETURN NUMBER", False, False), ("x AS F", False, False), ("x$AS F + 1", False, False),
+             ("THIS F + 1", True, False), ("RETURN F + 1;", True, False), ("pkg.F;", False, False),
+             ("SELECT 1 AS F FROM dual ORDER BY F;", False, False), ("ELSE\n   F;", True, True),
+             ("END F;", False, True), ("v := 1;\n\n  F;", True, True)]   # answers of the old code (8a99159)
+    for code, bare, semicolon in cases:
+        assert _called_bare(code, "F") is bare, code
+        assert _called_with_semicolon(code, "F") is semicolon, code
+
+
+def _with_routine(body, declare="v NUMBER; rc SYS_REFCURSOR; v_sql VARCHAR2(400);"):
+    code = f"CREATE OR REPLACE FUNCTION f_x RETURN NUMBER AS {declare} BEGIN {body}; RETURN 1; END;\n/\n"
+    with schema_map_in_use({"legacy": "public"}):
+        return parse_sources_detailed({**FK_TO_QUOTED, "x.sql": code}).objects
+
+
+@pytest.mark.parametrize("body, what", [
+    ("v := DBMS_XMLSAVE.NEWCONTEXT(INITCAP('emp'))", "DBMS_XMLSAVE"),
+    ("DBMS_PARALLEL_EXECUTE.RUN_TASK('t', sql_stmt => v_sql, language_flag => 1)", "DBMS_PARALLEL_EXECUTE"),
+    ("v := APEX_EXEC.OPEN_QUERY_CONTEXT(p_sql_query => v_sql)", "APEX_EXEC"),
+    ("v := \"DBMS_SQL\".OPEN_CURSOR", "DBMS_SQL"),
+    ("v := SYS.\"DBMS_SQL\".OPEN_CURSOR", "DBMS_SQL"),
+    ("UTL_FILE.FCLOSE_ALL", "UTL_FILE"),                       # not examined: counts
+    ("OPEN rc FOR (v_sql); CLOSE rc", "OPEN ... FOR a string or variable"),
+])
+def test_a_fix_is_refused_for_any_package_or_form_that_can_run_sql_text(body, what):
+    # 24 Dec: DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE and APEX_EXEC fixes were verified against public.emp
+    from app.orchestration.human_fix import _quoted_reach
+
+    reach = _quoted_reach(_with_routine(body))
+    assert f"({what})" in reach["function:legacy.f_x"]
+
+
+@pytest.mark.parametrize("body", [
+    "DBMS_OUTPUT.PUT_LINE('Emp count: ' || 1)",
+    "RAISE_APPLICATION_ERROR(-20001, '\"Emp\" not found')",
+    "v := DBMS_UTILITY.GET_TIME; DBMS_OUTPUT.PUT_LINE(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE)",
+    "v := DBMS_LOB.GETLENGTH(EMPTY_CLOB()) + DBMS_RANDOM.VALUE",
+    "v := LENGTH(DBMS_ASSERT.ENQUOTE_NAME('Emp', FALSE))",
+    "OPEN rc FOR ((SELECT id FROM plain)); CLOSE rc",
+])
+def test_harmless_code_mentioning_a_quoted_name_is_neither_refused_nor_sent_to_review(body):
+    # 24 Dec: a message naming "Emp" in code that cannot run SQL text cannot reach the table
+    from app.migration.features import QUOTED_NAME, quoted_case_names
+    from app.orchestration.human_fix import _quoted_reach
+
+    objects = _with_routine(body)
+    f_x = next(o for o in objects if o.name == "f_x")
+    assert "function:legacy.f_x" not in _quoted_reach(objects)
+    with schema_map_in_use({"legacy": "public"}):
+        report = detect_features(f_x.source_code, references=[f_x.object_id, *f_x.depends_on],
+                                 unsupported=quoted_case_names(objects))
+    assert not [f for f in report.findings if f.feature == QUOTED_NAME]
+
+
+@pytest.mark.parametrize("body", [
+    "v_sql := '\n  SELECT COUNT(*) FROM \"Emp\"'; OPEN rc FOR v_sql; CLOSE rc",       # string starts with a newline
+    "v_sql := 'SELECT COUNT(*) FROM \"Em' || 'p\"'; OPEN rc FOR v_sql; CLOSE rc",     # split name
+    "OPEN rc FOR v_sql; CLOSE rc",                                                    # nothing visible at all
+])
+def test_a_cursor_opened_for_sql_text_goes_to_review_while_quoted_names_are_uploaded(body):
+    # 24 Dec: these went to the Gemini route
+    from app.orchestration.run_result import routes_for
+
+    with schema_map_in_use({"legacy": "public"}):
+        objects = _with_routine(body)
+        routes = routes_for(objects)
+        plain = parse_sources_detailed({"t.sql": "CREATE TABLE plain (id NUMBER PRIMARY KEY);\n",
+                                        "x.sql": f"CREATE OR REPLACE FUNCTION f_x RETURN NUMBER AS v NUMBER; "
+                                                 f"rc SYS_REFCURSOR; v_sql VARCHAR2(400); BEGIN {body}; RETURN 1; "
+                                                 "END;\n/\n"}).objects
+        without_quoted = routes_for(plain)
+    assert routes["function:legacy.f_x"].value == "review"
+    assert without_quoted["function:legacy.f_x"].value == "gemini"      # no quoted names: unchanged
+
+
+def test_a_newline_first_string_is_seen():
+    from app.migration.features import quoted_names_in_strings
+
+    assert quoted_names_in_strings("v := '\n SELECT * FROM \"Emp\"';", {"table:legacy.emp": '"Emp"'}) == [
+        "table:legacy.emp"]
+
+
+def test_the_packages_that_never_count_are_the_documented_few():
+    from app.migration.features import SQL_SAFE_PACKAGES
+
+    assert SQL_SAFE_PACKAGES == {"DBMS_OUTPUT", "DBMS_LOB", "DBMS_RANDOM", "DBMS_LOCK", "DBMS_APPLICATION_INFO",
+                                 "DBMS_ASSERT", "DBMS_CRYPTO", "DBMS_UTILITY", "UTL_RAW", "UTL_ENCODE", "UTL_I18N"}
+    text = open(Path(__file__).resolve().parents[2] / "docs" / "schema-map.md").read()
+    assert all(f"`{p}`" in text for p in SQL_SAFE_PACKAGES)
