@@ -1,0 +1,180 @@
+# CLAUDE.md
+
+Instructions for coding agents working in this repository. Setup and the roadmap are in
+[README.md](README.md); this file holds what is easy to get wrong.
+
+Last checked against `main` at `73429db` on 23 Dec 2026. If the code disagrees with this file, trust
+the code and fix this file in its own pull request.
+
+## What the product must never do
+
+PixelVyne migrates Oracle SQL and PL/SQL to PostgreSQL and shows evidence that the result behaves the
+same. **A false success is the worst possible bug.** In every change:
+
+- Do not report an object as migrated because it was converted, deployed or tested superficially. If
+  behaviour cannot be established, the object ends in review, refused, missing or needs a human.
+- Do not drop a constraint, column, object or dependency silently, and do not invent one.
+- Do not guess when a name is ambiguous. Keep it unresolved and stop the object that uses it.
+- "No test ran" is not "passed". Every discovered object has exactly one outcome and a reason.
+- One bad object blocks what depends on it, not the independent objects in the run.
+- PostgreSQL tests passing says nothing about live Oracle. Oracle's side of the tests is recorded or
+  written by hand, so never describe a green suite as proof of Oracle equivalence.
+
+## How a run works
+
+`api/runs.py` → `orchestration/migration_runs.py` (freezes the inputs, queues a Celery job) →
+`live_engine.run_configured_engine` (picks the engine from `PV_ENGINE`) →
+`PipelineEngine.run_migration` in `orchestration/pipeline.py`. All paths are under `backend/app/`.
+
+1. **Analyse**, with no database: `parsers/` builds objects and dependencies, `migration/features.py`
+   decides how each can be converted, `orchestration/readiness.py` reports what must stop.
+2. **Check the target**: `migration/prepared_target.py` compares the prepared tables and sequences
+   with the uploaded Oracle DDL. A mismatch makes the whole run `not_run`. `schema/ddl.py` can plan
+   tables from Oracle DDL, but nothing executes that plan yet.
+3. **Convert, deploy, test, repair**, in dependency order: `migration/converter.py` (rules first,
+   Gemini only if enabled), `migration/postgres_deployer.py`, `validation/`, and
+   `orchestration/repair_loop.py`.
+4. **Report**: `orchestration/run_result.py` assembles a `MigrationRun`, `reporting/` renders it. An
+   expert's fix for a ticket is checked by `orchestration/human_fix.py`.
+
+Facts that span several files:
+
+- `contracts/` (Pydantic) is the seam between the platform, the engine and the frontend. Build and
+  split object ids only with `contracts/object_ids.py`. The rules are in
+  [contracts/README.md](contracts/README.md).
+- The `demo` engine runs the real pipeline on a throwaway target, with recorded Oracle answers and
+  Gemini off. The `live` engine executes the original code on Oracle.
+- Converted code is untrusted. It is deployed as `pv_deployer` and run as `pv_runner`, never as a
+  superuser. Do not widen either role.
+- `services/llm_service.py` is the only code that calls Gemini.
+- The run or fix row is the truth and its job row only mirrors it. See
+  [docs/run-and-job-lifecycle.md](docs/run-and-job-lifecycle.md).
+- Logs carry an exception's type or `safe_errors.describe(exc)`, never its message, which can hold
+  credentials.
+
+## Commands
+
+Backend, from `backend/`, with Python 3.12 or 3.13 and `pip install -r requirements.txt ruff==0.16.9`:
+
+```bash
+export PV_ENV=development
+# Full suite. The URL must be a superuser on a throwaway PostgreSQL 16 (port 5440 is an example).
+PV_REQUIRE_DB=1 PV_TEST_ADMIN_URL=postgresql://pvci:pvci@localhost:5440/postgres \
+  python -m pytest -q -p no:cacheprovider
+# Offline suite: a dead address, so database tests skip.
+PV_TEST_ADMIN_URL=postgresql://offline:offline@127.0.0.1:1/none python -m pytest -q -p no:cacheprovider
+# One file, or one test (set PV_TEST_ADMIN_URL here too).
+python -m pytest -q tests/test_object_ids.py
+python -m pytest -q -k test_the_real_engine_runs_the_uploaded_sample_through_the_api
+ruff check . ../scripts --config ruff.toml
+```
+
+Frontend, from `frontend/`, with Node 22 and `npm ci`:
+
+```bash
+npx tsc -b && npm run lint && npm test && npm run build
+npx vitest run src/test/login.test.tsx     # one file
+```
+
+CI runs all of this, plus `git diff --check`, gitleaks, pip-audit and npm audit. It does not run the
+browser tests in [e2e/](e2e/README.md). Do not run `ruff format`: it would rewrite most of the backend.
+
+## Testing traps
+
+- **Always set `PV_TEST_ADMIN_URL`.** Unset, it defaults to `localhost:5433`, the Compose `target-db`.
+  The tests would create databases there and reset the `pv_deployer` and `pv_runner` passwords.
+- **Set `PV_REQUIRE_DB=1`** for any result you report. Without it, database tests skip when PostgreSQL
+  is unreachable and the suite still looks green. The README's `docker compose run --rm api pytest`
+  has this problem, because nothing listens on port 5433 inside that container.
+- Run one full suite at a time per PostgreSQL server. The roles are shared by the whole server.
+- One skip is expected: "sample 2" in `test_routes_use_uploaded_names_h1.py` is not in the repository.
+- `backend/tests/fixtures/migration_run_sample.json` is also imported by the frontend tests, so run
+  both suites when it changes. Regenerate it with `scripts/build_run_fixture.py`, never by hand.
+- A regression test must fail on the old code. Run it there and say so.
+- `parsers/oracle_parser.py` and `migration/features.py` affect every object. After any edit, run the
+  full suite, and check that the sample in `samples/oracle/` still routes the same way.
+
+## Databases, Docker and outside services
+
+- Use throwaway local databases only. Never test or migrate against a shared, production or existing
+  project database.
+- **Starting the `api` service migrates its database.** Both Compose stacks run `alembic upgrade head`
+  at start. If a branch adds a migration, use a separate Compose project and volume; `main` cannot
+  start on a database that is ahead of it.
+- Existing PixelVyne containers, images, volumes, databases, backups and build cache are protected, as
+  is every other project on the machine. Do not run `docker compose down -v`, any `prune`, or a
+  delete. `scripts/smoke_compose.sh` and `.ps1` use their own `pvsmoke` project.
+- Do not start, stop or restart the PixelVyne stack or Docker Desktop just to investigate something, and
+  do not assume the stack is running. Read-only inspection is fine.
+- Do not call live Oracle or Gemini without approval for that specific use.
+
+## Ask before changing
+
+Aarsh owns the project. Aarsh's GPT makes the engineering decisions within Aarsh's authority, and Aarsh
+passes them on. Decide routine implementation details yourself, and get a decision first for:
+
+- `contracts/`, API behaviour, statuses, or what routes to review.
+- Schema identity, migration semantics, security, roles, or architecture.
+- `reporting/migration_report.py`, `samples/oracle/`, recorded answers, fixtures, `KNOWN_NON_PASSES`.
+- `backend/alembic/versions/`, Compose files, `deploy/`, and the CI workflow.
+
+These need Aarsh's explicit approval every time, and an earlier approval does not carry over: merging,
+deploying, changing a shared or production database, running a real migration, changing credentials
+or repository access, deleting Docker resources or data, and rewriting git history.
+
+## Working alongside other agents
+
+Several people and agents share this repository, and sometimes the same machine:
+
+- Tarun's Claude owns #49 to #53, including the final corrective round in #53.
+- Aarsh's Claude owns newly assigned work, such as D1, D2 and D3 below. Those start from the final #53
+  head, once it is confirmed and independently reviewed. D4, which makes database migrations an explicit
+  step instead of part of API startup, is a separate pull request from `main`.
+
+Rules for both:
+
+- Before starting, check the branch, `git status`, `HEAD` and the open pull requests.
+- One task, one branch, one draft pull request. Never push to `main` or to a branch you do not own.
+- Uncommitted changes you did not make belong to someone else. Do not reset, clean, stash or
+  overwrite them. If two tasks need the same files, stop and report it.
+- A new defect found along the way becomes a separate task, not part of the current change.
+- Keep commit messages and pull requests about the change. Do not add AI attribution, co-author or
+  "generated by" lines, or agent names in branch names.
+- New commits use Aarsh's current git identity. Inspect the configured name and email first. If they
+  differ, set the ones Aarsh confirmed for this repository only, never globally. If you do not know
+  them, ask. Leave existing commits as they are.
+
+When you report work, give the base and head SHAs, the changed files, the exact commands with passed,
+failed and skipped counts, CI status, known limitations and anything uncommitted. Say for each claim
+whether you verified it, someone reported it, you inferred it, or it was not checked.
+
+## Not merged yet: schema maps (#49 to #53)
+
+`main` handles one Oracle schema per upload. Mapping several schemas exists only in draft pull requests
+#49 to #53, which build on each other. Read them, but do not push to them unless you own them.
+They change the parser, routing, planner and pipeline heavily, so agree on a base with Aarsh before
+touching those areas. Their rules are in `docs/schema-map.md` on `feat/schema-map-corrections`:
+
+- An unmapped schema never falls back to `public`, and the same name in two schemas is two objects.
+- Each run keeps its own snapshot of the map. Editing a project's map never changes an existing run.
+- Synonyms are not followed. Quoted mixed-case names and schema/package clashes are never guessed.
+
+D4 is reviewed and presented to Aarsh for approval before #49 is merged. That order is not permission to
+merge: only Aarsh authorises merges.
+
+Delete this section when they merge, and document the merged behaviour above.
+
+## Known defects, not fixed
+
+This is the backlog. Do not rely on these cases working, and do not fix one inside an unrelated change.
+Each needs its own approved task and pull request.
+
+- **D1, lost keys.** The DDL reader (`migration/prepared_target.py`) loses unnamed table-level primary,
+  unique and foreign keys, and keys added with `ALTER TABLE`. A target that lacks them can be reported as
+  matching.
+- **D2, mixed files.** The DDL reader finds no tables in a file that also contains PL/SQL.
+- **D3, foreign keys to an unmapped schema.** One table with such a key makes the whole run `not_run`,
+  instead of stopping only that table and what depends on it. On `main` this applies to a key into any
+  other schema. On #53 it applies to schemas that are not in the map.
+- Columns `"Name"` and `"NAME"` are merged into one.
+- The parser does not find `CREATE FORCE VIEW` or global temporary tables.
