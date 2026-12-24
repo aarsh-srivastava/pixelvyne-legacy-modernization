@@ -1013,7 +1013,7 @@ def resolve_object_dependencies(
             if dependency and dependency != obj.object_id:
                 dependencies.add(dependency)
 
-        code_lower = code.lower()
+        code_lower, ascii_code = code.lower(), code.isascii()
 
         # 4. Unqualified routine calls inside the same package, with or without arguments
         # (flush(1) or flush;), as in 4b. A qualified other_pkg.flush( is not this package's
@@ -1037,8 +1037,9 @@ def resolve_object_dependencies(
                 continue
             if candidates[0] == obj.object_id:
                 continue
-            if routine_name.lower() not in code_lower:   # every spelling of the name holds its letters: no
-                continue                                 # call possible (the checks below cost a regex each)
+            if ascii_code and routine_name.isascii() and routine_name.lower() not in code_lower:
+                continue    # in ASCII text every spelling of the name holds its letters: no call possible
+                            # (the checks below cost a regex each; non-ASCII text: (?i) also folds ı, ſ...)
             if _name_patterns(routine_name)[5].search(code):
                 dependencies.add(candidates[0])
             elif _called_with_semicolon(code, routine_name):

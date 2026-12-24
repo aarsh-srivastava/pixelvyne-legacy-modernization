@@ -161,7 +161,7 @@ What happens to each kind of object (checked again on 21 Dec):
 | a quoted-case view itself | REVIEW (`QUOTED_NAME`) | `needs_human` |
 | a routine, view or trigger that uses it directly | REVIEW (`QUOTED_NAME`) | **blocked**: `not_converted`, `blocked_by` names it |
 | an object that reaches it through others (a routine using a view of `"Emp"`) | `rules` | **blocked**: `not_converted`, `blocked_by` names it |
-| a routine that can run SQL given as text (`EXECUTE IMMEDIATE`, `OPEN rc FOR v_sql`, `DBMS_XMLGEN`, ...; see below), whether or not a string in it shows the name | REVIEW (`QUOTED_NAME`) | `needs_human` (never converted) |
+| a routine that can run SQL given as text (`EXECUTE IMMEDIATE`, `OPEN rc FOR v_sql`, `DBMS_XMLGEN`, ...), or has a string naming it outside a message (see below) | REVIEW (`QUOTED_NAME`) | `needs_human` (never converted) |
 
 Blocked objects are never converted or tested; REVIEW objects go to a person, so neither passes on its own
 (these rules apply only while the upload declares a quoted-case name; nothing changes for other uploads). In
@@ -181,17 +181,27 @@ detail:
   `record_generic.py` does not record the routines that use it directly (it prints which, and why);
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
-  it has `EXECUTE IMMEDIATE`, `DBMS_UTILITY.EXEC_DDL_STATEMENT`, `OPEN cursor FOR` a string or a variable, or
-  a call into any Oracle-supplied package (`DBMS_...`, `APEX_...`, `UTL_...`, also written `SYS.` or quoted)
-  except these, examined and unable to run SQL text: `DBMS_OUTPUT`, `DBMS_LOB`, `DBMS_RANDOM`, `DBMS_LOCK`,
-  `DBMS_APPLICATION_INFO`, `DBMS_ASSERT`, `DBMS_CRYPTO`, `DBMS_UTILITY` (but its `EXEC_DDL_STATEMENT` counts),
-  `UTL_RAW`, `UTL_ENCODE`, `UTL_I18N`. Any other such package counts until it is examined. A static
-  `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks) does not count. Such a
-  routine goes to REVIEW in a run; a human fix is refused for it, for anything that uses it, directly or not,
-  and for a routine whose source cannot be read. A string that only mentions the name (`'Emp not found'`) in
-  code that cannot run SQL text changes nothing. Not covered: a routine that only writes to a table whose
-  trigger runs such SQL. That routine is blocked in a run (it gets no fix ticket), because the trigger, which
-  goes to REVIEW, is in its failure path.
+  it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable, or a call into a package with one of
+  the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
+  (also written `SYS.` or quoted; a local package with such a name counts too). Examined and not counted:
+  all of `DBMS_OUTPUT`, `DBMS_LOB`, `DBMS_RANDOM`, `DBMS_LOCK`, `DBMS_APPLICATION_INFO`, `DBMS_CRYPTO`,
+  `UTL_RAW`, `UTL_ENCODE`, `UTL_I18N`, `UTL_FILE`, `UTL_SMTP`, `UTL_MAIL`; and only these members of
+  `DBMS_UTILITY` (`FORMAT_ERROR_BACKTRACE`, `FORMAT_ERROR_STACK`, `FORMAT_CALL_STACK`, `GET_TIME`,
+  `GET_CPU_TIME`, `GET_HASH_VALUE`, `COMMA_TO_TABLE`, `TABLE_TO_COMMA`, `NAME_TOKENIZE`, `DB_VERSION`,
+  `PORT_STRING`, `CURRENT_INSTANCE`) and of `DBMS_ASSERT` (`NOOP`, `ENQUOTE_NAME`, `ENQUOTE_LITERAL`,
+  `SIMPLE_SQL_NAME`, `QUALIFIED_SQL_NAME`). Any other package or member, such as
+  `DBMS_UTILITY.EXEC_DDL_STATEMENT` or `ANALYZE_SCHEMA`, counts until it is examined. A static
+  `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks) does not count.
+* a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or
+  bare (`'Emp'`) for human fixes, because code inside or outside the upload could run it
+  (`util_pkg.exec_sql('DELETE FROM "Emp"')`). The one exception is a string passed straight to a message
+  call (`DBMS_OUTPUT.PUT` / `PUT_LINE`, `RAISE_APPLICATION_ERROR`, `DBMS_APPLICATION_INFO.SET_MODULE` /
+  `SET_ACTION` / `SET_CLIENT_INFO`), such as `'Emp not found'`: a message cannot be run as SQL.
+* a routine that can run SQL given as text, or holds such a string, goes to REVIEW in a run; a human fix is
+  refused for it, for anything that uses it, directly or not, and for a routine whose source cannot be
+  read. Not covered: a routine that only writes to a table whose trigger runs such SQL. That routine is
+  blocked in a run (it gets no fix ticket), because the trigger, which goes to REVIEW, is in its failure
+  path.
 * a reference spelled differently from the declaration (`emp` where the upload declares `"Emp"`) is stopped
   with "the upload declares "Emp"", never "in no uploaded file".
 

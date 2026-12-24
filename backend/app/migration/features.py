@@ -573,10 +573,10 @@ def detect_features(
         if unsupported:      # quoted case-sensitive names are uploaded: SQL run from text could reach them
             try:
                 runs = runs_sql_text(source)
-                named = [i for i in quoted_names_in_strings(source, unsupported, bare=True) if i not in references]
+                named = [i for i in quoted_names_in_strings(source, unsupported) if i not in references]
             except ValueError:              # unreadable: UNREADABLE is already a REVIEW finding above
                 runs, named = None, []
-            if runs and named:              # dynamic SQL naming "Emp": no dependency records it
+            if named:                       # a string naming "Emp" that code outside could run (24 Dec)
                 report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(
                     named[0], unsupported[named[0]], own=False, how="names in a string"))
             elif runs:                      # OPEN rc FOR v_sql, DBMS_XMLSAVE...: what it runs cannot be told
@@ -584,7 +584,7 @@ def detect_features(
                     f"it can run SQL given as text ({runs}), and the upload declares quoted, case-sensitive names "
                     f"({', '.join(sorted(set(unsupported.values())))}) that such SQL could reach; PixelVyne cannot "
                     "test them safely yet"))
-            # A string that only mentions "Emp" (a message) in code that cannot run SQL text changes nothing
+            # A string passed straight to a message call (DBMS_OUTPUT.PUT_LINE('"Emp" ...')) changes nothing
         own_package = packages.get(package.lower()) if package else None
         invoker = _INVOKER_RIGHTS.search(masked) or (own_package is not None and own_package.invoker_rights)
         if invoker and _several_schemas(references):
@@ -692,63 +692,105 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
     return found
 
 
-#: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE,
-#: DBMS_UTILITY.EXEC_DDL_STATEMENT, and OPEN cursor FOR a string or a variable (never a static SELECT /
-#: WITH, however it is laid out: the whitespace match is possessive). Packages: _SQL_TEXT_PACKAGE.
+#: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
+#: cursor FOR a string or a variable. A static OPEN ... FOR SELECT / WITH is not counted, with any brackets,
+#: comments or line breaks (the whitespace and bracket matches are possessive). Packages: _SQL_TEXT_PACKAGE.
 _DYNAMIC_SQL = re.compile(
     r"\bEXECUTE\s+IMMEDIATE\b"
-    r"|\bDBMS_UTILITY\s*\.\s*EXEC_DDL_STATEMENT\b"
     r"|\bOPEN\s+(?:[\w$#]+|\"(?:[^\"]|\"\")+\")(?:\s*\.\s*(?:[\w$#]+|\"(?:[^\"]|\"\")+\"))*\s+FOR\s++"
     r"(?!(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#]))",
     re.I)
 
-#: A call into an Oracle-supplied package (DBMS_*, APEX_*, UTL_*, also SYS. and quoted). Many of them run
-#: SQL text (DBMS_SQL, DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC, DBMS_SCHEDULER, ...), and
-#: new ones keep appearing, so while an upload declares quoted case-sensitive names every such package
-#: counts as able to run SQL text, except the few in SQL_SAFE_PACKAGES (24 Dec).
+#: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
+#: (PL/SQL Web Toolkit), CTX_ (Oracle Text), HTMLDB_ and WWV_ (older APEX); also SYS. and quoted, with the
+#: member called. Many run SQL text (DBMS_SQL, DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC,
+#: OWA_UTIL.CELLSPRINT, DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted
+#: case-sensitive names every such call counts as able to run SQL text, except what SQL_SAFE_PACKAGES lists.
 _SQL_TEXT_PACKAGE = re.compile(
-    r"(?<![\w$#.\"])(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL)_[A-Za-z0-9_$#]*)\"?\s*\.", re.I)
+    r"(?<![\w$#.\"])(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL|OWA|CTX|HTMLDB|WWV)_[A-Za-z0-9_$#]*)\"?\s*\.\s*"
+    r"\"?([A-Za-z_][\w$#]*)?", re.I)
 
-#: Oracle packages examined and found unable to run SQL text, so a call to one never counts (24 Dec):
-#: DBMS_OUTPUT (text output), DBMS_LOB (LOB locators), DBMS_RANDOM, DBMS_LOCK (sleep, user locks),
-#: DBMS_APPLICATION_INFO (session labels), DBMS_ASSERT (checks and quotes names, runs nothing), DBMS_CRYPTO
-#: (hashes, encryption), DBMS_UTILITY (timing, error stacks, name parsing; its EXEC_DDL_STATEMENT is
-#: counted by _DYNAMIC_SQL), UTL_RAW, UTL_ENCODE and UTL_I18N (byte and character conversions). Any other
-#: DBMS_ / APEX_ / UTL_ package counts until examined.
-SQL_SAFE_PACKAGES = frozenset({
-    "DBMS_OUTPUT", "DBMS_LOB", "DBMS_RANDOM", "DBMS_LOCK", "DBMS_APPLICATION_INFO", "DBMS_ASSERT",
-    "DBMS_CRYPTO", "DBMS_UTILITY", "UTL_RAW", "UTL_ENCODE", "UTL_I18N"})
+#: Oracle packages examined and found unable to run SQL text (24 Dec). None = every member; a set = only
+#: those members (any other member of that package counts).
+#: Whole packages: DBMS_OUTPUT (text output), DBMS_LOB (LOB locators), DBMS_RANDOM, DBMS_LOCK (sleep, user
+#: locks), DBMS_APPLICATION_INFO (session labels), DBMS_CRYPTO (hashes, encryption), UTL_RAW, UTL_ENCODE,
+#: UTL_I18N (byte and character conversions), UTL_FILE (operating-system files), UTL_SMTP and UTL_MAIL
+#: (mail). Members only: DBMS_UTILITY (error and call stacks, timing, hashing, name splitting: not
+#: EXEC_DDL_STATEMENT, ANALYZE_*, EXPAND_SQL_TEXT, COMPILE_SCHEMA...), DBMS_ASSERT (quoting and syntax checks:
+#: not SQL_OBJECT_NAME or SCHEMA_NAME, which look objects up). Anything else counts until examined.
+SQL_SAFE_PACKAGES: dict[str, frozenset[str] | None] = {
+    "DBMS_OUTPUT": None, "DBMS_LOB": None, "DBMS_RANDOM": None, "DBMS_LOCK": None,
+    "DBMS_APPLICATION_INFO": None, "DBMS_CRYPTO": None, "UTL_RAW": None, "UTL_ENCODE": None, "UTL_I18N": None,
+    "UTL_FILE": None, "UTL_SMTP": None, "UTL_MAIL": None,
+    "DBMS_UTILITY": frozenset({"FORMAT_ERROR_BACKTRACE", "FORMAT_ERROR_STACK", "FORMAT_CALL_STACK", "GET_TIME",
+                               "GET_CPU_TIME", "GET_HASH_VALUE", "COMMA_TO_TABLE", "TABLE_TO_COMMA",
+                               "NAME_TOKENIZE", "DB_VERSION", "PORT_STRING", "CURRENT_INSTANCE"}),
+    "DBMS_ASSERT": frozenset({"NOOP", "ENQUOTE_NAME", "ENQUOTE_LITERAL", "SIMPLE_SQL_NAME",
+                              "QUALIFIED_SQL_NAME"}),
+}
+
+#: Calls whose text arguments are only messages or session labels: a string passed straight to one
+#: (DBMS_OUTPUT.PUT_LINE('Emp count: ' || n)) cannot be run as SQL, so it does not count (24 Dec).
+_MESSAGE_CALL = re.compile(
+    r"(?<![\w$#.\"])(?:\"?SYS\"?\s*\.\s*)?(?:\"?DBMS_OUTPUT\"?\s*\.\s*\"?PUT(?:_LINE)?\"?"
+    r"|\"?DBMS_APPLICATION_INFO\"?\s*\.\s*\"?SET_(?:MODULE|ACTION|CLIENT_INFO)\"?"
+    r"|\"?RAISE_APPLICATION_ERROR\"?)\s*\(", re.I)
 
 _MASKED_STRING = re.compile(r"'([x\n]+)'")       # a blanked string literal, also one starting with a newline
 
 
 def runs_sql_text(source: str) -> str | None:
     """What in ``source`` can run SQL given as text, named for a reason ("EXECUTE IMMEDIATE",
-    "DBMS_XMLSAVE", "OPEN ... FOR a string or variable"), or None. Unreadable source raises ValueError:
-    the caller decides (both callers fail closed)."""
+    "DBMS_XMLSAVE", "DBMS_UTILITY.EXEC_DDL_STATEMENT", "OPEN ... FOR a string or variable"), or None.
+    Unreadable source raises ValueError: the caller decides (both callers fail closed)."""
     masked = mask_oracle(source)
     match = _DYNAMIC_SQL.search(masked)
     if match:
-        word = " ".join(match.group(0).split()).upper()
-        return ("OPEN ... FOR a string or variable" if word.startswith("OPEN") else
-                "DBMS_UTILITY.EXEC_DDL_STATEMENT" if word.startswith("DBMS_UTILITY") else "EXECUTE IMMEDIATE")
-    for package in _SQL_TEXT_PACKAGE.finditer(masked):
-        name = package.group(1).upper()
-        if name not in SQL_SAFE_PACKAGES:
-            return name
+        return "OPEN ... FOR a string or variable" if match.group(0)[:4].upper() == "OPEN" else "EXECUTE IMMEDIATE"
+    for call in _SQL_TEXT_PACKAGE.finditer(masked):
+        package, member = call.group(1).upper(), (call.group(2) or "").upper()
+        if package not in SQL_SAFE_PACKAGES:
+            return package
+        allowed = SQL_SAFE_PACKAGES[package]
+        if allowed is not None and member not in allowed:
+            return f"{package}.{member}" if member else package
     return None
+
+
+def _message_arguments(masked: str) -> list[tuple[int, int]]:
+    """The spans of ``masked`` that are direct arguments of a message call (_MESSAGE_CALL): inside its
+    brackets and not inside a further call or bracket, where a string is only that message."""
+    spans: list[tuple[int, int]] = []
+    for call in _MESSAGE_CALL.finditer(masked):
+        depth, start = 1, call.end()
+        for i in range(call.end(), len(masked)):
+            if masked[i] == "(":
+                if depth == 1:
+                    spans.append((start, i))
+                depth += 1
+            elif masked[i] == ")":
+                depth -= 1
+                if depth == 1:
+                    start = i + 1
+                elif depth == 0:
+                    spans.append((start, i))
+                    break
+    return spans
 
 
 def quoted_names_in_strings(source: str, quoted: Mapping[str, str], *, bare: bool = False) -> list[str]:
     """The ids of the quoted-case objects whose declared name ("Emp") appears inside a string literal of
     ``source``: dynamic SQL that reaches them, which no dependency records (21 Dec validation). A match in
-    a string that only mentions the name is also counted: the check is conservative. With ``bare``, the
+    a string that only mentions the name is also counted, except one passed straight to a message call
+    (DBMS_OUTPUT.PUT_LINE, RAISE_APPLICATION_ERROR, DBMS_APPLICATION_INFO.SET_*). With ``bare``, the
     name without its quotes counts too, as a whole word ('Emp' in CHR(34) || 'Emp' || CHR(34), or in
     DBMS_ASSERT.ENQUOTE_NAME('Emp')). Unreadable source raises ValueError: the caller decides."""
     if not quoted:
         return []
     masked = mask_oracle(source, keep_positions=True)
-    strings = [source[m.start(1):m.end(1)] for m in _MASKED_STRING.finditer(masked)]
+    messages = _message_arguments(masked)
+    strings = [source[m.start(1):m.end(1)] for m in _MASKED_STRING.finditer(masked)
+               if not any(a <= m.start() < b for a, b in messages)]   # a message cannot be run (24 Dec)
 
     def named(declared: str) -> bool:
         if any(declared in text for text in strings):

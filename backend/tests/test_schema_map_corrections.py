@@ -1116,8 +1116,13 @@ def _with_routine(body, declare="v NUMBER; rc SYS_REFCURSOR; v_sql VARCHAR2(400)
     ("v := APEX_EXEC.OPEN_QUERY_CONTEXT(p_sql_query => v_sql)", "APEX_EXEC"),
     ("v := \"DBMS_SQL\".OPEN_CURSOR", "DBMS_SQL"),
     ("v := SYS.\"DBMS_SQL\".OPEN_CURSOR", "DBMS_SQL"),
-    ("UTL_FILE.FCLOSE_ALL", "UTL_FILE"),                       # not examined: counts
+    ("UTL_HTTP.SET_TRANSFER_TIMEOUT(5)", "UTL_HTTP"),                 # not examined: counts
     ("OPEN rc FOR (v_sql); CLOSE rc", "OPEN ... FOR a string or variable"),
+    ("\"SYS\".\"DBMS_UTILITY\".\"EXEC_DDL_STATEMENT\"(v_sql)", "DBMS_UTILITY.EXEC_DDL_STATEMENT"),
+    ("DBMS_UTILITY.ANALYZE_SCHEMA(v_sql, 'COMPUTE')", "DBMS_UTILITY.ANALYZE_SCHEMA"),
+    ("OWA_UTIL.CELLSPRINT(v_sql)", "OWA_UTIL"),
+    ("v := CTX_QUERY.COUNT_HITS(v_sql, 'x')", "CTX_QUERY"),
+    ("IF DBMS_ASSERT.SQL_OBJECT_NAME(v_sql) IS NULL THEN NULL; END IF", "DBMS_ASSERT.SQL_OBJECT_NAME"),
 ])
 def test_a_fix_is_refused_for_any_package_or_form_that_can_run_sql_text(body, what):
     # 24 Dec: DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE and APEX_EXEC fixes were verified against public.emp
@@ -1132,8 +1137,9 @@ def test_a_fix_is_refused_for_any_package_or_form_that_can_run_sql_text(body, wh
     "RAISE_APPLICATION_ERROR(-20001, '\"Emp\" not found')",
     "v := DBMS_UTILITY.GET_TIME; DBMS_OUTPUT.PUT_LINE(DBMS_UTILITY.FORMAT_ERROR_BACKTRACE)",
     "v := DBMS_LOB.GETLENGTH(EMPTY_CLOB()) + DBMS_RANDOM.VALUE",
-    "v := LENGTH(DBMS_ASSERT.ENQUOTE_NAME('Emp', FALSE))",
     "OPEN rc FOR ((SELECT id FROM plain)); CLOSE rc",
+    "DBMS_APPLICATION_INFO.SET_ACTION('Emp load'); DBMS_OUTPUT.PUT('\"Emp\": ' || TO_CHAR(1))",
+    "DECLARE f UTL_FILE.FILE_TYPE; BEGIN NULL; END",
 ])
 def test_harmless_code_mentioning_a_quoted_name_is_neither_refused_nor_sent_to_review(body):
     # 24 Dec: a message naming "Emp" in code that cannot run SQL text cannot reach the table
@@ -1180,7 +1186,38 @@ def test_a_newline_first_string_is_seen():
 def test_the_packages_that_never_count_are_the_documented_few():
     from app.migration.features import SQL_SAFE_PACKAGES
 
-    assert SQL_SAFE_PACKAGES == {"DBMS_OUTPUT", "DBMS_LOB", "DBMS_RANDOM", "DBMS_LOCK", "DBMS_APPLICATION_INFO",
-                                 "DBMS_ASSERT", "DBMS_CRYPTO", "DBMS_UTILITY", "UTL_RAW", "UTL_ENCODE", "UTL_I18N"}
+    assert set(SQL_SAFE_PACKAGES) == {"DBMS_OUTPUT", "DBMS_LOB", "DBMS_RANDOM", "DBMS_LOCK", "DBMS_APPLICATION_INFO",
+                                      "DBMS_ASSERT", "DBMS_CRYPTO", "DBMS_UTILITY", "UTL_RAW", "UTL_ENCODE", "UTL_I18N",
+                                      "UTL_FILE", "UTL_SMTP", "UTL_MAIL"}
+    assert {"EXEC_DDL_STATEMENT", "ANALYZE_SCHEMA", "EXPAND_SQL_TEXT"}.isdisjoint(SQL_SAFE_PACKAGES["DBMS_UTILITY"])
+    assert "SQL_OBJECT_NAME" not in SQL_SAFE_PACKAGES["DBMS_ASSERT"]
     text = open(Path(__file__).resolve().parents[2] / "docs" / "schema-map.md").read()
     assert all(f"`{p}`" in text for p in SQL_SAFE_PACKAGES)
+
+
+def test_the_name_pre_filter_never_hides_a_call_in_non_ascii_code():
+    # 24 Dec, final review: (?i) folds ı and ſ to I and S, str.lower() does not; such code skips the filter
+    code = ("CREATE OR REPLACE FUNCTION fin_total RETURN NUMBER AS BEGIN RETURN 1; END;\n/\n"
+            "CREATE OR REPLACE FUNCTION f_use RETURN NUMBER AS BEGIN RETURN fın_total + 1; END;\n/\n")
+    with schema_map_in_use({"legacy": "public"}):
+        objects = parse_sources_detailed({"f.sql": code}).objects
+    f_use = next(o for o in objects if o.name == "f_use")
+    import re as _re
+
+    from app.parsers.oracle_parser import name_regex
+    if _re.search(name_regex("FIN_TOTAL"), "fın_total"):       # this Python folds ı: the call must be found
+        assert f_use.depends_on == ["function:legacy.fin_total"]
+
+
+@pytest.mark.parametrize("body", [
+    "util_pkg.exec_sql('DELETE FROM \"Emp\" WHERE 1 = 0')",            # a runner outside the upload
+    "v_sql := 'SELECT COUNT(*) FROM \"Emp\"'",                          # kept for a caller to run
+    "v := LENGTH(DBMS_ASSERT.ENQUOTE_NAME('Emp', FALSE))",              # the bare name builds "Emp"
+    "DBMS_OUTPUT.PUT_LINE(util_pkg.run('SELECT 1 FROM \"Emp\"'))",      # inside a message, but another call
+])
+def test_a_string_naming_a_quoted_table_still_refuses_a_fix_outside_messages(body):
+    # 24 Dec, final review: narrowing the string rule to code that runs SQL text itself let these through
+    from app.orchestration.human_fix import _quoted_reach
+
+    assert _quoted_reach(_with_routine(body))["function:legacy.f_x"].startswith(
+        "has a string naming table:legacy.emp")
