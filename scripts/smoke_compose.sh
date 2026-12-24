@@ -66,10 +66,18 @@ done
 if [ ! -f .env ]; then cp .env.example .env; CREATED_ENV=1; say "no .env: using a copy of .env.example (removed at the end)"; fi
 grep -q "^PV_ENV=development" .env || { fail ".env must have PV_ENV=development for this test"; exit 1; }
 
-say "1. start the stack (the first time this builds images and pulls Oracle: several minutes)"
-dc up -d --build >>"$RESULT" 2>&1 || { fail "docker compose up"; exit 1; }
+say "1. start the stack on an empty database, then migrate it (the first time this builds images and pulls Oracle: several minutes)"
+dc build >>"$RESULT" 2>&1 || { fail "docker compose build"; exit 1; }
+dc up -d >>"$RESULT" 2>&1 || { fail "docker compose up"; exit 1; }
+t=0; while [ $t -lt 120 ] && [ "$(http $API/api/v1/health)" != 200 ]; do sleep 3; t=$((t + 3)); done
+[ "$(http $API/api/v1/health)" = 200 ] && pass "before the migration the api is alive" || fail "/api/v1/health before the migration"
+[ "$(http $API/api/v1/health/ready)" = 503 ] && pass "and not ready (503)" || fail "/api/v1/health/ready did not answer 503"
+[ "$(http $API/api/v1/projects)" = 503 ] && pass "and serves nothing (503)" || fail "/api/v1/projects did not answer 503"
+t=0; while [ $t -lt 60 ] && [ "$(restarts worker)" = 0 ]; do sleep 3; t=$((t + 3)); done
+[ "$(restarts worker)" != 0 ] && pass "and the worker does not start" || fail "the worker did not refuse the empty database"
+dc run --rm -T api alembic upgrade head >>"$RESULT" 2>&1 || { fail "alembic upgrade head"; exit 1; }
 if wait_health api healthy 600 && wait_health worker healthy 600; then
-  pass "api and worker became healthy (oracle was: $(health oracle))"
+  pass "after it api and worker became healthy without a restart by hand (oracle was: $(health oracle))"
 else
   fail "api ($(health api)) or worker ($(health worker)) did not become healthy within 10 minutes"
 fi

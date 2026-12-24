@@ -95,6 +95,30 @@ def test_the_worker_keeps_retrying_the_broker_at_start_up():
     assert celery_app.conf.broker_connection_retry_on_startup is True
 
 
+# ------------------------------------------------------------------ explicit migrations
+
+def test_nothing_that_starts_with_either_stack_migrates_the_database():
+    """Migrations are an explicit command: a start, a restart or a branch switch never runs one."""
+    for path in (DEV, PROD):
+        for name, service in _load(path)["services"].items():
+            started = f"{service.get('command', '')} {service.get('entrypoint', '')}"
+            assert "alembic" not in started, f"{path.name}: {name} migrates on start"
+    for dockerfile in (ROOT / "deploy" / "api.Dockerfile", ROOT / "backend" / "Dockerfile"):
+        lines = dockerfile.read_text(encoding="utf-8").splitlines()
+        assert not [li for li in lines if li.startswith(("CMD", "ENTRYPOINT", "RUN")) and "alembic" in li], dockerfile.name
+
+
+def test_restore_and_upgrade_migrate_while_the_api_and_worker_are_stopped():
+    for name in ("restore.sh", "upgrade.sh"):
+        script = ROOT / "deploy" / name
+        assert script.exists(), name
+        lines = [li for li in script.read_text(encoding="utf-8").splitlines() if not li.lstrip().startswith("#")]
+        text = "\n".join(lines)
+        stop, migrate = text.index("$compose stop api worker"), text.index("alembic upgrade head")
+        start = max(text.rfind("$compose start api worker"), text.rfind("$compose up -d"))
+        assert stop < migrate < start, name
+
+
 # ------------------------------------------------------------------ readiness (audit, 15 Dec)
 
 def test_both_stacks_check_the_api_for_readiness_not_just_liveness():
@@ -109,7 +133,10 @@ def test_health_stays_200_and_ready_is_503_while_a_dependency_is_down(monkeypatc
     from app import main
 
     class Down:
+        tries = 0
+
         def connect(self):
+            self.tries += 1
             raise ConnectionError("app-db went away")
 
     class Up:
@@ -118,10 +145,13 @@ def test_health_stays_200_and_ready_is_503_while_a_dependency_is_down(monkeypatc
 
     monkeypatch.setattr(main.redis.Redis, "from_url", staticmethod(lambda *a, **k: Up()))
     client = TestClient(main.app)
-    monkeypatch.setattr(main, "engine", Down())
+    down = Down()
+    monkeypatch.setattr(main, "engine", down)
     health, ready = client.get("/api/v1/health"), client.get("/api/v1/health/ready")
     assert health.status_code == 200 and health.json()["status"] == "degraded"
     assert ready.status_code == 503 and ready.json()["checks"]["app_db"] == "error: ConnectionError"
+    # one try per answer: during an outage a try can take seconds (Docker Desktop's name lookup)
+    assert down.tries == 2
 
     class Fine:
         def connect(self):
@@ -136,5 +166,6 @@ def test_health_stays_200_and_ready_is_503_while_a_dependency_is_down(monkeypatc
                     return None
             return Conn()
     monkeypatch.setattr(main, "engine", Fine())
+    monkeypatch.setattr(main.revision, "check", lambda engine: main.revision.Revision("current", "ok"))
     assert client.get("/api/v1/health/ready").status_code == 200
     assert client.get("/api/v1/health").json()["status"] == "ok"

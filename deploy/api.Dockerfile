@@ -12,4 +12,5 @@ COPY backend/ /code/
 COPY scripts/create_user.py /code/scripts/create_user.py
 USER pixelvyne
 EXPOSE 8000
-CMD ["sh", "-c", "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 2 --proxy-headers --forwarded-allow-ips='*'"]
+# Never migrates the database: that is deploy/upgrade.sh (deploy/README.md).
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "2", "--proxy-headers", "--forwarded-allow-ips=*"]

@@ -7,8 +7,8 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
 | Container | What it is |
 | --- | --- |
 | `web` | Caddy: the built dashboard, HTTPS, security headers, `/api` forwarded to `api` |
-| `api` | FastAPI (2 workers); runs `alembic upgrade head` at start |
-| `worker` | Celery: migration runs and fix checks |
+| `api` | FastAPI (2 workers); answers 503 until the database is at its revision |
+| `worker` | Celery: migration runs and fix checks; does not start until the database is at its revision |
 | `app-db` | PostgreSQL 16: projects, files, runs, fixes, users, audit (backed up) |
 | `target-db` | PostgreSQL 16: each run's throwaway test database (not backed up) |
 | `redis` | the job queue (nothing persisted) |
@@ -21,7 +21,12 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
    and fill in every value. Generate passwords with `openssl rand -hex 24`; the same
    password goes in `APP_DB_PASSWORD` and in `APP_DATABASE_URL` (likewise for the target).
    `chmod 600 deploy/env.prod`. It is in `.gitignore`: never commit it.
-3. Start: `docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod up -d --build`
+3. Build, set up the platform database, then start. Starting never does the second step for you:
+   ```bash
+   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod build
+   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod run --rm api alembic upgrade head
+   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod up -d
+   ```
 4. The first admin:
    `docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod exec api python scripts/create_user.py you@example.com --name "Your Name" --role admin`
    It asks for the password twice (12+ characters). Everyone else is added on the Users screen.
@@ -34,8 +39,12 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
 * Alerts: set `ALERT_WEBHOOK_URL` to a Slack, Teams or Google Chat incoming webhook; a failed
   run, a stale run and a fix check that could not run post there. Logs: `docker compose ... logs -f api worker`
   (JSON, credentials redacted).
-* Upgrade: `git pull`, then the same `up -d --build`. Alembic migrates the database at start.
-  Take a backup first.
+* Upgrade: `git pull`, then `deploy/upgrade.sh`. It builds, stops the API and worker, takes a backup,
+  migrates the database, and starts them again: a short outage. If the backup or the migration fails,
+  they stay stopped.
+* If the site answers 503, `docker compose ... logs api worker` shows the database's revision and the
+  one the code expects. **Newer than the code:** go back to the code that has that revision. Do not run
+  `alembic downgrade`: it can lose data.
 
 ## Live Oracle runs (PV_ENGINE=live)
 

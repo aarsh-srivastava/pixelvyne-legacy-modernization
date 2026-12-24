@@ -46,12 +46,17 @@ Python 3.12, Git.
 
 ```bash
 cp .env.example .env                 # then paste your GEMINI_API_KEY into .env
-docker compose up -d --build         # first Oracle start takes a few minutes
+docker compose build
+docker compose run --rm api alembic upgrade head   # set up the platform database (an explicit step)
+docker compose up -d                 # first Oracle start takes a few minutes
 docker compose ps                    # wait until oracle shows (healthy)
 ```
 
-The `api` container runs `alembic upgrade head` on start, so the platform tables
-exist as soon as it is up. API docs: <http://localhost:8000/docs>
+Starting the stack never migrates the database. PostgreSQL creates the empty database, the
+`alembic upgrade head` command above creates or updates its tables, and only then do the `api` and
+`worker` work. If the database is not at the revision the code expects, the `api` answers 503
+(`/api/v1/health/ready` says why) and the `worker` does not start.
+API docs: <http://localhost:8000/docs>
 
 The ports (5432, 5433, 1521, 6379, 8000) are published on `127.0.0.1` only: this machine's
 browser, DB tools and scripts reach them, other devices on the network do not, because the
@@ -119,6 +124,23 @@ docker compose run --rm api alembic revision --autogenerate -m "add ir_objects"
 docker compose run --rm api alembic upgrade head
 docker compose run --rm api alembic heads     # must print exactly one head
 ```
+
+After a pull or a branch switch that brings a new revision, stop the API and worker, migrate, and
+start them again:
+
+```bash
+docker compose stop api worker
+docker compose run --rm api alembic upgrade head
+docker compose up -d
+```
+
+* One migration runs at a time. It waits up to `MIGRATION_LOCK_TIMEOUT_SECONDS` (default 10) for
+  another migration or a table in use, then gives up and changes nothing.
+* A migrated database does not work with a branch that lacks the revision: that branch's API and
+  worker refuse it. To try a branch with a new revision and keep your data where it is, give it its own
+  project name and ports (`docker compose -p pvtry ...`, `PV_API_PORT` and the others above): it then
+  has its own database volume.
+* Do not go back with `alembic downgrade` on data you need: it drops what the revision added.
 
 If two branches both added a revision, `alembic heads` shows two: run
 `alembic merge heads -m "merge"` and commit the merge file.

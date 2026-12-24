@@ -1,5 +1,6 @@
-# The hosted stack: one VM with Docker. From the repository root:
-#   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod up -d --build
+# The hosted stack: one VM with Docker. First install: deploy/README.md. Upgrades: deploy/upgrade.sh.
+# Starting it never migrates the database: the api answers 503 and the worker does not start until
+# the database is at the code's revision.
 # Nothing but Caddy (80, 443) is published; the databases and Redis are on the private network.
 # The developer stack (docker-compose.yml at the root) is separate and unchanged.
 name: pixelvyne-prod

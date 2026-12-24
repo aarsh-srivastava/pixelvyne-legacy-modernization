@@ -4,8 +4,11 @@ Started by docker-compose as:
     celery -A app.worker:celery_app worker --loglevel=info --concurrency=2
 """
 
+import sys
+
 from celery import Celery
 from celery.signals import setup_logging as celery_setup_logging
+from celery.signals import worker_init
 
 from app.config import settings
 from app.observability import setup_logging
@@ -14,6 +17,21 @@ from app.observability import setup_logging
 @celery_setup_logging.connect
 def _logging(**_kwargs) -> None:   # the worker logs like the API: redacted, JSON outside development
     setup_logging()
+
+
+@worker_init.connect
+def _require_revision(**_kwargs) -> None:
+    """No worker on a database at another revision (app/database/revision.py). Compose restarts it, so
+    it starts by itself once the database is migrated."""
+    from app.database import revision
+    from app.database.session import engine
+
+    found = revision.check(engine)
+    engine.dispose()            # the pool's processes are forked next: never share this connection
+    if not found.ok:
+        print(f"The worker did not start. {found.message}", file=sys.stderr, flush=True)
+        raise SystemExit(1)
+
 
 celery_app = Celery(
     "pixelvyne",
