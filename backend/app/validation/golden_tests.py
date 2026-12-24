@@ -15,12 +15,13 @@ import datetime as dt
 from decimal import Decimal
 
 from app.config import settings
-from app.contracts import default_schema, make_object_id
+from app.contracts import make_object_id
 from app.contracts.models import SetupCall, TestCase
+from app.upload_schema import upload_schema
 
 # Canonical ids (contract 0.2), in the same schema the parser assigns to the
 # unqualified sample objects, so the keys always match parser output.
-SAMPLE_SCHEMA = default_schema(settings.ORACLE_USER)
+SAMPLE_SCHEMA = upload_schema(settings)
 
 CALC_BONUS = make_object_id("procedure", "calc_bonus", schema=SAMPLE_SCHEMA)
 GET_EMP_GRADE = make_object_id("function", "get_emp_grade", schema=SAMPLE_SCHEMA)

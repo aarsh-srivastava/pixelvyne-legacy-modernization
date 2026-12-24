@@ -19,15 +19,15 @@ from app.contracts import (
     Param,
     ParamMode,
     check_unique_object_ids,
-    default_schema,
     make_object_id,
     make_unresolved_id,
     normalize_identifier,
     TriggerInfo,
 )
 from app.migration.features import mask_oracle
+from app.upload_schema import upload_schema
 
-DEFAULT_SCHEMA = default_schema(settings.ORACLE_USER)
+DEFAULT_SCHEMA = upload_schema(settings)
 
 # ---------------------------------------------------------------------------
 # 1. Object recognition

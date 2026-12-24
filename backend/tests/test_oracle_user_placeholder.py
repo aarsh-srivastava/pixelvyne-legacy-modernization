@@ -1,0 +1,143 @@
+"""ORACLE_USER=not-used (deploy/env.prod.example) must not stop development mode.
+
+The demo engine never connects to Oracle, but the parser takes the schema of unqualified names from
+ORACLE_USER when it is imported, so the documented placeholder stopped every run. Anything that can
+reach a live Oracle must keep refusing a name that is not an Oracle identifier.
+"""
+
+import importlib.util
+import os
+import subprocess
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+
+from app.upload_schema import upload_schema
+
+ROOT = Path(__file__).resolve().parents[2]
+BACKEND = ROOT / "backend"
+EXAMPLE = ROOT / "deploy" / "env.prod.example"
+BAD_NAMES = ["not-used", "two words", "legacy.x", "1legacy", "le;gacy"]
+
+
+def example_settings() -> dict[str, str]:
+    lines = [line.strip() for line in EXAMPLE.read_text(encoding="utf-8").splitlines()]
+    return dict(line.split("=", 1) for line in lines if line and not line.startswith("#"))
+
+
+def fresh(code: str, cwd: Path, **changes: str) -> subprocess.CompletedProcess:
+    """`code` in a new process whose settings are the hosted example's plus `changes`. These values are
+    read at import time, so this test run's own imports cannot show them. cwd has no .env."""
+    keep = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "SYSTEMROOT", "TEMP", "TMP")}
+    env = {**keep, "PYTHONPATH": str(BACKEND), **example_settings(), **changes}
+    return subprocess.run([sys.executable, "-c", code], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+
+
+def settings(user: str, pv_env: str | None = "development", engine: str | None = None) -> SimpleNamespace:
+    return SimpleNamespace(ORACLE_USER=user, PV_ENV=pv_env, PV_ENGINE=engine)
+
+
+# --- development mode with the demo engine ---------------------------------------------------------
+
+def test_the_hosted_example_really_uses_a_placeholder():
+    assert example_settings()["PV_ENV"] == "development" and example_settings()["ORACLE_USER"] == "not-used"
+
+
+def test_the_api_and_the_engine_start_with_the_hosted_example(tmp_path):
+    done = fresh("import app.main, app.orchestration.demo_engine, app.validation.golden_tests as g\n"
+                 "from app.parsers.oracle_parser import DEFAULT_SCHEMA, parse_sources\n"
+                 "(f,) = parse_sources({'f.sql': 'CREATE FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;'})\n"
+                 "print(DEFAULT_SCHEMA, g.SAMPLE_SCHEMA, f.object_id)", tmp_path)
+    assert done.returncode == 0, done.stderr
+    assert done.stdout.split() == ["legacy", "legacy", "function:legacy.f"]
+    assert "ORACLE_USER" in done.stderr and "not-used" not in done.stderr     # says so; names, never values
+
+
+@pytest.mark.parametrize("engine", [None, "demo"])
+@pytest.mark.parametrize("user", BAD_NAMES)
+def test_the_demo_uses_the_samples_schema_for_an_unusable_name(user, engine):
+    assert upload_schema(settings(user, engine=engine)) == "legacy"
+
+
+@pytest.mark.parametrize("engine", [None, "demo", "live"])
+def test_a_valid_name_still_names_the_schema(engine):
+    assert upload_schema(settings("HR", engine=engine)) == "hr"
+
+
+# --- live configurations stay strict ---------------------------------------------------------------
+
+@pytest.mark.parametrize("pv_env, engine", [("development", "live"), ("pilot", "live"), ("production", "live"),
+                                            ("pilot", None), ("production", None), (None, None), ("production", "demo")])
+@pytest.mark.parametrize("user", BAD_NAMES)
+def test_everything_but_the_demo_refuses_an_invalid_name(user, pv_env, engine):
+    with pytest.raises(ValueError, match="ORACLE_USER is not a supported Oracle user name") as refused:
+        upload_schema(settings(user, pv_env, engine))
+    assert user not in str(refused.value)
+
+
+@pytest.mark.parametrize("pv_env", ["development", "production"])
+def test_a_live_process_does_not_import_the_parser_with_the_placeholder(pv_env, tmp_path):
+    live = {"PV_ENV": pv_env, "PV_ENGINE": "live"}
+    done = fresh("import app.parsers.oracle_parser", tmp_path, **live)
+    assert done.returncode != 0 and "ORACLE_USER is not a supported Oracle user name" in done.stderr
+    assert fresh("import app.parsers.oracle_parser", tmp_path, **live, ORACLE_USER="LEGACY_COPY").returncode == 0
+
+
+def test_live_mode_still_needs_its_oracle_credentials():
+    from pydantic import ValidationError
+
+    from app.config import Settings
+    from app.orchestration.live_engine import LiveRunRefused, live_environment
+
+    given = {k: v for k, v in example_settings().items() if k not in ("ORACLE_DSN", "ORACLE_USER", "ORACLE_PASSWORD")}
+    given.update(PV_ENV="production", CORS_ORIGINS=["https://x.example"])
+    names = ("ORACLE_DSN", "ORACLE_USER", "ORACLE_PASSWORD")
+    with pytest.MonkeyPatch.context() as patch:
+        for name in names:
+            patch.delenv(name, raising=False)
+        with pytest.raises(ValidationError, match="set ORACLE_DSN, ORACLE_USER, ORACLE_PASSWORD explicitly"):
+            Settings(_env_file=None, **given)
+    empty_user = Settings(_env_file=None, **given, ORACLE_DSN="copy:1521/X", ORACLE_USER="", ORACLE_PASSWORD="x",
+                          PV_ENGINE="live", PV_ORACLE_NON_PRODUCTION=True,
+                          TARGET_DEPLOYER_URL="postgresql://d:d@t/x", TARGET_RUNNER_URL="postgresql://r:r@t/x")
+    with pytest.raises(LiveRunRefused, match="ORACLE_USER"):
+        live_environment(empty_user)
+
+
+# --- scripts that connect to Oracle, also on a development machine -----------------------------------
+
+@pytest.mark.parametrize("name, args", [
+    ("migrate.py", [str(ROOT / "samples" / "oracle"), "-o", "out"]),
+    ("run_repair.py", ["all"]),
+    ("run_validation.py", ["all"]),
+    ("run_edge_cases.py", ["--record"]),
+    ("record_generic.py", ["-o", "generic.json"]),
+])
+def test_the_live_scripts_refuse_the_placeholder_before_connecting(name, args, tmp_path):
+    """They reach Oracle in development too. 127.0.0.1:1 answers nothing, and the refusal comes first."""
+    code = (f"import runpy, sys\nsys.argv = {[name, *args]!r}\nsys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+            f"runpy.run_path({str(ROOT / 'scripts' / name)!r}, run_name='__main__')")
+    done = fresh(code, tmp_path, PV_ORACLE_NON_PRODUCTION="true", ORACLE_DSN="127.0.0.1:1/x",
+                 TARGET_DEPLOYER_URL="postgresql://d:d@127.0.0.1:1/x", TARGET_RUNNER_URL="postgresql://r:r@127.0.0.1:1/x")
+    out = done.stdout + done.stderr
+    assert done.returncode == 2, out
+    assert "ORACLE_USER is not a supported Oracle user name" in done.stdout and "Nothing was run" in done.stdout
+    assert "Traceback" not in out and "not-used" not in out
+
+
+@pytest.mark.parametrize("user", [*BAD_NAMES, "", "  "])
+def test_the_scripts_check_refuses_what_oracle_could_not_be_given(user, monkeypatch, capsys):
+    spec = importlib.util.spec_from_file_location("dev_only_placeholder", ROOT / "scripts" / "dev_only.py")
+    dev_only = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(dev_only)
+    monkeypatch.setenv("ORACLE_USER", user)
+    with pytest.raises(SystemExit) as stopped:
+        dev_only.require_oracle_user("x.py")
+    assert stopped.value.code == 2 and "Nothing was run on Oracle" in capsys.readouterr().out
+    for fine in ("legacy", "LEGACY_PROD", "u$1"):
+        monkeypatch.setenv("ORACLE_USER", fine)
+        dev_only.require_oracle_user("x.py")
+    monkeypatch.delenv("ORACLE_USER")
+    dev_only.require_oracle_user("x.py")                                      # the sample's default
