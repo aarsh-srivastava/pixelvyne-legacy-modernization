@@ -81,6 +81,7 @@ from app.orchestration.live_engine import (  # noqa: E402
 from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
 from app.safe_errors import describe  # noqa: E402
+from app.upload_schema import require_oracle_user_name  # noqa: E402
 
 EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF, EXIT_FAILED = 0, 1, 2, 3, 4
 NOT_SELECTED = "Not converted: not selected for this run (options.objects)."
@@ -121,6 +122,7 @@ def environment(gemini: bool) -> TargetEnvironment:
     def get(name: str) -> str:
         return os.getenv(name, HOST_DEFAULTS[name])
 
+    require_oracle_user_name(get("ORACLE_USER"))        # live Oracle, whatever PV_ENV says
     return TargetEnvironment(
         oracle_dsn=get("ORACLE_DSN"), oracle_user=get("ORACLE_USER"), oracle_password=get("ORACLE_PASSWORD"),
         deployer_url=get("TARGET_DEPLOYER_URL"), runner_url=get("TARGET_RUNNER_URL"),

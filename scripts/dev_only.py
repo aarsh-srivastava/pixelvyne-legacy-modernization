@@ -63,3 +63,16 @@ def require_non_production(script: str) -> None:
     if not confirmed_non_production(os.getenv("PV_ORACLE_NON_PRODUCTION")):
         print(NON_PRODUCTION_REFUSED.format(script=script))
         raise SystemExit(2)
+
+
+def require_oracle_user(script: str) -> None:
+    """Stop with exit code 2, before any Oracle connection, unless ORACLE_USER in the shell (or the
+    scripts' default, the sample's user) is a name Oracle could have. The demo engine accepts a
+    placeholder in development; these scripts connect, so they never do."""
+    from app.upload_schema import require_oracle_user_name
+
+    try:
+        require_oracle_user_name(os.getenv("ORACLE_USER", "legacy"))
+    except ValueError as exc:
+        print(f"{script}: {exc}. Nothing was run on Oracle.")
+        raise SystemExit(2) from None
