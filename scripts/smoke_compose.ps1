@@ -59,8 +59,12 @@ try {
   if (-not (Test-Path .env)) { Copy-Item .env.example .env; $CreatedEnv = $true; Say "no .env: using a copy of .env.example (removed at the end)" }
   if (-not (Select-String -Path .env -Pattern "^PV_ENV=development" -Quiet)) { Fail ".env must have PV_ENV=development for this test"; exit 1 }
 
-  Say "1. start the stack (the first time this builds images and pulls Oracle: several minutes)"
-  Dc up -d --build *>> $Result
+  Say "1. migrate the empty database and start the stack (the first time this builds images and pulls Oracle: several minutes)"
+  Dc build *>> $Result
+  if ($LASTEXITCODE -ne 0) { Fail "docker compose build"; exit 1 }
+  Dc run --rm -T api alembic upgrade head *>> $Result
+  if ($LASTEXITCODE -ne 0) { Fail "alembic upgrade head"; exit 1 }
+  Dc up -d *>> $Result
   if ($LASTEXITCODE -ne 0) { Fail "docker compose up"; exit 1 }
   if ((WaitHealth api healthy 600) -and (WaitHealth worker healthy 600)) {
     Pass "api and worker became healthy (oracle was: $(Health oracle))"

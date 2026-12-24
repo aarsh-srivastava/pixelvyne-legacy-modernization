@@ -9,6 +9,10 @@ name: pixelvyne
 # PV_API_PORT. Containers reach each other by service name, so only this machine's view changes.
 # The hosted stack is deploy/docker-compose.prod.yml: only Caddy is published there.
 #
+# Migrations: nothing here migrates app-db. Before the first start, and whenever a branch or a pull
+# brings a new revision, run: docker compose run --rm api alembic upgrade head
+# Until then the api answers 503 (health says why) and the worker does not start.
+#
 # Start-up: api and worker wait for the services they need to be healthy (not just started) and
 # restart if they stop. The worker does not wait for Oracle to be healthy: the default (demo) engine
 # never connects to it. A live run (PV_ENGINE=live) started before Oracle is healthy fails when it
@@ -67,11 +71,11 @@ services:
 
   api:
     build: ./backend
-    command: sh -c "alembic upgrade head && uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload"
+    command: uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
     env_file: .env
     ports: ["${PV_BIND_ADDRESS:-127.0.0.1}:${PV_API_PORT:-8000}:8000"]
     volumes: [./backend:/code]
-    restart: unless-stopped        # e.g. alembic raced a database restart: try again
+    restart: unless-stopped
     depends_on:
       app-db: { condition: service_healthy }
       redis: { condition: service_healthy }
