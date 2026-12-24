@@ -19,14 +19,26 @@ from app.contracts import IRObject, ObjectType, TestCase, parse_object_id
 from app.parsers.dependency_analyzer import analyze_dependencies
 
 
+def _written(obj: IRObject, reference: str) -> tuple[str, str]:
+    """(schema, table) of a table ``obj`` writes: ``hr.employees`` is HR's, ``employees`` its own schema's."""
+    from app.schema.schema_map import quoted_lookalike
+
+    raw = [p.strip() for p in reference.split(".")]
+    parts = [p.strip('"').lower() for p in raw]
+    if len(raw) >= 2:          # "Hr".emp keeps its quotes: never HR's emp (F1)
+        return (raw[-2] if quoted_lookalike(raw[-2]) else parts[-2], parts[-1])
+    return (parse_object_id(obj.object_id).schema, parts[-1])
+
+
 def in_test_order(objects: Iterable[IRObject], tests_for: Callable[[str], list[TestCase]]) -> list[IRObject]:
     """Objects that have tests, each after the objects its tests rely on."""
     objects = list(objects)
     by_id = {o.object_id: o for o in objects}
-    triggers_on: dict[str, list[IRObject]] = {}
+    triggers_on: dict[tuple[str, str], list[IRObject]] = {}     # (schema, table) -> its triggers
     for obj in objects:
         if obj.type == ObjectType.TRIGGER and obj.trigger is not None:
-            triggers_on.setdefault(parse_object_id(obj.trigger.table).name.lower(), []).append(obj)
+            table = parse_object_id(obj.trigger.table)
+            triggers_on.setdefault((table.schema, table.name), []).append(obj)
 
     placed: list[IRObject] = []
     visiting: set[str] = set()
@@ -40,7 +52,7 @@ def in_test_order(objects: Iterable[IRObject], tests_for: Callable[[str], list[T
                 if step.object_id in by_id:
                     place(by_id[step.object_id])
         for table in obj.writes_tables:
-            for trigger in triggers_on.get(table.lower(), []):
+            for trigger in triggers_on.get(_written(obj, table), []):
                 if trigger is not obj and tests_for(trigger.object_id):
                     place(trigger)
         visiting.discard(obj.object_id)

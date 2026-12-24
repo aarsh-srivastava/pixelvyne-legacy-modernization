@@ -182,15 +182,20 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
         if is_live(run):     # queued before the refusal existed, or another way in: never replayed live
             _finish(db, fix, [F.status == "running", F.lease == lease], status="failed", error=LIVE_FIX_REFUSED)
             return fix.status
-        from app.orchestration.migration_runs import frozen_sources
+        from app.orchestration.migration_runs import frozen_sources, run_schema_map
+        from app.schema.active import schema_map_in_use
 
         sources, unusable = frozen_sources(run.inputs)
         if unusable:
             _finish(db, fix, [F.status == "running", F.lease == lease], status="failed",
                     error=f"The run's input cannot be used: {unusable}")
             return fix.status
+        schema_map, refusal = run_schema_map(run)   # the run's map: the fix is checked as the run was made
+        if refusal:
+            _finish(db, fix, [F.status == "running", F.lease == lease], status="failed", error=refusal)
+            return fix.status
         outcome: dict[str, Any]
-        with leases.Heartbeat(F, fix.id, lease, SessionLocal):
+        with schema_map_in_use(schema_map), leases.Heartbeat(F, fix.id, lease, SessionLocal):
             try:
                 checked = verify(sources, run_id=f"pv-{run.id.hex}", ticket_id=fix.ticket_id, fixed_code=code,
                                  admin_url=admin_url or settings.TARGET_DATABASE_URL,

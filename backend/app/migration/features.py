@@ -26,6 +26,7 @@ argument). Anything else that a member uses is REVIEW.
 from __future__ import annotations
 
 import re
+from collections import deque
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
@@ -271,9 +272,13 @@ class PackageSymbols:
     variables: Mapping[str, PackageVariable]
     members: frozenset[str]
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
+    invoker_rights: bool = False              # AUTHID CURRENT_USER: names resolve in the caller's schema
 
 
-_PKG_HEADER = re.compile(r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE\s+(BODY\s+)?([\w$#\"]+)\s+(?:AS|IS)\b", re.I)
+# The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name.
+_PKG_HEADER = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE\s+(BODY\s+)?"
+    r"(?:[\w$#\"]+\s*\.\s*)?([\w$#\"]+)\s+(?:AS|IS)\b", re.I)
 _MEMBER = re.compile(r"\b(?:FUNCTION|PROCEDURE)\s+([A-Za-z_][\w$#]*)", re.I)
 _LITERAL = re.compile(r"^(?:-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|'x'|''|NULL|TRUE|FALSE)$", re.I)
 _DECLARATION = re.compile(
@@ -369,7 +374,8 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
                 initial=initial,
                 assigned=assigned,
             )
-    return PackageSymbols(name, variables, members, tuple(other_declarations))
+    return PackageSymbols(name, variables, members, tuple(other_declarations),
+                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)))
 
 
 def literal_value(source: str, package: PackageSymbols, variable: str) -> str:
@@ -495,6 +501,8 @@ def detect_features(
     packages: Mapping[str, PackageSymbols] | None = None,
     names: Iterable[str] | None = None,
     columns: Mapping[str, str] | None = None,
+    references: Iterable[str] | None = None,
+    unsupported: Mapping[str, str] | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -505,6 +513,11 @@ def detect_features(
     is not built in, declared here or a package member is reported as unknown (PR 1, G3:
     the allow-list fails closed). ``columns`` are the uploaded tables' column types (see
     ``column_types``); with them, CHAR(n) padding risks are found (F2, ``CHAR_PADDING``).
+
+    ``references`` are the object's own id and its ``depends_on``; with them, an object in a
+    schema the project's schema map leaves out, or one using such an object, goes to review
+    (``OUTSIDE_SCHEMA_MAP``), as does a routine outside the upload schema (see
+    ``schema_map_findings``).
 
     Each finding carries the line of its first occurrence in ``source``.
     """
@@ -549,19 +562,344 @@ def detect_features(
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)
+    if references is not None:
+        references = list(references)
+        for detail in schema_map_findings(references):
+            report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
+        for i, object_id in enumerate(references):
+            declared = (unsupported or {}).get(object_id)
+            if declared is not None:
+                report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(object_id, declared, own=i == 0))
+        if unsupported:      # quoted case-sensitive names are uploaded: SQL run from text could reach them
+            try:
+                runs = runs_sql_text(source)
+                named = [i for i in quoted_names_in_strings(source, unsupported) if i not in references]
+            except ValueError:              # unreadable: UNREADABLE is already a REVIEW finding above
+                runs, named = None, []
+            if named:                       # a string naming "Emp" that code outside could run (24 Dec)
+                report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(
+                    named[0], unsupported[named[0]], own=False, how="names in a string"))
+            elif runs:                      # OPEN rc FOR v_sql, DBMS_XMLSAVE...: what it runs cannot be told
+                report.add(QUOTED_NAME, Handling.REVIEW, (
+                    f"it can run SQL given as text ({runs}), and the upload declares quoted, case-sensitive names "
+                    f"({', '.join(sorted(set(unsupported.values())))}) that such SQL could reach; PixelVyne cannot "
+                    "test them safely yet"))
+            # A string passed straight to a message call (DBMS_OUTPUT.PUT_LINE('"Emp" ...')) changes nothing
+        own_package = packages.get(package.lower()) if package else None
+        invoker = _INVOKER_RIGHTS.search(masked) or (own_package is not None and own_package.invoker_rights)
+        if invoker and _several_schemas(references):
+            report.add(INVOKER_RIGHTS, Handling.REVIEW,
+                       "AUTHID CURRENT_USER: Oracle resolves its unqualified names in the schema of whoever calls "
+                       "it, and with several schemas that is not known; PixelVyne resolves names in the owner's "
+                       "schema, so it does not convert it (D3)")
+        if report.handling is Handling.LLM:
+            for detail in _beyond_gemini(references):
+                report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
     return report
+
+
+OUTSIDE_SCHEMA_MAP = "OUTSIDE_SCHEMA_MAP"
+INVOKER_RIGHTS = "INVOKER_RIGHTS"
+QUOTED_NAME = "QUOTED_NAME"
+_QUOTED_HEAD = re.compile(
+    r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
+    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(?:\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+
+
+def quoted_case_names(objects: Iterable) -> dict[str, str]:
+    """{object_id: its name as declared} for each table, view or sequence declared with a quoted,
+    case-sensitive name ("Emp", "emp"): to Oracle not EMP. Object ids, test keys, target checks and the
+    M3a plan fold names to lower case, so such an object cannot be checked or tested safely: it and
+    everything that uses it go to review (17 Dec validation of #53). A quoted upper-case name ("EMP") is
+    EMP, and fine."""
+    found: dict[str, str] = {}
+    for obj in objects:
+        if getattr(obj.type, "value", obj.type) not in ("table", "view", "sequence"):
+            continue
+        try:
+            head = _QUOTED_HEAD.match(mask_oracle(obj.source_code))
+        except ValueError:
+            continue
+        if head:
+            inner = head.group(1)[1:-1].replace('""', '"')
+            if inner != inner.upper():
+                found[obj.object_id] = head.group(1)
+    return found
+
+
+_QUOTED_ANYWHERE = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
+    r"(TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+
+
+def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
+    """{object_id: name as declared} for every table, view or sequence the texts CREATE with a quoted,
+    case-sensitive name, read from raw DDL (no parse needed), for code that has only the sources, such
+    as the M3a plan. Same rule as quoted_case_names."""
+    from app.contracts.object_ids import make_object_id, normalize_identifier
+    from app.schema.schema_map import upload_schema
+
+    found: dict[str, str] = {}
+    for text in texts:
+        try:
+            masked = mask_oracle(text)
+        except ValueError:
+            continue
+        for match in _QUOTED_ANYWHERE.finditer(masked):
+            declared = match.group(3)
+            inner = declared[1:-1].replace('""', '"')
+            if inner == inner.upper():
+                continue
+            try:
+                schema = normalize_identifier(match.group(2)) if match.group(2) else upload_schema()
+                found[make_object_id(match.group(1).lower(), normalize_identifier(declared), schema=schema)] = declared
+            except ValueError:
+                continue
+    return found
+
+
+def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "uses") -> str:
+    """Why an object cannot be checked: it is ``object_id`` (``own``), or it reaches it, ``how`` being
+    "uses", "references" (a foreign key, directly or through other tables) or "names in a string"
+    (dynamic SQL)."""
+    name = object_id.split(':', 1)[1]
+    what = ("it is" if own else f"a string in it (dynamic SQL) names {name}, which is" if how == "names in a string"
+            else f"it {how} {name}, which is")
+    return (f"{what} declared as {declared}, a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
+            "and test data fold names to lower case, so it cannot check or test this safely: quoted mixed-case "
+            "names are not supported yet")
+_INVOKER_RIGHTS = re.compile(r"\bAUTHID\s+CURRENT_USER\b", re.I)
+
+
+def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[str, str]:
+    """{table id: the quoted-case table it reaches} for each table whose foreign keys lead, directly or
+    through other tables, to a table declared with a quoted, case-sensitive name. The M3a plan refuses
+    such a table and its target check could not be trusted, so it is missing with the reason, like the
+    quoted table, and blocks only what uses it (21 Dec validation)."""
+    tables = {o.object_id: o for o in objects if getattr(o.type, "value", o.type) == "table"}
+    referrers: dict[str, list[str]] = {}          # table id -> the tables whose foreign keys name it
+    for object_id, table in tables.items():
+        for ref in table.depends_on:
+            referrers.setdefault(ref, []).append(object_id)
+    found: dict[str, str] = {}
+    queue = deque((q, q) for q in quoted)         # one walk back from the quoted tables: linear in the graph
+    while queue:
+        node, root = queue.popleft()
+        for user in referrers.get(node, ()):
+            if user not in quoted and user not in found:
+                found[user] = root
+                queue.append((user, root))
+    return found
+
+
+#: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
+#: cursor FOR a string or a variable. A static OPEN ... FOR SELECT / WITH is not counted, with any brackets,
+#: comments or line breaks (the whitespace and bracket matches are possessive). Packages: _SQL_TEXT_PACKAGE.
+_DYNAMIC_SQL = re.compile(
+    r"\bEXECUTE\s+IMMEDIATE\b"
+    r"|\bOPEN\s+(?:[\w$#]+|\"(?:[^\"]|\"\")+\")(?:\s*\.\s*(?:[\w$#]+|\"(?:[^\"]|\"\")+\"))*\s+FOR\s++"
+    r"(?!(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#]))",
+    re.I)
+
+#: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
+#: (PL/SQL Web Toolkit), CTX_ (Oracle Text), HTMLDB_ and WWV_ (older APEX); also SYS. and quoted, with the
+#: member called. Many run SQL text (DBMS_SQL, DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC,
+#: OWA_UTIL.CELLSPRINT, DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted
+#: case-sensitive names every such call counts as able to run SQL text, except what SQL_SAFE_PACKAGES lists.
+_SQL_TEXT_PACKAGE = re.compile(
+    r"(?<![\w$#.\"])(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL|OWA|CTX|HTMLDB|WWV)_[A-Za-z0-9_$#]*)\"?\s*\.\s*"
+    r"\"?([A-Za-z_][\w$#]*)?", re.I)
+
+#: Oracle packages examined and found unable to run SQL text (24 Dec). None = every member; a set = only
+#: those members (any other member of that package counts).
+#: Whole packages: DBMS_OUTPUT (text output), DBMS_LOB (LOB locators), DBMS_RANDOM, DBMS_LOCK (sleep, user
+#: locks), DBMS_APPLICATION_INFO (session labels), DBMS_CRYPTO (hashes, encryption), UTL_RAW, UTL_ENCODE,
+#: UTL_I18N (byte and character conversions), UTL_FILE (operating-system files), UTL_SMTP and UTL_MAIL
+#: (mail). Members only: DBMS_UTILITY (error and call stacks, timing, hashing, name splitting: not
+#: EXEC_DDL_STATEMENT, ANALYZE_*, EXPAND_SQL_TEXT, COMPILE_SCHEMA...), DBMS_ASSERT (quoting and syntax checks:
+#: not SQL_OBJECT_NAME or SCHEMA_NAME, which look objects up). Anything else counts until examined.
+SQL_SAFE_PACKAGES: dict[str, frozenset[str] | None] = {
+    "DBMS_OUTPUT": None, "DBMS_LOB": None, "DBMS_RANDOM": None, "DBMS_LOCK": None,
+    "DBMS_APPLICATION_INFO": None, "DBMS_CRYPTO": None, "UTL_RAW": None, "UTL_ENCODE": None, "UTL_I18N": None,
+    "UTL_FILE": None, "UTL_SMTP": None, "UTL_MAIL": None,
+    "DBMS_UTILITY": frozenset({"FORMAT_ERROR_BACKTRACE", "FORMAT_ERROR_STACK", "FORMAT_CALL_STACK", "GET_TIME",
+                               "GET_CPU_TIME", "GET_HASH_VALUE", "COMMA_TO_TABLE", "TABLE_TO_COMMA",
+                               "NAME_TOKENIZE", "DB_VERSION", "PORT_STRING", "CURRENT_INSTANCE"}),
+    "DBMS_ASSERT": frozenset({"NOOP", "ENQUOTE_NAME", "ENQUOTE_LITERAL", "SIMPLE_SQL_NAME",
+                              "QUALIFIED_SQL_NAME"}),
+}
+
+#: Calls whose text arguments are only messages or session labels: a string passed straight to one
+#: (DBMS_OUTPUT.PUT_LINE('Emp count: ' || n)) cannot be run as SQL, so it does not count (24 Dec).
+_MESSAGE_CALL = re.compile(
+    r"(?<![\w$#.\"])(?:\"?SYS\"?\s*\.\s*)?(?:\"?DBMS_OUTPUT\"?\s*\.\s*\"?PUT(?:_LINE)?\"?"
+    r"|\"?DBMS_APPLICATION_INFO\"?\s*\.\s*\"?SET_(?:MODULE|ACTION|CLIENT_INFO)\"?"
+    r"|\"?RAISE_APPLICATION_ERROR\"?)\s*\(", re.I)
+
+_MASKED_STRING = re.compile(r"'([x\n]+)'")       # a blanked string literal, also one starting with a newline
+
+
+def runs_sql_text(source: str) -> str | None:
+    """What in ``source`` can run SQL given as text, named for a reason ("EXECUTE IMMEDIATE",
+    "DBMS_XMLSAVE", "DBMS_UTILITY.EXEC_DDL_STATEMENT", "OPEN ... FOR a string or variable"), or None.
+    Unreadable source raises ValueError: the caller decides (both callers fail closed)."""
+    masked = mask_oracle(source)
+    match = _DYNAMIC_SQL.search(masked)
+    if match:
+        return "OPEN ... FOR a string or variable" if match.group(0)[:4].upper() == "OPEN" else "EXECUTE IMMEDIATE"
+    for call in _SQL_TEXT_PACKAGE.finditer(masked):
+        package, member = call.group(1).upper(), (call.group(2) or "").upper()
+        if package not in SQL_SAFE_PACKAGES:
+            return package
+        allowed = SQL_SAFE_PACKAGES[package]
+        if allowed is not None and member not in allowed:
+            return f"{package}.{member}" if member else package
+    return None
+
+
+def _message_arguments(masked: str) -> list[tuple[int, int]]:
+    """The spans of ``masked`` that are direct arguments of a message call (_MESSAGE_CALL): inside its
+    brackets and not inside a further call or bracket, where a string is only that message."""
+    spans: list[tuple[int, int]] = []
+    for call in _MESSAGE_CALL.finditer(masked):
+        depth, start = 1, call.end()
+        for i in range(call.end(), len(masked)):
+            if masked[i] == "(":
+                if depth == 1:
+                    spans.append((start, i))
+                depth += 1
+            elif masked[i] == ")":
+                depth -= 1
+                if depth == 1:
+                    start = i + 1
+                elif depth == 0:
+                    spans.append((start, i))
+                    break
+    return spans
+
+
+def quoted_names_in_strings(source: str, quoted: Mapping[str, str], *, bare: bool = False) -> list[str]:
+    """The ids of the quoted-case objects whose declared name ("Emp") appears inside a string literal of
+    ``source``: dynamic SQL that reaches them, which no dependency records (21 Dec validation). A match in
+    a string that only mentions the name is also counted, except one passed straight to a message call
+    (DBMS_OUTPUT.PUT_LINE, RAISE_APPLICATION_ERROR, DBMS_APPLICATION_INFO.SET_*). With ``bare``, the
+    name without its quotes counts too, as a whole word ('Emp' in CHR(34) || 'Emp' || CHR(34), or in
+    DBMS_ASSERT.ENQUOTE_NAME('Emp')). Unreadable source raises ValueError: the caller decides."""
+    if not quoted:
+        return []
+    masked = mask_oracle(source, keep_positions=True)
+    messages = _message_arguments(masked)
+    strings = [source[m.start(1):m.end(1)] for m in _MASKED_STRING.finditer(masked)
+               if not any(a <= m.start() < b for a, b in messages)]   # a message cannot be run (24 Dec)
+
+    def named(declared: str) -> bool:
+        if any(declared in text for text in strings):
+            return True
+        inner = re.compile(r"(?<![\w$#])" + re.escape(declared[1:-1].replace('""', '"')) + r"(?![\w$#])")
+        return bare and any(inner.search(text) for text in strings)
+
+    return sorted(i for i, declared in quoted.items() if named(declared))
+
+
+def invoker_rights(obj, packages: Mapping[str, "PackageSymbols"] | None = None) -> bool:
+    """Whether ``obj`` runs with invoker rights: AUTHID CURRENT_USER in its own source, or it is a member
+    of a package declared so."""
+    try:
+        if _INVOKER_RIGHTS.search(mask_oracle(obj.source_code)):
+            return True
+    except ValueError:
+        pass
+    own = (getattr(obj, "package", None) or "").lower()
+    symbols = {k.lower(): v for k, v in (packages or {}).items()}.get(own)
+    return bool(symbols is not None and symbols.invoker_rights)
+
+
+def _several_schemas(references: list[str]) -> bool:
+    """Whether more than one schema is in play for an object: the map in force has several, or the object
+    uses another schema than its own (decision D3: invoker rights go to review only then)."""
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.active import active_schema_map
+
+    if len(active_schema_map()) > 1:
+        return True
+    own = parse_object_id(references[0]).schema if references else None
+    return any(parse_object_id(r).schema not in (None, own) for r in references[1:])
+_ROUTINE_KINDS = {"function", "procedure", "view", "trigger", "package"}
+
+
+def _beyond_gemini(references: list[str]) -> list[str]:
+    """An object Gemini would convert that uses an object outside the upload schema: the approved
+    prompt (llm_fallback) says nothing of the schema map, so Gemini would keep the Oracle schema's
+    name where the map gives another one. Only the rules, which apply the map, may convert it."""
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
+    used = sorted({ref.schema for ref in map(parse_object_id, references[1:])
+                   if ref.kind != "unresolved" and ref.schema not in (None, upload)})
+    return [f"it uses objects in schema {schema}, and the Gemini prompt does not apply the schema map: "
+            "only the deterministic rules may convert it" for schema in used]
+
+
+def schema_map_findings(references: Iterable[str]) -> list[str]:
+    """Why the schema map in force (app.schema.active) keeps an object from being converted.
+
+    ``references``: the object's id first, then its ``depends_on``. Reported:
+      - the object, or an uploaded object it uses, is in a schema the map leaves out: nothing says
+        where it goes in PostgreSQL, so no rule and no model may guess (decision 3, 16 Dec);
+      - the object is a routine, view or trigger outside the upload schema, or it uses one: only the
+        upload schema's routines are deployed (pv_deployer works in public alone).
+    Unresolved references are left to readiness, which stops them (EXTERNAL_REFERENCE) anyway.
+    """
+    from app.contracts.object_ids import parse_object_id
+    from app.schema.active import active_schema_map
+    from app.schema.schema_map import upload_schema
+
+    schema_map, upload = active_schema_map(), upload_schema()
+    problems = []
+    for i, object_id in enumerate(references):
+        ref = parse_object_id(object_id)
+        if ref.kind == "unresolved" or ref.schema is None:
+            continue
+        what = "it is" if i == 0 else f"it uses {object_id.split(':', 1)[1].split('(', 1)[0]}, which is"
+        if ref.schema not in schema_map:
+            problems.append(f"{what} in Oracle schema {ref.schema}, which is not in the project's schema map")
+        elif ref.schema != upload and ref.kind in _ROUTINE_KINDS:
+            problems.append(f"{what} a {ref.kind} in schema {ref.schema}: only routines of the "
+                            f"upload schema ({upload}) are deployed")
+    return problems
+
+
+def package_symbols(objects: Iterable) -> dict[str, PackageSymbols]:
+    """{package name: its symbols} for the packages of the upload schema, the only ones deployed and
+    the ones its code means by an unqualified ``pkg.member``. In a multi-schema upload another
+    schema's package of the same name never stands in for it."""
+    from app.schema.schema_map import upload_schema
+
+    objects = list(objects)
+    upload = upload_schema()
+    own = [o for o in objects if o.object_id.split(":", 1)[1].split(".")[0] == upload]
+    return {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in own if x is not o])
+            for o in own if getattr(o.type, "value", o.type) == "package"}
 
 
 def known_names(objects: Iterable) -> set[str]:
     """Lower-case names an object's code may call or use: every uploaded object's name,
-    each package member as ``pkg.member`` and bare ``member``, and the schemas."""
+    each package member as ``pkg.member`` and bare ``member``, and the schemas. Routines and
+    packages of another schema than the upload's are left out: deployed code cannot call them."""
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
     found: set[str] = set()
     for obj in objects:
+        schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()
+        found.add(schema)
+        kind = getattr(obj.type, "value", obj.type)
+        if schema != upload and kind in ("function", "procedure", "package"):
+            continue        # not callable from the deployed (upload schema) code: multi-schema uploads
         found.add(obj.name.lower())
         if getattr(obj, "package", None):
             found.add(f"{obj.package.lower()}.{obj.name.lower()}")
-        schema = obj.object_id.split(":", 1)[1].split(".")[0]
-        found.add(schema.lower())
     return found
 
 

@@ -30,6 +30,10 @@ class Project(Base):
     target_dialect: Mapped[str] = mapped_column(String(30), default="postgresql")
     status: Mapped[str] = mapped_column(String(30), default="created")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    #: Oracle schema -> PostgreSQL schema (app/schema/schema_map.py); every run takes a snapshot of it.
+    schema_map: Mapped[dict[str, str]] = mapped_column(JSONB, default=lambda: _default_schema_map())
+    #: Bumped by every change of schema_map: a change based on an older version is refused (409).
+    schema_map_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
     files: Mapped[list[SourceFile]] = relationship(
         back_populates="project", cascade="all, delete-orphan", order_by="SourceFile.path"
@@ -123,6 +127,9 @@ class MigrationRunRecord(Base):
     #: finish the run, and ``heartbeat_at`` is its last sign of life.
     lease: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The project's schema map when the run was created: the only one the run uses. NULL for runs
+    #: created before schema maps existed (they used the upload schema to public: effective_schema_map).
+    schema_map: Mapped[dict[str, str] | None] = mapped_column(JSONB, nullable=True)
 
 
 FIX_STATES = ("queued", "running", "done", "failed")
@@ -215,3 +222,9 @@ class AuditEvent(Base):
     target_id: Mapped[str | None] = mapped_column(String(300), nullable=True)
     detail: Mapped[dict[str, Any] | None] = mapped_column(JSONB, nullable=True)
     ip: Mapped[str | None] = mapped_column(String(64), nullable=True)
+
+
+def _default_schema_map() -> dict[str, str]:
+    from app.schema.schema_map import default_schema_map
+
+    return default_schema_map()

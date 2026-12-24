@@ -82,6 +82,10 @@ class HumanFix:
     def __init__(self, base, obj: IRObject, code: str):
         self.base, self.obj, self.code = base, obj, code
         self.calls = 0
+        from app.migration.features import invoker_rights, package_symbols
+
+        # An invoker-rights routine is tested with the owner as the caller only: it keeps its sign-off
+        self.invoker = invoker_rights(obj, package_symbols(getattr(base, "objects", {}).values()))
 
     def convert(self, obj, feedback=None, *, context=None, run_id=None) -> ConversionResult:
         self.calls += 1
@@ -96,7 +100,7 @@ class HumanFix:
         return ConversionResult(object_id=obj.object_id, version=self.calls, tool=ConversionTool.MANUAL,
                                 target_code=self.code, compiled_ok=result.ok, compile_error=result.error,
                                 failure_code=None if result.ok else ("refused" if result.refused else "compile_error"),
-                                needs_review=False)
+                                needs_review=self.invoker)
 
 
 def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: list[SourceFile],
@@ -128,6 +132,10 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     if obj is None:   # same files, but reading them again does not find the object (e.g. parser changed)
         raise FixRefused(f"the ticket's object {ticket.object_id} is not found when the run's sources are read "
                          "again, so the fix cannot be checked against it; start a new run")
+    unsafe = _quoted_reach(objects)
+    if obj.object_id in unsafe:   # the harness cannot see "Emp" (it folds names): a check would prove nothing
+        raise FixRefused(f"{obj.object_id} {unsafe[obj.object_id]}: a quoted, case-sensitive name, which PixelVyne "
+                         "cannot test safely yet, so a fix for it cannot be verified")
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
     if fixed_object_cases is not None:   # the fix itself is judged by more than the run used (Option C);
         tests[obj.object_id] = fixed_object_cases(obj.object_id)   # objects re-tested keep the run's tests
@@ -150,6 +158,11 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                 if upstream_broken:
                     retested.append(Retest(other.object_id, _value(was_status), None,
                                            f"not re-tested: depends on {', '.join(upstream_broken)}, which fails now"))
+                    continue
+                if other.object_id in unsafe:     # a test of it would run against the folded name (21 Dec)
+                    retested.append(Retest(other.object_id, _value(was_status), None,
+                                           f"not re-tested: it {unsafe[other.object_id]}, a quoted, case-sensitive "
+                                           "name PixelVyne cannot test safely"))
                     continue
                 if was_status in _WORKED:
                     version = (was.repair.last_deployed_version or 1) if was and was.repair else 1
@@ -179,12 +192,70 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                     broken.add(other.object_id)
 
     status, reason = _verdict(fixed, fix, retested, ticket)
+    from app.migration.features import invoker_rights, package_symbols
+
+    if status is not TicketStatus.STILL_NEEDS_INTERVENTION and invoker_rights(obj, package_symbols(objects)):
+        # Tested with the owner as the caller only, as a converted one is: never a plain "verified" (21 Dec)
+        from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+        status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE
+        reason = f"{reason}; needs sign-off: {INVOKER_RIGHTS_REVIEW}"
     # The record is shown and stored: no credential from the human's code in it (as for the run).
     from app.orchestration.run_result import _redact_strings
 
     fix = RepairRun.model_validate(_redact_strings(fix.model_dump(mode="python")))
     return FixVerification(ticket=ticket.model_copy(update={"status": status}), status=status,
                            reason=redact(reason), fix=fix, retested=retested, submitted_by=submitted_by)
+
+
+def _quoted_reach(objects) -> dict[str, str]:
+    """{object id: why} for every object that is, or reaches, a table, view or sequence declared with a
+    quoted, case-sensitive name: through its dependencies, directly or not (a routine using a view of
+    "Emp"), or through SQL run from text. With such names in the upload, a routine that can run SQL given
+    as text (features.runs_sql_text: EXECUTE IMMEDIATE, OPEN ... FOR a string or variable, any DBMS_ / APEX_
+    / UTL_ package outside SQL_SAFE_PACKAGES) is counted: what it runs cannot be told for sure ('"Em' ||
+    'p"', DBMS_ASSERT.ENQUOTE_NAME), so a fix for it is never verified against the folded names. So is one
+    with a string naming the object, quoted or bare, unless the string is passed straight to a message call
+    (DBMS_OUTPUT.PUT_LINE, RAISE_APPLICATION_ERROR): code outside the upload could run it (21, 24 Dec).
+    One walk back from those objects over the dependency graph: linear in its size."""
+    from collections import deque
+
+    from app.migration.features import quoted_case_names, quoted_names_in_strings, runs_sql_text
+
+    quoted = quoted_case_names(objects)
+    found: dict[str, str] = {i: f"is {i}, declared as {d}" for i, d in quoted.items()}
+    if not quoted:
+        return found
+    users: dict[str, list[str]] = {}
+    for obj in objects:
+        for ref in obj.depends_on:
+            users.setdefault(ref, []).append(obj.object_id)
+        if obj.object_id in found:
+            continue
+        try:
+            runs = runs_sql_text(obj.source_code)
+            named = quoted_names_in_strings(obj.source_code, quoted, bare=True)
+        except ValueError:                  # cannot be read: nothing can be ruled out (fails closed)
+            found[obj.object_id] = "cannot be read to rule out a quoted, case-sensitive name in it"
+            continue
+        if named:      # code inside or outside the upload could run it (util_pkg.exec_sql('... "Emp"'), 24 Dec)
+            found[obj.object_id] = (f"has a string naming {named[0]}, declared as {quoted[named[0]]}" +
+                                    (f", and can run SQL given as text ({runs})" if runs else
+                                     ", which SQL run from text (here or by code it calls) could reach"))
+        elif runs:
+            found[obj.object_id] = (f"has dynamic SQL ({runs}), and the upload declares quoted, case-sensitive "
+                                    f"names ({', '.join(sorted(set(quoted.values())))}) whose use in it cannot be "
+                                    "ruled out")
+        # a string passed straight to a message call (DBMS_OUTPUT.PUT_LINE('Emp count')) is harmless (24 Dec)
+    queue = deque(found)
+    while queue:
+        node = queue.popleft()
+        for user in users.get(node, ()):
+            if user not in found:
+                found[user] = (f"uses {node}, declared as {quoted[node]}" if node in quoted
+                               else f"uses {node}, which {found[node]}")
+                queue.append(user)
+    return found
 
 
 def connected_paths(connected: dict[str, list[str]], object_id: str) -> list[str]:

@@ -27,7 +27,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from app.contracts.models import ObjectType, TestStatus  # noqa: E402
+from app.contracts.models import TestStatus  # noqa: E402
+from app.orchestration.stages import _tables as watched_tables  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
 from app.validation.answer_key import answer_key_diffs  # noqa: E402
 from app.validation.golden_tests import (  # noqa: E402
@@ -98,7 +99,7 @@ def main() -> int:
     sources = {p.name: p.read_text(encoding="utf-8")
                for p in sorted((ROOT / "samples" / "oracle").glob("*.sql"))}
     objects = parse_sources(sources)
-    tables = sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
+    tables = watched_tables(objects)     # by key (employees, hr.employees), mapped schemas only (F3)
 
     by_id = {o.object_id: o for o in objects}
     targets = [o for o in objects if o.object_id in GOLDEN_TESTS

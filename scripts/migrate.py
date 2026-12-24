@@ -80,6 +80,8 @@ from app.orchestration.live_engine import (  # noqa: E402
 )
 from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
+from app.schema.active import schema_map_in_use  # noqa: E402
+from app.schema.cli import SchemaMapFileError, add_schema_map_argument, load_schema_map  # noqa: E402
 from app.safe_errors import describe  # noqa: E402
 
 EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF, EXIT_FAILED = 0, 1, 2, 3, 4
@@ -239,12 +241,23 @@ def main(argv: list[str] | None = None) -> int:
                         help="M2 draft: after the run, also the generated tests for any object (advisory)")
     parser.add_argument("--dialect", default="oracle", choices=["oracle"],
                         help="the source language (decision 14: only oracle exists)")
+    add_schema_map_argument(parser)
     args = parser.parse_args(argv)
     dialect = dialect_for(args.dialect)
 
     if not args.folder.is_dir():
         print(f"{args.folder} is not a folder. Nothing was run.")
         return EXIT_NOT_RUN
+    try:
+        schema_map = load_schema_map(args.schema_map)
+    except SchemaMapFileError as exc:
+        print(f"{exc} Nothing was run.")
+        return EXIT_NOT_RUN
+    with schema_map_in_use(schema_map):      # the run follows the map, as an API run follows its snapshot (D1)
+        return _migrate(args, dialect)
+
+
+def _migrate(args, dialect) -> int:
     sources = read_folder(args.folder)
     try:
         options = MigrationOptions(objects=args.objects, gemini=args.gemini,

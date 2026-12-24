@@ -42,7 +42,7 @@ from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from decimal import Decimal, InvalidOperation
 
-from app.contracts import IRObject, ObjectStatus, ObjectType
+from app.contracts import IRObject, ObjectStatus
 from app.contracts.models import ExecutionResult, TestCase
 from app.validation import generic
 
@@ -209,7 +209,9 @@ def run_generated(
         from app.validation.postgres_runner import run_postgres
 
     by_id = {o.object_id: o for o in objects}
-    tables = sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
+    from app.orchestration.stages import _tables
+
+    tables = _tables(objects)          # by key, mapped schemas only (validation/table_names.py)
     noise = generic.noise_columns(objects)
     routing = triage.routing_reasons(objects)
     report = GeneratedReport(generator_version=generic.GENERATOR_VERSION)
@@ -335,10 +337,11 @@ def no_answer(result: ExecutionResult, engine: str) -> str | None:
 
 def _exists(ora):
     from app.validation.table_diff import check_identifier
+    from app.validation.table_names import oracle_table
 
     def exists(table: str, column: str, value) -> bool:
         cur = ora.cursor()
-        cur.execute(f"SELECT 1 FROM {check_identifier(table)} WHERE {check_identifier(column)} = :v "
+        cur.execute(f"SELECT 1 FROM {oracle_table(table)} WHERE {check_identifier(column)} = :v "
                     "FETCH FIRST 1 ROWS ONLY", v=value)
         return cur.fetchone() is not None
     return exists

@@ -235,3 +235,19 @@ def test_an_object_blocked_by_two_failures_is_not_retested_and_the_fix_is_not_fu
         assert retested[object_id].how == "converted and tested"
     assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE, result.reason
     assert twice in result.reason
+
+
+# ------------------------------------------------------------------ 21 Dec: invoker rights keep their sign-off
+
+def test_a_good_fix_for_an_invoker_rights_object_is_never_plainly_verified(target, monkeypatch):
+    # The same good fix as above is "verified"; for an invoker-rights routine it keeps its sign-off caveat
+    import app.migration.features as features
+    from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+    run = _broken_run(target)
+    (ticket,) = [t for t in run.tickets if t.object_id == TRIGGER]
+    monkeypatch.setattr(features, "invoker_rights", lambda obj, packages=None: obj.object_id == TRIGGER)
+    result = verify_fix(run, ticket.ticket_id, GOOD, sources=_sources(), env=target, engine=_engine())
+    assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE
+    assert result.reason.endswith(f"needs sign-off: {INVOKER_RIGHTS_REVIEW}")
+    assert result.fix.final_conversion.needs_review

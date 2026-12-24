@@ -50,6 +50,7 @@ from app.contracts import (
     SourceFile,
     Stage,
     TargetEnvironment,
+    parse_object_id,
     status_for_repair,
 )
 from app.orchestration.dialect import SourceDialect
@@ -226,6 +227,39 @@ def blocked_reason(object_id: str, roots: list[str], failed: dict[str, tuple[Obj
     return "Not attempted: " + "; ".join(parts) + "."
 
 
+def _outside_schema_map(object_ids: list[str]) -> frozenset[str]:
+    """The ids whose Oracle schema the schema map in force (app.schema.active) leaves out."""
+    from app.schema.active import active_schema_map
+
+    schema_map = active_schema_map()
+    return frozenset(i for i in object_ids if parse_object_id(i).schema not in schema_map)
+
+
+def _not_supported_names(result: SchemaMigrationResult, objects) -> tuple[SchemaMigrationResult, frozenset[str]]:
+    """The result with every table or sequence declared with a quoted, case-sensitive name, and every
+    table whose foreign keys lead to one, made ``missing`` with the reason, and their ids. Its target
+    check (and its plan) go by the folded name, so a
+    ``present`` there could be another table; never trusted."""
+    from app.migration.features import quoted_case_names, quoted_case_referrers, quoted_name_reason
+
+    objects = list(objects)
+    quoted = quoted_case_names(objects)
+    referrers = quoted_case_referrers(objects, quoted)     # tables whose foreign keys lead to one (21 Dec)
+
+    def reason(object_id: str) -> str:
+        if object_id in quoted:
+            return quoted_name_reason(object_id, quoted[object_id], own=True)
+        return quoted_name_reason(referrers[object_id], quoted[referrers[object_id]], own=False, how="references")
+
+    affected = {o.object_id for o in result.objects if o.object_id in quoted or o.object_id in referrers}
+    if not affected:
+        return result, frozenset()
+    status = "missing" if result.mode == "prepared" else "failed"
+    objects_out = [o if o.object_id not in affected else SchemaObjectOutcome(
+        object_id=o.object_id, status=status, reason=reason(o.object_id)) for o in result.objects]
+    return result.model_copy(update={"objects": objects_out}), frozenset(affected)
+
+
 def _selected(obj, wanted: set[str] | None) -> bool:
     if wanted is None:
         return True
@@ -290,10 +324,20 @@ class PipelineEngine:
         schema_result = schema.migrate(sources, env, expected_tables=expected["table"],
                                        expected_sequences=expected["sequence"])
         schema_result, gaps = _covering(schema_result, [*expected["table"], *expected["sequence"]])
-        problems = gaps + self._not_ready(schema_result, options, env)
+        # A table or sequence of a schema the map leaves out is not expected in the target: it needs a
+        # person (its own outcome says why) and blocks what uses it, but never stops the rest of the run.
+        unmapped = _outside_schema_map([*expected["table"], *expected["sequence"]])
+        # The same for one declared with a quoted, case-sensitive name ("Emp"): a lookup by its folded
+        # name could find another table, so whatever the migrator said, it is not checked (17 Dec).
+        schema_result, quoted = _not_supported_names(schema_result, objects)
+        unmapped = unmapped | quoted
+        problems = gaps + self._not_ready(schema_result, options, env, unmapped)
 
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}
         failed: dict[str, tuple[ObjectStatus, dict]] = {}   # G5 roots: status, and the paths to what they block
+        for outcome in schema_result.objects:
+            if outcome.object_id in unmapped and not outcome.ready:
+                failed[outcome.object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(graph, outcome.object_id))
         stand_in = False
         tests = {o.object_id: self.tests_for(o.object_id, options.with_edge_cases) for o in objects}
         if not problems:
@@ -373,9 +417,10 @@ class PipelineEngine:
                 budget.finish_object()
 
     def _not_ready(self, schema_result: SchemaMigrationResult, options: MigrationOptions,
-                   env: TargetEnvironment) -> list[str]:
+                   env: TargetEnvironment, unmapped: frozenset[str] = frozenset()) -> list[str]:
         problems = list(schema_result.problems)
-        problems += [f"{o.object_id} is {o.status.value}: {o.reason}" for o in schema_result.objects if not o.ready]
+        problems += [f"{o.object_id} is {o.status.value}: {o.reason}" for o in schema_result.objects
+                     if not o.ready and o.object_id not in unmapped]
         if options.gemini:
             if not self.gemini_configured():
                 problems.append("Gemini is on for this run, but GEMINI_API_KEY is not configured")

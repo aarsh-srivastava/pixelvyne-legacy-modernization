@@ -213,8 +213,8 @@ def test_unusable_input_raises_and_converts_nothing():
     twice = {**SAMPLE, "99_again.sql": SAMPLE["04_functions.sql"]}
     with pytest.raises(MigrationInputError, match="Duplicate definitions"):
         run(twice, stages=stages)
-    with pytest.raises(MigrationInputError, match="Objects in another schema"):
-        run({**SAMPLE, "hr.sql": "CREATE TABLE hr.x (id NUMBER);\n"}, stages=stages)
+    with pytest.raises(MigrationInputError, match="Schemas PixelVyne cannot tell apart"):
+        run({**SAMPLE, "hr.sql": 'CREATE TABLE "legacy".x (id NUMBER);\n'}, stages=stages)
     assert stages.converted == [] and stages.llm == "not opened"
 
 

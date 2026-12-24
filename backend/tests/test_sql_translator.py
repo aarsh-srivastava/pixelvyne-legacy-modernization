@@ -125,6 +125,18 @@ def test_sequences():
     )
 
 
+def test_schema_qualified_sequences_keep_a_qualifier():
+    # #32 kept the Oracle schema; the schema map (default: legacy -> public) now names the target one.
+    assert ok("SELECT legacy.emp_seq.NEXTVAL FROM dual") == "SELECT NEXTVAL('public.emp_seq')"
+
+
+def test_quoted_schema_qualified_sequences_preserve_identifier_case():
+    # The sequence name keeps its quoted case. The schema must be LEGACY as Oracle spells it: "LEGACY" or
+    # LEGACY. "Legacy" is a different schema to Oracle and is never mapped to LEGACY's target (F1).
+    assert ok('SELECT "LEGACY"."EmpSeq".NEXTVAL FROM dual') == 'SELECT NEXTVAL(\'public."EmpSeq"\')'
+    assert ok('SELECT legacy."EmpSeq".NEXTVAL FROM dual') == 'SELECT NEXTVAL(\'public."EmpSeq"\')'
+
+
 def test_package_constants_and_internal_calls():
     assert ok("SELECT payroll_pkg.c_allowance, NVL(SUM(net_pay(gross_pay)), 0) FROM payroll_runs") == (
         "SELECT 2500, COALESCE(SUM(payroll_pkg.net_pay(gross_pay)), 0) FROM payroll_runs"
