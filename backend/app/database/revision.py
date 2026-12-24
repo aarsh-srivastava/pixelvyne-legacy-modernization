@@ -25,9 +25,8 @@ from pathlib import Path
 from typing import Any
 
 from alembic.config import Config
-from alembic.runtime.migration import MigrationContext
 from alembic.script import ScriptDirectory
-from sqlalchemy import Engine, inspect
+from sqlalchemy import Engine, inspect, text
 from starlette.concurrency import run_in_threadpool
 
 log = logging.getLogger("pixelvyne.revision")
@@ -67,15 +66,16 @@ def check(engine: Engine) -> Revision:
     heads, known = _code()
     try:
         with engine.connect() as conn:
-            found = frozenset(MigrationContext.configure(conn).get_current_heads())
-            has_tables = not found and bool(set(inspect(conn).get_table_names()) - {"alembic_version"})
+            tables = set(inspect(conn).get_table_names())       # Alembic's own reader logs two lines a look
+            recorded = "alembic_version" in tables
+            found = frozenset(conn.scalars(text("SELECT version_num FROM alembic_version")) if recorded else ())
     except Exception as exc:  # noqa: BLE001 - the driver's text could hold the URL: its type only
         return Revision("unreachable", f"The database revision could not be read ({type(exc).__name__}).")
     if found == heads:
         return Revision("current", "ok")
     shown = f"database revision: {', '.join(sorted(found)) or 'none'}; code expects: {', '.join(sorted(heads))}"
     upgrade = f"Stop the API and the worker, back up, then run: {UPGRADE_COMMAND} (hosted stack: deploy/upgrade.sh)."
-    if has_tables:
+    if not found and tables - {"alembic_version"}:
         return Revision("unknown", f"The database has tables but no recorded revision ({shown}). Find out what "
                                    "created them before migrating it.")
     if not found:

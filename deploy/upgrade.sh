@@ -15,5 +15,6 @@ stopped=1
 $compose stop api worker
 deploy/backup.sh
 $compose run --rm -T api alembic upgrade head
-$compose up -d
+stopped=""
+$compose up -d || { echo "The database is migrated, but the stack did not come up healthy. See: $compose logs api worker" >&2; exit 1; }
 echo "upgraded; check: $compose ps"

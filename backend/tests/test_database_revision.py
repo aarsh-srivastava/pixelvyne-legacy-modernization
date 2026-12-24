@@ -117,6 +117,15 @@ def test_checking_changes_nothing(db):
     assert _version(db) is None
 
 
+def test_checking_a_current_database_logs_nothing(db, caplog):
+    """The API looks every few seconds: a line each time would bury everything else in its log."""
+    command.upgrade(_config(), "head")
+    caplog.clear()
+    with caplog.at_level("INFO"):
+        assert revision.check(db).ok
+    assert caplog.records == []
+
+
 def test_an_unreachable_database_is_not_ok_and_its_password_is_not_shown():
     found = revision.check(create_engine("postgresql+psycopg://someone:s3cret-pw@127.0.0.1:1/none"))
     assert not found.ok and found.state == "unreachable"
