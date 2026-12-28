@@ -394,4 +394,4 @@ def test_scanning_from_lists_stays_linear():
     extract_table_references(nasty)
     reads, _ = extract_table_references(flat)
     assert len(reads) == 60_000
-    assert time.perf_counter() - started < 5
+    assert time.perf_counter() - started < 15    # 2 s alone; a busy CI machine needs room
