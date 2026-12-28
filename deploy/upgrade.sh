@@ -13,7 +13,8 @@ stopped=""
 trap '[ -z "$stopped" ] || echo "UPGRADE FAILED: the API and worker are stopped. Fix the problem above, then run this again." >&2' ERR
 stopped=1
 echo "stopping the API and worker; a run in progress finishes first (at most 15 minutes)"
-$compose stop api worker
+$compose stop api
+$compose stop -t 960 worker      # -t: a container keeps the stop time it was created with
 deploy/backup.sh
 $compose run --rm -T api alembic upgrade head
 stopped=""

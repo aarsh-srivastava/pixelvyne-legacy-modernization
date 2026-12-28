@@ -8,6 +8,7 @@ read the files as written; they are skipped where the files are not present (ins
 
 from __future__ import annotations
 
+import re
 from pathlib import Path
 
 import pytest
@@ -114,7 +115,7 @@ def test_restore_and_upgrade_migrate_while_the_api_and_worker_are_stopped():
         assert script.exists(), name
         lines = [li for li in script.read_text(encoding="utf-8").splitlines() if not li.lstrip().startswith("#")]
         text = "\n".join(lines)
-        stop, migrate = text.index("$compose stop api worker"), text.index("alembic upgrade head")
+        stop, migrate = [text.rindex(li) for li in lines if "compose stop" in li][-1], text.index("alembic upgrade head")
         start = max(text.rfind("$compose start api worker"), text.rfind("$compose up -d"))
         assert stop < migrate < start, name
 
@@ -140,6 +141,23 @@ def test_a_stopped_worker_gets_the_time_to_finish_its_longest_task():
         grace = str(_load(path)["services"]["worker"].get("stop_grace_period", "10s"))
         assert grace.endswith("m"), f"{path.name}: {grace}"
         assert int(grace[:-1]) * 60 >= celery_app.conf.task_time_limit + 60, path.name
+
+
+def test_the_stop_before_a_migration_gives_the_worker_its_time_and_only_the_worker():
+    """Docker takes the stop time from the existing container, not from the Compose file: a worker created
+    before stop_grace_period was set would still be killed after 10 s. An API container from before
+    explicit migrations ignores the stop signal: with the worker's time it would hold everything up."""
+    from app.worker import celery_app
+
+    for name in ("deploy/upgrade.sh", "deploy/README.md", "README.md"):
+        path = ROOT / name
+        if not path.exists():
+            pytest.skip(f"{name} is not in this checkout")
+        text = path.read_text(encoding="utf-8")
+        api = re.search(r"compose\b[^\n`]* stop api\b(?! worker)", text)
+        worker = re.search(r"compose\b[^\n`]* stop -t (\d{2,}) worker\b", text)
+        assert api and worker and api.start() < worker.start(), name       # the API first: no new runs
+        assert int(worker[1]) >= celery_app.conf.task_time_limit + 60, name
 
 
 def test_a_killed_workers_task_is_delivered_again_before_its_run_is_failed_as_stale():

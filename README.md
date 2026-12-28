@@ -130,7 +130,8 @@ start them again. The worker first finishes the run in progress, at most 15 minu
 (`docker compose stop -t 0 worker` gives that run up):
 
 ```bash
-docker compose stop api worker
+docker compose stop api
+docker compose stop -t 960 worker
 docker compose run --rm api alembic upgrade head
 docker compose up -d
 ```
