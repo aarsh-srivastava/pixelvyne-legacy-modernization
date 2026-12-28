@@ -60,7 +60,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--seeds", required=True, help="e.g. 1..200 or 3,9,12")
     parser.add_argument("--no-determinism", action="store_true", help="one run per seed (skip property 3)")
     parser.add_argument("--no-shrink", action="store_true", help="report failures without minimising them")
-    parser.add_argument("--shrink-budget", type=int, default=120, help="most checks spent shrinking one failure")
+    parser.add_argument("--shrink-budget", type=int, default=300, help="most checks spent shrinking one failure")
     parser.add_argument("--show", action="store_true", help="print each generated upload")
     parser.add_argument("--json", type=Path, help="write every result to this file")
     args = parser.parse_args(argv)

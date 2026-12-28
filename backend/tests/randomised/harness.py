@@ -413,6 +413,7 @@ def _remove(upload: Upload, gone: set[Name]) -> Upload:
     changed = True
     while changed:
         changed = False
+        gone |= {synonym for synonym, target in upload.synonyms if target in gone}
         for r in upload.routines():
             if r.name in gone:
                 continue
@@ -434,8 +435,10 @@ def _remove(upload: Upload, gone: set[Name]) -> Upload:
                 code.append(replace(item, members=members))
         elif item.name not in gone:
             code.append(item)
-    return replace(upload, tables=tuple(t for t in upload.tables if t.name not in gone),
-                   sequences=tuple(s for s in upload.sequences if s.name not in gone), code=tuple(code))
+    smaller = replace(upload, tables=tuple(t for t in upload.tables if t.name not in gone),
+                      sequences=tuple(s for s in upload.sequences if s.name not in gone), code=tuple(code))
+    used = {s.ref for r in smaller.routines() for s in r.steps}
+    return replace(smaller, synonyms=tuple(pair for pair in upload.synonyms if pair[0] in used))
 
 
 def _candidates(upload: Upload) -> Iterator[Upload]:
@@ -482,7 +485,7 @@ def size(upload: Upload) -> int:
             + len({i.file for i in upload.code}) + int(upload.ddl_split))
 
 
-def shrink(upload: Upload, still_fails: Callable[[Upload], bool], *, budget: int = 200) -> tuple[Upload, int]:
+def shrink(upload: Upload, still_fails: Callable[[Upload], bool], *, budget: int = 300) -> tuple[Upload, int]:
     """The smallest upload found that still fails, by greedy deterministic reduction; and the checks used.
     A candidate is kept if it is smaller and ``still_fails``; the search restarts from it."""
     checks = 0
