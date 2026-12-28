@@ -1,4 +1,4 @@
-"""Parser correctness: removed comments keep tokens apart.
+"""Parser correctness: removed comments keep tokens apart, and every table of a FROM list is read.
 
 1. ``remove_comments`` used to delete a one-line block comment without leaving anything in its place,
    so ``FROM/*x*/emp`` became ``FROMemp`` and ``EXECUTE/*c*/IMMEDIATE`` became ``EXECUTEIMMEDIATE``.
@@ -6,14 +6,21 @@
    code on both sides, and keeps every line break a comment held, so line numbers stay the same. It
    also skips q-quoted strings (``q'[it's]'``), where an apostrophe inside used to end the string
    early and the rest of the line could be taken for a comment and deleted.
+2. ``FROM a, b, c`` used to record only ``a``. Every table of the list is recorded now, also inside a
+   bracketed join (``FROM (emp e JOIN dept d ON ...)``) and after a quote with no space
+   (``FROM"EMP"``, ``JOIN"Dept"``). A subquery (``FROM (SELECT ...)``) is not a table; the tables inside
+   it are found as before.
 """
 
 from __future__ import annotations
+
+import time
 
 import pytest
 
 from app.migration.features import mask_oracle, runs_sql_text
 from app.parsers.oracle_parser import (
+    extract_table_references,
     parse_sources_detailed,
     remove_comments,
 )
@@ -171,3 +178,117 @@ def test_a_static_cursor_named_like_for_with_a_comment_is_static(body, declare):
 def test_glued_forms_from_older_parsers_still_count(glued):
     # the glue-tolerant checks of #53 stay: source text kept from before this change still counts
     assert runs_sql_text(glued) is not None
+
+
+# ================================================================== 2. FROM lists
+
+@pytest.mark.parametrize("sql, reads", [
+    ("SELECT * FROM a, b, c WHERE 1 = 1", ["a", "b", "c"]),
+    ("SELECT * FROM emp e, dept d, hr.loc l", ["dept", "emp", "hr.loc"]),
+    ("SELECT * FROM emp e , hr . loc", ["emp", "hr.loc"]),
+    ('SELECT * FROM "Emp" e, "DEPT", hr."Loc" l', ["dept", "emp", "hr.loc"]),
+    ("SELECT * FROM a /* x */ ,\n  -- c, d\n  b\nWHERE 1 = 1", ["a", "b"]),
+    ("SELECT * FROM a,b,c", ["a", "b", "c"]),
+    ("SELECT * FROM (emp e JOIN dept d ON e.d = d.d)", ["dept", "emp"]),
+    ("SELECT * FROM ((emp e JOIN dept d ON e.d = d.d) JOIN loc l ON l.id = d.loc)", ["dept", "emp", "loc"]),
+    ("SELECT * FROM a JOIN (b JOIN c ON b.x = c.x) ON a.x = b.x", ["a", "b", "c"]),
+    ("SELECT * FROM x, (emp e LEFT JOIN dept d ON e.d = d.d), y", ["dept", "emp", "x", "y"]),
+    ('SELECT * FROM"EMP"', ["emp"]),
+    ('SELECT * FROM a JOIN"Dept" d ON a.x = d.x', ["a", "dept"]),
+    ('SELECT * FROM a,"B"', ["a", "b"]),
+    ("SELECT * FROM (SELECT x FROM inner_t) s, other o", ["inner_t", "other"]),
+    ("SELECT * FROM ((SELECT x FROM inner_t)) s", ["inner_t"]),
+    ("SELECT * FROM ((SELECT x FROM i1) s JOIN i2 ON s.x = i2.x)", ["i1", "i2"]),
+    ("SELECT * FROM a, TABLE(f(1, 2)) t, LATERAL (SELECT y FROM c WHERE c.x = a.x) l", ["a", "c"]),
+    ("SELECT * FROM a, b@remote_link, c", ["a", "b", "c"]),
+    ("SELECT * FROM a PARTITION (p1), b SAMPLE (10), c", ["a", "b", "c"]),
+    ("SELECT * FROM a JOIN b ON a.x = b.x, c", ["a", "b", "c"]),
+    ("SELECT * FROM a JOIN b USING (x, y), c", ["a", "b", "c"]),
+    ("MERGE INTO t USING (SELECT * FROM a, b) s ON (t.id = s.id) WHEN MATCHED THEN UPDATE SET t.v = s.v",
+     ["a", "b"]),
+    ("INSERT INTO t (x, y) SELECT a.x, b.y FROM a, b", ["a", "b"]),
+    ("SELECT * FROM a, b START WITH a.p IS NULL CONNECT BY PRIOR a.id = a.p", ["a", "b"]),
+    ("WITH w AS (SELECT * FROM a, b) SELECT * FROM w", ["a", "b", "w"]),      # w: as before (first word)
+])
+def test_every_table_of_a_from_list_is_read(sql, reads):
+    assert extract_table_references(sql)[0] == reads
+
+
+@pytest.mark.parametrize("sql, reads", [
+    ("SELECT x, y FROM a WHERE x IN (1, 2) AND y = f(3, 4)", ["a"]),
+    ("SELECT x FROM a ORDER BY x, y", ["a"]),
+    ("SELECT x FROM a GROUP BY x, y HAVING COUNT(*) > 1", ["a"]),
+    ("SELECT x FROM a FOR UPDATE OF x, y", ["a"]),
+    ("SELECT x FROM a UNION SELECT y FROM b, c", ["a", "b", "c"]),
+    ("SELECT x FROM a MINUS SELECT y FROM b", ["a", "b"]),
+    ("SELECT x FROM a OFFSET 1 ROWS FETCH NEXT 2 ROWS ONLY", ["a"]),
+    ("SELECT x FROM a, b WHERE a.x = b.x ORDER BY a.x, b.y", ["a", "b"]),
+    ("SELECT EXTRACT(YEAR FROM d), x, y FROM a", ["a", "d"]),             # "d": as before (first word)
+    ("SELECT TRIM(LEADING '0' FROM v), w FROM a", ["a", "v"]),
+    ("SELECT a.x, 'from p, q' FROM a, b", ["a", "b"]),
+    ("SELECT * FROM a PIVOT (SUM(v) FOR k IN (1, 2))", ["a"]),
+    ("BEGIN SELECT x INTO v1 FROM a; v2 := f(1, 2); END;", ["a"]),
+    ("CURSOR c IS SELECT x FROM a; v1 NUMBER, v2 NUMBER", ["a"]),
+    ("FOR r IN (SELECT x FROM a) LOOP p(r.x, 1); END LOOP;", ["a"]),
+])
+def test_a_from_list_ends_where_the_clause_ends(sql, reads):
+    assert extract_table_references(sql)[0] == reads
+
+
+@pytest.mark.parametrize("sql, reads", [
+    ('SELECT * FROM a, "b', ["a"]),                  # a stray quote is not a name
+    ('SELECT * FROM a, "" x, c', ["a", "c"]),
+    ("SELECT 'x FROM a, b", ["a", "b"]),             # unreadable (goes to review anyway): no crash
+])
+def test_malformed_text_adds_no_empty_or_stray_names(sql, reads):
+    assert extract_table_references(sql)[0] == reads
+
+
+def test_delete_from_returning_reads_only_the_table():
+    assert extract_table_references("DELETE FROM t RETURNING a, b INTO x, y;") == (["t"], ["t"])
+
+
+def test_every_table_of_a_from_list_becomes_a_dependency():
+    files = {
+        "t.sql": 'CREATE TABLE emp (id NUMBER);\nCREATE TABLE dept (id NUMBER);\nCREATE TABLE "Loc" (id NUMBER);\n'
+                 "CREATE TABLE grades (id NUMBER);\n",
+        "v.sql": 'CREATE OR REPLACE VIEW v AS\nSELECT e.id\n  FROM emp e,\n       dept d, /* x */ "Loc" l,\n'
+                 "       (grades g JOIN emp e2 ON e2.id = g.id)\n WHERE e.id = d.id;\n",
+    }
+    result = parsed(files)
+    view = by_id(result)["view:legacy.v"]
+    assert view.depends_on == ["table:legacy.dept", "table:legacy.emp", "table:legacy.grades", "table:legacy.loc"]
+    assert view.reads_tables == ["dept", "emp", "grades", "loc"]
+    assert result.locations["view:legacy.v"].line == 1
+
+
+def test_an_unknown_table_later_in_the_list_is_kept_unresolved():
+    files = {"a.sql": "CREATE TABLE emp (id NUMBER);\n"
+                      "CREATE OR REPLACE VIEW v AS SELECT e.id FROM emp e, missing_t m WHERE e.id = m.id;\n"}
+    view = by_id(parsed(files))["view:legacy.v"]
+    assert view.depends_on == ["table:legacy.emp", "unresolved:legacy.missing_t"]
+
+
+def test_line_references_find_the_later_tables_of_a_list():
+    from app.parsers.dependency_analyzer import analyze_dependencies
+    from app.parsers.references import references_by_line
+
+    files = {"a.sql": "CREATE TABLE emp (id NUMBER);\nCREATE TABLE dept (id NUMBER);\n"
+                      "CREATE OR REPLACE VIEW v AS\nSELECT e.id\n  FROM emp e,\n       dept d;\n"}
+    result = parsed(files)
+    graph = analyze_dependencies(result.objects)
+    refs = references_by_line(result.objects, graph, result.locations, result.declared_names,
+                              result.declared_schemas)["view:legacy.v"]
+    assert {(r.line, r.target, r.kind) for r in refs.references} == {
+        (3, "table:legacy.emp", "reads"), (4, "table:legacy.dept", "reads")}
+
+
+def test_scanning_from_lists_stays_linear():
+    # FROM clauses that never end (no WHERE, no semicolon, open brackets) must not be walked once per FROM
+    nasty = "SELECT * FROM a (" * 60_000
+    flat = "SELECT * FROM " + ", ".join(f"t{i} a{i}" for i in range(60_000))
+    started = time.perf_counter()
+    extract_table_references(nasty)
+    reads, _ = extract_table_references(flat)
+    assert len(reads) == 60_000
+    assert time.perf_counter() - started < 5

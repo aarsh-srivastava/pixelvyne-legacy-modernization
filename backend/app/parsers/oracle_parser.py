@@ -418,6 +418,79 @@ def _blank_strings(source: str) -> str:
         return re.sub(r"'(?:''|[^'])*'", "''", source)
 
 
+_LIST_TOKEN = re.compile(r'"[^"]*"|[\w$#]+|\S')
+_FROM_OR_JOIN = re.compile(r"FROM|JOIN", re.IGNORECASE)
+#: Words that end a FROM clause when they follow a table or its alias: after them a comma no longer
+#: separates tables (ORDER BY a, b; FOR UPDATE OF a, b; RETURNING a, b INTO x, y; UNION SELECT a, b ...).
+_FROM_LIST_END = frozenset({
+    "WHERE", "GROUP", "ORDER", "HAVING", "CONNECT", "START", "UNION", "INTERSECT", "MINUS", "EXCEPT",
+    "SELECT", "WITH", "FOR", "RETURNING", "RETURN", "INTO", "VALUES", "SET", "THEN", "LOOP", "ELSE",
+    "ELSIF", "WHEN", "END", "BEGIN", "MODEL", "FETCH", "OFFSET", "LOG",
+})
+#: Words that are never a table where one is expected: a subquery starts (SELECT, WITH), or the text is
+#: not a FROM list after all.
+_NOT_A_TABLE = frozenset({
+    "SELECT", "WITH", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "MINUS", "CONNECT",
+    "START", "FOR", "INTO", "VALUES", "SET", "THEN", "ELSE", "END", "BEGIN",
+})
+
+
+def _from_list_tables(masked: str) -> list[tuple[int, int]]:
+    """The spans of ``masked`` (strings and comments blanked) that name a table in a FROM list, after a
+    comma or in a bracketed join included: FROM a, b c, hr.d; FROM (emp e JOIN dept d ON ...) and nested
+    brackets; FROM"EMP" and JOIN"Dept". A subquery (a bracket starting with SELECT or WITH) is not a
+    table: the FROM inside it is read on its own. TABLE(...), LATERAL (...) and other names followed by a
+    bracket are not tables either. A list ends at a bracket closing it, a semicolon or a word of
+    _FROM_LIST_END. One pass over the tokens, with one frame per open bracket: linear in the text."""
+    if not _FROM_OR_JOIN.search(masked):
+        return []                                # most routines: no list to read, no tokens to make
+    matches = list(_LIST_TOKEN.finditer(masked))
+    tokens = [m.group() for m in matches]
+    spans: list[tuple[int, int]] = []
+    # per open bracket: [inside a FROM list, a table expected next]
+    stack: list[list[bool]] = [[False, False]]
+    k, n = 0, len(tokens)
+
+    def is_name(token: str) -> bool:     # a word, or a closed, non-empty quoted name (not a stray ")
+        return _word_char(token[0]) or (token[0] == '"' and len(token) > 2)
+
+    while k < n:
+        token, frame = tokens[k], stack[-1]
+        if token == "(":
+            stack.append([frame[1], frame[1]])   # where a table was expected: a bracketed join, unless SELECT
+            frame[1] = False
+        elif token == ")":
+            if len(stack) > 1:
+                stack.pop()
+            else:
+                frame[0] = frame[1] = False
+        elif token == ";":
+            stack = [[False, False]]
+        elif token == ",":
+            frame[1] = frame[0]
+        elif is_name(token):
+            word = token.upper() if token[0] != '"' else ""
+            if word in ("FROM", "JOIN"):
+                frame[0] = frame[1] = True
+            elif frame[1]:
+                frame[1] = False
+                if word in _NOT_A_TABLE:
+                    frame[0] = False
+                else:
+                    last = k
+                    if k + 2 < n and tokens[k + 1] == "." and is_name(tokens[k + 2]):
+                        last = k + 2
+                    if not (last + 1 < n and tokens[last + 1] == "("):
+                        spans.append((matches[k].start(), matches[last].end()))
+                    k = last
+            elif word in _FROM_LIST_END:
+                frame[0] = False
+        else:
+            frame[1] = False
+        k += 1
+    return spans
+
+
 def extract_table_references(source: str) -> tuple[list[str], list[str]]:
     """Extract table read and write references from Oracle SQL/PLSQL.
 
@@ -507,6 +580,10 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
     for pattern in read_patterns:
         for match in pattern.finditer(source):
             reads.add(name_of(match.group(1)))
+    # Every table of a FROM list and of a bracketed join, and a quoted name with no space after FROM or
+    # JOIN. Added to what the patterns above find, so nothing they found is lost.
+    for start, end in _from_list_tables(source):
+        reads.add(name_of(source[start:end]))
 
     for pattern in write_patterns:
         for match in pattern.finditer(dml_source):
