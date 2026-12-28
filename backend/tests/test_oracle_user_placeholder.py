@@ -1,8 +1,9 @@
 """ORACLE_USER=not-used (deploy/env.prod.example) must not stop development mode.
 
 The demo engine never connects to Oracle, but the parser takes the schema of unqualified names from
-ORACLE_USER when it is imported, so the documented placeholder stopped every run. Anything that can
-reach a live Oracle must keep refusing a name that is not an Oracle identifier.
+ORACLE_USER when it is imported, so the documented placeholder stopped every run. Only that exact value
+stands for the sample's schema, and only in the demo: any other name that is not an Oracle identifier
+is refused everywhere, so a mistyped setting never silently chooses a schema.
 """
 
 import importlib.util
@@ -14,12 +15,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.upload_schema import upload_schema
+from app.upload_schema import _upload_schema, upload_schema
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
 EXAMPLE = ROOT / "deploy" / "env.prod.example"
-BAD_NAMES = ["not-used", "two words", "legacy.x", "1legacy", "le;gacy"]
+PLACEHOLDER = "not-used"
+MALFORMED = ["not-usedd", "not-use", "NOT-USED", " not-used", "not-used ", "'not-used'", "lega-cy", "two words",
+             "legacy.x", "1legacy", "le;gacy"]
+BLANK = ["", " ", "\t", "   "]
 
 
 def example_settings() -> dict[str, str]:
@@ -56,28 +60,56 @@ def test_the_api_and_the_engine_start_with_the_hosted_example(tmp_path):
 
 
 @pytest.mark.parametrize("engine", [None, "demo"])
-@pytest.mark.parametrize("user", BAD_NAMES)
-def test_the_demo_uses_the_samples_schema_for_an_unusable_name(user, engine):
-    assert upload_schema(settings(user, engine=engine)) == "legacy"
+def test_the_demo_reads_the_exact_placeholder_as_the_samples_schema(engine, monkeypatch):
+    said = []                     # not caplog: Alembic's logging setup in other tests disables loggers
+    monkeypatch.setattr("app.upload_schema.log", SimpleNamespace(warning=lambda text, *args: said.append(text % args)))
+    _upload_schema.cache_clear()                                               # it warns once per process
+    assert upload_schema(settings(PLACEHOLDER, engine=engine)) == "legacy"
+    assert len(said) == 1 and "ORACLE_USER is a placeholder" in said[0] and PLACEHOLDER not in said[0]
+
+
+@pytest.mark.parametrize("engine", [None, "demo"])
+@pytest.mark.parametrize("user", [*MALFORMED, *BLANK])
+def test_the_demo_refuses_every_other_invalid_name(user, engine):
+    with pytest.raises(ValueError, match="ORACLE_USER is not a supported Oracle user name") as refused:
+        upload_schema(settings(user, engine=engine))
+    assert not user.strip() or user not in str(refused.value)
+
+
+@pytest.mark.parametrize("user", ["not-usedd", ""])
+def test_a_demo_process_with_a_mistyped_or_empty_name_does_not_import_the_parser(user, tmp_path):
+    done = fresh("import app.parsers.oracle_parser", tmp_path, ORACLE_USER=user)
+    assert done.returncode != 0 and "ORACLE_USER is not a supported Oracle user name" in done.stderr
+
+
+def test_an_unset_name_keeps_the_development_default(tmp_path):
+    done = fresh("import os; del os.environ['ORACLE_USER']\n"
+                 "from app.parsers.oracle_parser import DEFAULT_SCHEMA; print(DEFAULT_SCHEMA)", tmp_path)
+    assert done.returncode == 0 and done.stdout.split() == ["legacy"], done.stderr
+
+
+def test_a_misspelling_that_is_a_valid_name_is_never_taken_for_legacy():
+    """"legay" is a well-formed Oracle user name, so it cannot be refused: it names its own schema."""
+    assert upload_schema(settings("legay")) == "legay"
 
 
 @pytest.mark.parametrize("engine", [None, "demo", "live"])
 def test_a_valid_name_still_names_the_schema(engine):
-    assert upload_schema(settings("HR", engine=engine)) == "hr"
+    assert [upload_schema(settings(u, engine=engine)) for u in ("legacy", "HR", "U$1")] == ["legacy", "hr", "u$1"]
 
 
 # --- live configurations stay strict ---------------------------------------------------------------
 
 @pytest.mark.parametrize("pv_env, engine", [("development", "live"), ("pilot", "live"), ("production", "live"),
                                             ("pilot", None), ("production", None), (None, None), ("production", "demo")])
-@pytest.mark.parametrize("user", BAD_NAMES)
+@pytest.mark.parametrize("user", [PLACEHOLDER, *MALFORMED, *BLANK])
 def test_everything_but_the_demo_refuses_an_invalid_name(user, pv_env, engine):
     with pytest.raises(ValueError, match="ORACLE_USER is not a supported Oracle user name") as refused:
         upload_schema(settings(user, pv_env, engine))
-    assert user not in str(refused.value)
+    assert not user.strip() or user not in str(refused.value)
 
 
-@pytest.mark.parametrize("pv_env", ["development", "production"])
+@pytest.mark.parametrize("pv_env", ["development", "pilot", "production"])
 def test_a_live_process_does_not_import_the_parser_with_the_placeholder(pv_env, tmp_path):
     live = {"PV_ENV": pv_env, "PV_ENGINE": "live"}
     done = fresh("import app.parsers.oracle_parser", tmp_path, **live)
@@ -127,7 +159,7 @@ def test_the_live_scripts_refuse_the_placeholder_before_connecting(name, args, t
     assert "Traceback" not in out and "not-used" not in out
 
 
-@pytest.mark.parametrize("user", [*BAD_NAMES, "", "  "])
+@pytest.mark.parametrize("user", [PLACEHOLDER, *MALFORMED, *BLANK])
 def test_the_scripts_check_refuses_what_oracle_could_not_be_given(user, monkeypatch, capsys):
     spec = importlib.util.spec_from_file_location("dev_only_placeholder", ROOT / "scripts" / "dev_only.py")
     dev_only = importlib.util.module_from_spec(spec)
