@@ -586,8 +586,11 @@ def test_db_ord_f2_f3_f4_today_the_wrong_version_passes_every_case(finding):
 
 
 def test_db_no_database_is_left_behind():
-    """Every throwaway database this module's runs created (and only those) is gone."""
-    assert len(CREATED) >= 10 and len(set(CREATED)) == len(CREATED)
+    """Every throwaway database this module's runs created (and only those) is gone, including one made
+    by a run of this test's own, so the check never depends on which other tests ran."""
+    before = len(CREATED)
+    demo_run(run_id="pv-orders-cleanup")
+    assert len(CREATED) == before + 1 and len(set(CREATED)) == len(CREATED)
     with _server_or_skip() as server:
         left = server.execute("SELECT datname FROM pg_database WHERE datname = ANY(%s)", (CREATED,)).fetchall()
     assert left == []
