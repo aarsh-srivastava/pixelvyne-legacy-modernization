@@ -182,7 +182,9 @@ detail:
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
-  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment), or a call into a package with one of
+  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including a comment with no
+  space around it such as `FOR/*c*/v_sql` or `EXECUTE/*c*/IMMEDIATE`; not an explicit cursor declared in the
+  routine), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
   qualified by another owner is **not** recognised (`CTXSYS.CTX_QUERY`, `XDB.DBMS_XMLSCHEMA`,

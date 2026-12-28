@@ -1260,3 +1260,38 @@ def test_a_static_cursor_with_no_space_after_for_never_counts(cursor):
 
     assert runs_sql_text(f"BEGIN {cursor}; CLOSE rc; END;") is None
     assert "function:legacy.f_x" not in _quoted_reach(_with_routine(f"{cursor}; CLOSE rc"))
+
+
+@pytest.mark.parametrize("statement", [
+    "OPEN rc FOR/*c*/v_sql",                 # the parser deletes the comment: "FORv_sql"
+    "OPEN rc/*c*/FOR v_sql",                 # "rcFOR v_sql"
+    "OPEN/*c*/rc FOR v_sql",                 # "OPENrc FOR v_sql"
+    "EXECUTE/*c*/IMMEDIATE v_sql",           # "EXECUTEIMMEDIATE v_sql"
+    "EXECUTE IMMEDIATE/*c*/v_sql",           # "IMMEDIATEv_sql"
+    "OPEN \"Rc\"FOR(v_sql)",
+    "OPEN\"RC\" FOR v_sql",
+])
+def test_sql_text_counts_when_a_comment_or_quote_leaves_no_space(statement):
+    # 28 Dec, recheck of 621f746: these went to the Gemini route and their fixes were verified
+    from app.orchestration.human_fix import _quoted_reach
+    from app.orchestration.run_result import routes_for
+
+    body = f"v_sql := UPPER('select 1 from dual'); {statement}"
+    objects = _with_routine(body, declare='v NUMBER; rc SYS_REFCURSOR; "Rc" SYS_REFCURSOR; v_sql VARCHAR2(400);')
+    assert _quoted_reach(objects)["function:legacy.f_x"].startswith("has dynamic SQL (")
+    with schema_map_in_use({"legacy": "public"}):
+        assert routes_for(objects)["function:legacy.f_x"].value == "review"
+
+
+@pytest.mark.parametrize("statement, declare", [
+    ("OPEN rc FOR/*c*/SELECT id FROM plain; CLOSE rc", "rc SYS_REFCURSOR;"),
+    ("OPEN rc FOR(/*c*/SELECT id FROM plain); CLOSE rc", "rc SYS_REFCURSOR;"),
+    ("OPEN c_forecast; CLOSE c_forecast", "CURSOR c_forecast IS SELECT id FROM plain;"),
+    ("OPEN c_for(1); CLOSE c_for", "CURSOR c_for(p NUMBER) IS SELECT id FROM plain WHERE id = p;"),
+    ("OPEN c FOR SELECT id FROM plain FOR UPDATE; CLOSE c", "c SYS_REFCURSOR;"),
+    ("opened_for := 1", "opened_for NUMBER;"),
+])
+def test_a_static_or_explicit_cursor_never_counts_however_comments_fall(statement, declare):
+    from app.orchestration.human_fix import _quoted_reach
+
+    assert "function:legacy.f_x" not in _quoted_reach(_with_routine(statement, declare=declare))

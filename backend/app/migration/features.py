@@ -693,14 +693,44 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
 
 
 #: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
-#: cursor FOR a string or a variable, with or without space after FOR (FOR(v_sql), FOR'...'). A static
-#: OPEN ... FOR SELECT / WITH is not counted, with any brackets, comments or line breaks (the whitespace and
-#: bracket matches are possessive). Packages: _SQL_TEXT_PACKAGE.
-_DYNAMIC_SQL = re.compile(
-    r"\bEXECUTE\s+IMMEDIATE\b"
-    r"|\bOPEN\s+(?:[\w$#]+|\"(?:[^\"]|\"\")+\")(?:\s*\.\s*(?:[\w$#]+|\"(?:[^\"]|\"\")+\"))*\s+FOR"
-    r"(?=[\s('\"])\s*+(?!(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#]))",      # FOR(v_sql), FOR'...' too (28 Dec)
-    re.I)
+#: cursor FOR a string or a variable (_opens_for_text). The parser deletes a one-line block comment without
+#: leaving a space (remove_comments), so "EXECUTE/*c*/IMMEDIATE" reaches us as "EXECUTEIMMEDIATE" and
+#: "FOR/*c*/v_sql" as "FORv_sql": both are matched without the space (28 Dec).
+_DYNAMIC_SQL = re.compile(r"(?<![\w$#])EXECUTE\s*IMMEDIATE", re.I)
+
+_NAME = r'(?:[\w$#]+|"(?:[^"]|"")+")'
+_CURSOR_REF = re.compile(rf"\s*{_NAME}(?:\s*\.\s*{_NAME})*\s*", re.I)
+_OPEN = re.compile(r"(?<![\w$#])OPEN(?=[\s\w$#\"])(\s*+)([^;]*)", re.I)
+_STATIC_QUERY = re.compile(r"\s*+(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#])", re.I)
+_NOT_AN_EXPRESSION = re.compile(r"\s*(?::=|=>|=|\.|,|;|$)")
+
+
+def _opens_for_text(masked: str) -> bool:
+    """Whether ``masked`` has OPEN cursor FOR something other than a static SELECT / WITH: a string, a
+    variable or an expression, with any spacing (FOR v_sql, FOR(v_sql), FOR'...', FOR"V", across line
+    breaks and comments, also where a removed comment glued FOR to its neighbours: "FORv_sql",
+    "rcFOR v_sql", "OPENrc FOR"). A FOR inside one word (OPEN c_forecast), the name of a cursor declared
+    in the routine (CURSOR c_for IS ...; OPEN c_for(1)), an assignment (x_for := 1) and a word that starts
+    with OPEN and holds FOR (opened_for NUMBER) do not count: each would need two removed comments."""
+    declared = {m.group(1).upper() for m in re.finditer(r"\bCURSOR\s+([\w$#]+)", masked, re.I)}
+    for opening in _OPEN.finditer(masked):
+        open_glued, rest = not opening.group(1), opening.group(2)
+        first = re.match(r"[\w$#]+", rest)
+        if first and first.group(0).upper() in declared:
+            continue                                   # an explicit cursor declared here: static
+        for word in re.finditer(r"FOR", rest, re.I):
+            before, after = rest[:word.start()], rest[word.end():]
+            glued_before = word.start() > 0 and re.match(r"[\w$#]", rest[word.start() - 1])
+            glued_after = re.match(r"[\w$#]", after)
+            if glued_before and (glued_after or (open_glued and not re.search(r"[\s.\"]", before))):
+                continue                               # a FOR inside one word (c_forecast, opened_for)
+            if not before.strip() or not _CURSOR_REF.fullmatch(before):
+                continue
+            if _STATIC_QUERY.match(after) or _NOT_AN_EXPRESSION.match(after):
+                continue
+            return True
+    return False
+
 
 #: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
 #: (PL/SQL Web Toolkit), CTX_ (Oracle Text), HTMLDB_ and WWV_ (older APEX); also SYS. and quoted, with the
@@ -745,9 +775,10 @@ def runs_sql_text(source: str) -> str | None:
     "DBMS_XMLSAVE", "DBMS_UTILITY.EXEC_DDL_STATEMENT", "OPEN ... FOR a string or variable"), or None.
     Unreadable source raises ValueError: the caller decides (both callers fail closed)."""
     masked = mask_oracle(source)
-    match = _DYNAMIC_SQL.search(masked)
-    if match:
-        return "OPEN ... FOR a string or variable" if match.group(0)[:4].upper() == "OPEN" else "EXECUTE IMMEDIATE"
+    if _DYNAMIC_SQL.search(masked):
+        return "EXECUTE IMMEDIATE"
+    if _opens_for_text(masked):
+        return "OPEN ... FOR a string or variable"
     for call in _SQL_TEXT_PACKAGE.finditer(masked):
         package, member = call.group(1).upper(), (call.group(2) or "").upper()
         if package not in SQL_SAFE_PACKAGES:
