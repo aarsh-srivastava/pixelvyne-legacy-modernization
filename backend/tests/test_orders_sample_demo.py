@@ -1,0 +1,520 @@
+"""The Orders & Inventory sample (samples/oracle_orders) through the demo engine, object by object.
+
+What runs is the demo worker's own code, unchanged: ``demo_engine.run_demo_migration`` (the parser,
+readiness, the prepared-target check, the rules converter with Gemini off, the restricted deployer,
+the repair loop, PostgreSQL validation as pv_runner, judged by ``answer_key.judge``) on a throwaway
+database on the test server. Two inputs are lent to it for the length of one run, and given back:
+
+* the target's tables and rows: samples/oracle_orders/postgres_target/ instead of the payroll
+  sample's (``demo_engine.SAMPLE_TARGET``), because schema migration (M3) does not create them yet;
+* the golden tests and Oracle's answers: tests/orders_sample_answers.py, added next to the payroll
+  sample's entries in golden_tests.py. Those answers are HAND-WRITTEN from Oracle semantics, not
+  recorded on Oracle.
+
+What these tests prove: how PixelVyne routes, stops, blocks, converts and judges each of the 19
+objects today, and that no object of this sample is reported passed without its golden tests
+passing. What they do not prove: that Oracle returns these answers (no live Oracle ran), or that any
+converted object behaves like the Oracle original beyond the cases listed. The sample's README.md says which
+object ends how and why; EXPECTED_OUTCOMES below holds the same table, so any change of outcome (a
+new pass above all) fails here and has to be explained there.
+
+Findings the sample exposes are not fixed here. Each has an id (ORD-F1 ...) in README.md; where a
+test shows one, it is a strict xfail, so a fix turns it into a failure that asks for the xfail to go.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import os
+import shutil
+from pathlib import Path
+
+import pytest
+
+from app.contracts import (
+    MigrationRun,
+    ObjectStatus,
+    RunStatus,
+    SchemaObjectStatus,
+    SourceFile,
+    TestStatus,
+)
+from tests import orders_sample_answers as answers
+
+psycopg = pytest.importorskip("psycopg")
+
+ROOT = Path(__file__).resolve().parents[2]
+SAMPLE = ROOT / "samples" / "oracle_orders"
+TARGET = SAMPLE / "postgres_target"
+ADMIN_URL = os.getenv("PV_TEST_ADMIN_URL", "postgresql://sandbox:sandbox@localhost:5433/postgres")
+
+pytestmark = pytest.mark.skipif(not SAMPLE.is_dir(), reason="samples/ not in this checkout")
+
+A = answers
+NEEDS_GEMINI = "Needs the Gemini fallback."
+
+#: Every object's outcome in PixelVyne today, and a phrase its reason must contain (README.md, "Outcome of every object").
+EXPECTED_OUTCOMES: dict[str, tuple[ObjectStatus, str]] = {
+    **{f"table:legacy.{t}": (ObjectStatus.PASSED, "prepared before the run, not migrated by it") for t in A.TABLES},
+    A.SEQUENCE: (ObjectStatus.PASSED, "prepared before the run, not migrated by it"),
+    A.PRICE_TRIGGER: (ObjectStatus.PASSED, "All tests pass on attempt 1."),
+    A.PRODUCT_LABEL: (ObjectStatus.NEEDS_HUMAN, "LENGTH of CHAR(10) value v_sku"),
+    A.ORDER_STATUS_LABEL: (ObjectStatus.NEEDS_HUMAN, "Oracle-only function. " + NEEDS_GEMINI),
+    A.ORDERS_FOR_CUSTOMER: (ObjectStatus.NEEDS_HUMAN, "explicit or REF cursor. " + NEEDS_GEMINI),
+    A.SYNC_INVENTORY_COUNT: (ObjectStatus.NEEDS_HUMAN, "CHAR(3) value warehouse_code compared with a VARCHAR2 value"),
+    A.RESERVE_ORDER: (ObjectStatus.NEEDS_HUMAN,
+                      "explicit or REF cursor; collections / bulk operations; RAISE_APPLICATION_ERROR. " + NEEDS_GEMINI),
+    A.CATEGORY_TREE: (ObjectStatus.NEEDS_HUMAN, "hierarchical query (CONNECT BY)"),
+    A.LINE_AMOUNTS: (ObjectStatus.NEEDS_HUMAN, "Oracle-only function. " + NEEDS_GEMINI),
+    A.ORDER_TOTALS: (ObjectStatus.NOT_CONVERTED, "depends on view:legacy.v_order_line_amounts (needs_human)"),
+    A.CUSTOMER_SALES: (ObjectStatus.NOT_CONVERTED, "depends on view:legacy.v_order_line_amounts (needs_human)"),
+}
+
+#: The variant upload (README.md, "Variant"): NVL2 written as CASE by hand, and sync_inventory_count's
+#: parameter declared CHAR, so the stacked views and the MERGE are reached. Labelled a variant: it is
+#: not the sample, and its passes say nothing about NVL2.
+VARIANT = (
+    ("06_views.sql", "NVL2(l.discount_pct, 'Y', 'N')", "CASE WHEN l.discount_pct IS NOT NULL THEN 'Y' ELSE 'N' END"),
+    ("06_views.sql", "NVL2(l.discount_pct, l.discount_pct / 100, 0)",
+     "CASE WHEN l.discount_pct IS NOT NULL THEN l.discount_pct / 100 ELSE 0 END"),
+    ("04_procedures.sql", "sync_inventory_count (p_warehouse IN VARCHAR2)", "sync_inventory_count (p_warehouse IN CHAR)"),
+)
+
+#: The sample's table as committed on 9 Dec (ebb6abf), before ORD-F1 made this sample drop the default.
+ORIGINAL_MOVED_ON = (("01_schema.sql", "  moved_on        DATE          NOT NULL           -- set by reserve_order (SYSDATE)\n",
+                      "  moved_on        DATE          DEFAULT SYSDATE\n"),)
+
+
+def sources(substitutions=()) -> list[SourceFile]:
+    files = []
+    for path in sorted(SAMPLE.glob("*.sql")):
+        text = path.read_text(encoding="utf-8")
+        for name, old, new in substitutions:
+            if name == path.name:
+                assert old in text, (name, old)
+                text = text.replace(old, new)
+        files.append(SourceFile.of(path.name, text))
+    return files
+
+
+def _server_or_skip():
+    from app.orchestration.demo_engine import with_database
+
+    try:
+        return psycopg.connect(with_database(ADMIN_URL, "postgres"), autocommit=True, connect_timeout=3)
+    except psycopg.OperationalError as exc:
+        pytest.skip(f"PostgreSQL for target tests not reachable ({type(exc).__name__})")
+
+
+@contextlib.contextmanager
+def orders_answer_key(target: Path = TARGET):
+    """Lend the demo engine this sample's target files, golden tests and hand-written answers; give
+    everything back afterwards (the payroll sample's entries are never replaced: ids must not clash)."""
+    from app.orchestration import demo_engine
+    from app.validation import actions, golden_tests
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            for book, ours in ((golden_tests.GOLDEN_TESTS, A.GOLDEN_TESTS),
+                               (golden_tests.ORACLE_EXPECTED, A.ORACLE_EXPECTED),
+                               (golden_tests.MASKED_COLUMNS, A.MASKED_COLUMNS)):
+                assert not set(book) & set(ours), "the orders sample would replace payroll entries"
+                for key, value in ours.items():
+                    patch.setitem(book, key, value)
+            patch.setattr(demo_engine, "SAMPLE_TARGET", target)
+            actions.trusted_actions.cache_clear()      # the trigger tests' INSERTs become trusted
+            yield
+    finally:
+        actions.trusted_actions.cache_clear()          # and stop being trusted
+
+
+def demo_run(substitutions=(), *, run_id: str, lend: bool = True, target: Path = TARGET) -> MigrationRun:
+    """One run of the demo worker's engine on the sample (or a variant of it)."""
+    from app.orchestration.demo_engine import run_demo_migration
+
+    _server_or_skip().close()
+    with orders_answer_key(target) if lend else contextlib.nullcontext():
+        return run_demo_migration(sources(substitutions), admin_url=ADMIN_URL, pv_env="development", run_id=run_id)
+
+
+@pytest.fixture(scope="module")
+def run() -> MigrationRun:
+    return demo_run(run_id="pv-orders-sample")
+
+
+@pytest.fixture(scope="module")
+def variant_run() -> MigrationRun:
+    return demo_run(VARIANT, run_id="pv-orders-variant")
+
+
+def _tests(run: MigrationRun, object_id: str) -> list:
+    repair = run.outcome(object_id).repair
+    return repair.final_validation.tests if repair and repair.final_validation else []
+
+
+# ------------------------------------------------------------------ without a database
+
+def test_the_answer_key_is_hand_written_complete_and_apart_from_the_payroll_samples():
+    from app.validation import golden_tests
+
+    assert "HAND-WRITTEN, NOT RECORDED" in (A.__doc__ or "")
+    case_ids = [c.test_id for cases in A.GOLDEN_TESTS.values() for c in cases]
+    assert len(case_ids) == len(set(case_ids)) == 28
+    assert set(case_ids) == set(A.ORACLE_EXPECTED)                       # every case has an answer
+    assert all(c.origin == "golden" for cases in A.GOLDEN_TESTS.values() for c in cases)
+    assert not set(case_ids) & set(golden_tests.ORACLE_EXPECTED)         # no payroll id reused (oc-01)
+    assert not set(A.GOLDEN_TESTS) & set(golden_tests.GOLDEN_TESTS)
+    payroll = dict(golden_tests.ORACLE_EXPECTED)
+    with orders_answer_key():
+        assert set(case_ids) <= set(golden_tests.ORACLE_EXPECTED)
+    assert golden_tests.ORACLE_EXPECTED == payroll and not set(A.GOLDEN_TESTS) & set(golden_tests.GOLDEN_TESTS)
+    from app.validation.actions import trusted_actions
+
+    assert not any("order_lines" in a for a in trusted_actions())        # trusted only while lent
+
+
+def test_the_routes_before_any_database_is_touched():
+    from app.contracts import Route
+    from app.orchestration.oracle_dialect import ORACLE
+    from app.orchestration.pipeline import analyse
+
+    analysis = analyse(sources(), ORACLE)
+    assert len(analysis.objects) == 19 and all(e.can_proceed for e in analysis.readiness.objects)
+    routes = {k: v for k, v in analysis.routes.items() if not k.startswith(("table:", "sequence:"))}
+    assert routes == {
+        A.PRODUCT_LABEL: Route.REVIEW, A.SYNC_INVENTORY_COUNT: Route.REVIEW,
+        A.ORDER_STATUS_LABEL: Route.GEMINI, A.ORDERS_FOR_CUSTOMER: Route.GEMINI, A.RESERVE_ORDER: Route.GEMINI,
+        A.CATEGORY_TREE: Route.GEMINI, A.LINE_AMOUNTS: Route.GEMINI,
+        A.PRICE_TRIGGER: Route.RULES, A.ORDER_TOTALS: Route.RULES, A.CUSTOMER_SALES: Route.RULES}
+
+
+# ------------------------------------------------------------------ the sample through the demo engine
+
+def test_db_the_run_completes_with_hand_written_answers_and_gemini_off(run):
+    assert run.status is RunStatus.COMPLETED and run.problems == []
+    assert run.oracle_answers == "recorded"                     # the contract's word for "not live Oracle"
+    assert run.metrics.gemini_requests == 0 and run.metrics.source_objects == run.metrics.reported_objects == 19
+
+
+def test_db_every_object_ends_as_expected_md_says(run):
+    got = {o.object_id: o.status for o in run.objects}
+    assert got == {k: status for k, (status, _) in EXPECTED_OUTCOMES.items()}
+    for object_id, (_, phrase) in EXPECTED_OUTCOMES.items():
+        assert phrase in run.outcome(object_id).reason, (object_id, run.outcome(object_id).reason)
+
+
+def test_db_nothing_of_this_sample_passes_without_all_its_golden_tests(run):
+    """The false-pass guard: a converted object reported passed must have run every golden test of
+    EXPECTED.md, and every one must have passed."""
+    for o in run.objects:
+        if o.status is ObjectStatus.PASSED and o.object_id in A.GOLDEN_TESTS:
+            tests = _tests(run, o.object_id)
+            assert [t.test_id for t in tests] == [c.test_id for c in A.GOLDEN_TESTS[o.object_id]], o.object_id
+            assert all(t.status is TestStatus.PASSED for t in tests), o.object_id
+    assert {o.object_id for o in run.objects if o.status is ObjectStatus.PASSED} - set(A.GOLDEN_TESTS) == \
+        {*(f"table:legacy.{t}" for t in A.TABLES), A.SEQUENCE}          # the rest passed only a schema check
+
+
+def test_db_the_trigger_passes_on_its_three_cases_with_strict(run):
+    tests = {t.test_id: t for t in _tests(run, A.PRICE_TRIGGER)}
+    assert set(tests) == {"tp-01", "tp-02", "tp-03"}
+    assert tests["tp-03"].target.error.code == "P0002"         # no-data-found from the trigger, not the FK's 23503
+    code = run.outcome(A.PRICE_TRIGGER).repair.final_conversion.target_code
+    assert "INTO STRICT new.unit_price" in code and "WHEN (NEW.unit_price IS NULL)" in code
+    assert run.outcome(A.PRICE_TRIGGER).repair.final_conversion.tool == "sqlglot"
+
+
+def test_db_the_traps_stop_objects_before_any_code_is_deployed(run):
+    for object_id, (status, _) in EXPECTED_OUTCOMES.items():
+        if status is ObjectStatus.NEEDS_HUMAN:
+            repair = run.outcome(object_id).repair
+            assert repair is not None and len(repair.attempts) == 1 and not repair.attempts[0].compiled_ok, object_id
+            assert _tests(run, object_id) == [], object_id      # stopped: no test ran, nothing claimed
+    assert run.metrics.deployed == 1 and run.metrics.validated == 1   # the trigger only
+
+
+def test_db_the_stacked_views_wait_for_the_view_they_read(run):
+    assert run.outcome(A.ORDER_TOTALS).blocked_by == [A.LINE_AMOUNTS]
+    assert run.outcome(A.CUSTOMER_SALES).blocked_by == [A.LINE_AMOUNTS]
+    assert "through view:legacy.v_order_totals" in run.outcome(A.CUSTOMER_SALES).reason
+    assert run.outcome(A.ORDER_TOTALS).repair is None and run.outcome(A.CUSTOMER_SALES).repair is None
+
+
+def test_db_tables_and_sequence_are_checked_against_the_oracle_ddl_not_migrated(run):
+    by_id = {o.object_id: o for o in run.schema_result.objects}
+    assert set(by_id) == {*(f"table:legacy.{t}" for t in A.TABLES), A.SEQUENCE}
+    assert all(o.status is SchemaObjectStatus.PRESENT for o in by_id.values())
+    assert [c.name for c in by_id["table:legacy.products"].definition.columns] == [
+        "product_id", "sku", "category_id", "product_name", "unit_price", "status"]
+    assert run.metrics.schema_parity == "not_checked"
+
+
+def test_db_every_stopped_object_gets_a_ticket_and_the_report_renders(run):
+    from app.reporting.run_report import render_run_report
+
+    stopped = sorted(k for k, (s, _) in EXPECTED_OUTCOMES.items() if s is ObjectStatus.NEEDS_HUMAN)
+    assert sorted(t.object_id for t in run.tickets) == stopped
+    page = render_run_report(run)
+    assert page.count("<footer>") == 1 and page.count(">needs human</span>") == len(stopped)
+    assert page.count(">blocked</span>") == 2
+
+
+# ------------------------------------------------------------------ the variant: the views and the MERGE reached
+
+def test_db_variant_the_stacked_views_pass_on_every_row_through_the_rules(variant_run):
+    for object_id in (A.LINE_AMOUNTS, A.ORDER_TOTALS, A.CUSTOMER_SALES):
+        outcome = variant_run.outcome(object_id)
+        assert outcome.status is ObjectStatus.PASSED, (object_id, outcome.reason)
+        tests = _tests(variant_run, object_id)
+        assert [t.test_id for t in tests] == [c.test_id for c in A.GOLDEN_TESTS[object_id]]
+        assert all(t.status is TestStatus.PASSED for t in tests)
+        assert len(tests[0].target.rows) == len(A.ORACLE_EXPECTED[tests[0].test_id]["rows"])
+    sales = variant_run.outcome(A.CUSTOMER_SALES).repair.final_conversion.target_code
+    assert "WHEN c.tier IS NULL THEN 'Unassigned'" in sales           # DECODE's NULL branch, not CASE c.tier WHEN NULL
+    rows = {r["customer_id"]: r for r in _tests(variant_run, A.CUSTOMER_SALES)[0].target.rows}
+    assert rows[303]["tier_label"] == "Unassigned" and rows[304]["order_count"] == 0
+
+
+def test_db_variant_the_merge_is_stopped_not_converted(variant_run):
+    outcome = variant_run.outcome(A.SYNC_INVENTORY_COUNT)
+    assert outcome.status is ObjectStatus.NEEDS_HUMAN and "No deterministic rule for: MERGE" in outcome.reason
+    others = {k: v for k, v in EXPECTED_OUTCOMES.items()
+              if k not in (A.LINE_AMOUNTS, A.ORDER_TOTALS, A.CUSTOMER_SALES, A.SYNC_INVENTORY_COUNT)}
+    assert {k: variant_run.outcome(k).status for k in others} == {k: s for k, (s, _) in others.items()}
+
+
+# ------------------------------------------------------------------ what stops the whole run
+
+def test_db_ord_f1_a_default_sysdate_column_stops_the_whole_run(tmp_path):
+    """ORD-F1: the sample as committed on 9 Dec, on a target with the matching PostgreSQL default. One
+    table's DEFAULT SYSDATE cannot be compared by the prepared-target check, so the whole run is not_run
+    and no object is converted (by design today)."""
+    schema = (TARGET / "01_schema.sql").read_text(encoding="utf-8")
+    old = "  moved_on        timestamp(0) NOT NULL\n"
+    assert old in schema
+    (tmp_path / "01_schema.sql").write_text(
+        schema.replace(old, "  moved_on        timestamp(0) DEFAULT LOCALTIMESTAMP(0)\n"), encoding="utf-8")
+    shutil.copy(TARGET / "02_seed_data.sql", tmp_path / "02_seed_data.sql")
+    run = demo_run(ORIGINAL_MOVED_ON, run_id="pv-orders-sysdate", target=tmp_path)
+    assert run.status is RunStatus.NOT_RUN
+    assert run.problems == ["table:legacy.stock_movements is mismatch: moved_on: the default SYSDATE is not a "
+                            "literal, so the prepared-target check cannot compare it (M3 creates such defaults)"]
+    assert run.outcome("table:legacy.stock_movements").status is ObjectStatus.NEEDS_HUMAN
+    assert all(run.outcome(k).status is ObjectStatus.NOT_CONVERTED for k in A.GOLDEN_TESTS)
+
+
+def test_db_the_demo_as_it_ships_refuses_this_sample_on_the_payroll_target():
+    """Uploaded to the demo unchanged (the payroll sample's target, no answers lent), the run is not_run:
+    none of the eight tables or the sequence is there. Nothing is converted, nothing passes."""
+    run = demo_run(run_id="pv-orders-unlent", lend=False)
+    assert run.status is RunStatus.NOT_RUN
+    assert any(p.startswith("missing table(s) in public: customers, inventory") for p in run.problems)
+    assert not any(o.status is ObjectStatus.PASSED for o in run.objects)
+    assert "scripts/seed_target.py" in run.problems[0]   # ORD-F6: the hint names the payroll sample's script
+
+
+@pytest.mark.parametrize("old, new, reason", [
+    ("CONSTRAINT order_lines_pk PRIMARY KEY (order_id, line_no)", "CONSTRAINT order_lines_pk PRIMARY KEY (line_no, order_id)",
+     "primary key is (line_no, order_id), but the Oracle DDL has (order_id, line_no)"),
+    ("INCREMENT BY -1", "INCREMENT BY 1", "INCREMENT BY is 1, but the Oracle DDL gives -1"),
+    ("MAXVALUE 900000", "MAXVALUE 9000000", "MAXVALUE is 9000000, but the Oracle DDL gives 900000"),
+    ("sku            char(10)", "sku            varchar(10)", "sku is character varying(10), but CHAR(10) converts to char(10)"),
+    ("DEFAULT 'A' NOT NULL", "NOT NULL", "status has default none, but the Oracle DDL has 'A'"),
+], ids=["composite-key-order", "ascending-sequence", "sequence-maxvalue", "char-as-varchar", "lost-default"])
+def test_db_a_target_that_drifts_from_the_oracle_ddl_is_refused(tmp_path, old, new, reason):
+    from app.migration.prepared_target import PreparedTargetSchema
+    from app.orchestration import demo_engine
+    from app.orchestration.oracle_dialect import ORACLE
+    from app.orchestration.pipeline import analyse
+
+    _server_or_skip().close()
+    schema = (TARGET / "01_schema.sql").read_text(encoding="utf-8")
+    assert old in schema
+    (tmp_path / "01_schema.sql").write_text(schema.replace(old, new), encoding="utf-8")
+    shutil.copy(TARGET / "02_seed_data.sql", tmp_path / "02_seed_data.sql")
+    files = sources()
+    objects = analyse(files, ORACLE).objects
+    with orders_answer_key(tmp_path), demo_engine.sample_target(ADMIN_URL) as env:
+        result = PreparedTargetSchema().migrate(
+            files, env, expected_tables=[o.object_id for o in objects if o.type.value == "table"],
+            expected_sequences=[o.object_id for o in objects if o.type.value == "sequence"])
+    assert not result.ok
+    assert [o.reason for o in result.objects if not o.ready] == [reason]
+
+
+# ------------------------------------------------------------------ the answer key itself, on PostgreSQL
+
+#: Hand-written PostgreSQL versions, test-only: CORRECT ones must pass every case of the answer key (so
+#: its hand-written values are consistent with a faithful translation), LITERAL ones carry the traps of
+#: EXPECTED.md and must fail exactly the cases it names. Neither is PixelVyne's output.
+CORRECT = {
+    A.PRODUCT_LABEL: """
+CREATE FUNCTION product_label(p_product_id numeric) RETURNS varchar LANGUAGE plpgsql AS $$
+DECLARE v_sku text; v_name products.product_name%TYPE;
+BEGIN
+  SELECT rpad(sku, 10), product_name INTO STRICT v_sku, v_name FROM products WHERE product_id = p_product_id;
+  RETURN v_sku || '|' || v_name || '|' || length(v_sku);
+EXCEPTION WHEN no_data_found THEN RETURN NULL;
+END $$""",
+    A.ORDER_STATUS_LABEL: """
+CREATE FUNCTION order_status_label(p_order_id numeric) RETURNS varchar LANGUAGE plpgsql AS $$
+DECLARE v_label varchar(60); v_promo orders.promo_code%TYPE;
+BEGIN
+  SELECT CASE WHEN status IS NULL THEN 'Draft' WHEN status = 'NEW' THEN 'Awaiting stock'
+              WHEN status = 'RESERVED' THEN 'Reserved' WHEN status = 'SHIPPED' THEN 'Shipped' ELSE 'Unknown' END,
+         promo_code
+    INTO STRICT v_label, v_promo FROM orders WHERE order_id = p_order_id;
+  RETURN v_label || CASE WHEN v_promo IS NOT NULL THEN ' (promo ' || v_promo || ')' ELSE '' END;
+EXCEPTION WHEN no_data_found THEN RETURN NULL;
+END $$""",
+    A.SYNC_INVENTORY_COUNT: """
+CREATE PROCEDURE sync_inventory_count(p_warehouse varchar) LANGUAGE plpgsql AS $$
+BEGIN
+  MERGE INTO inventory i
+  USING (SELECT warehouse_code, product_id, counted_qty, counted_on FROM inventory_counts
+          WHERE warehouse_code = p_warehouse) c
+     ON i.warehouse_code = c.warehouse_code AND i.product_id = c.product_id
+  WHEN MATCHED AND c.counted_qty = 0 THEN DELETE
+  WHEN MATCHED THEN UPDATE SET qty_on_hand = c.counted_qty, last_counted = c.counted_on
+  WHEN NOT MATCHED AND c.counted_qty > 0 THEN
+    INSERT (warehouse_code, product_id, qty_on_hand, reorder_level, last_counted)
+    VALUES (c.warehouse_code, c.product_id, c.counted_qty, 0, c.counted_on);
+END $$""",
+    A.RESERVE_ORDER: """
+CREATE PROCEDURE reserve_order(p_order_id numeric, OUT p_lines numeric) LANGUAGE plpgsql AS $$
+DECLARE v_warehouse orders.ship_warehouse%TYPE; v_status orders.status%TYPE; v_have numeric; r record;
+BEGIN
+  SELECT ship_warehouse, status INTO STRICT v_warehouse, v_status FROM orders WHERE order_id = p_order_id FOR UPDATE;
+  IF v_status IS NULL OR v_status <> 'NEW' THEN
+    RAISE EXCEPTION 'Order % is not NEW', p_order_id;
+  END IF;
+  FOR r IN SELECT product_id, qty FROM order_lines WHERE order_id = p_order_id ORDER BY line_no LOOP
+    SELECT qty_on_hand INTO v_have FROM inventory
+     WHERE warehouse_code = v_warehouse AND product_id = r.product_id FOR UPDATE;
+    IF NOT FOUND THEN v_have := 0; END IF;
+    IF v_have < r.qty THEN RAISE EXCEPTION 'Not enough stock for product %', r.product_id; END IF;
+  END LOOP;
+  p_lines := 0;
+  FOR r IN SELECT product_id, qty FROM order_lines WHERE order_id = p_order_id ORDER BY line_no LOOP
+    UPDATE inventory SET qty_on_hand = qty_on_hand - r.qty
+     WHERE warehouse_code = v_warehouse AND product_id = r.product_id;
+    INSERT INTO stock_movements (movement_id, warehouse_code, product_id, qty_delta, reason, order_id, moved_on)
+    VALUES (nextval('movement_seq'), v_warehouse, r.product_id, -r.qty, 'RESERVE', p_order_id, LOCALTIMESTAMP(0));
+    p_lines := p_lines + 1;
+  END LOOP;
+  UPDATE orders SET status = 'RESERVED' WHERE order_id = p_order_id;
+END $$""",
+    A.CATEGORY_TREE: """
+CREATE VIEW category_tree AS
+WITH RECURSIVE t AS (
+  SELECT category_id, parent_id, category_name, 1 AS depth, ('/' || category_name)::text AS category_path,
+         category_name AS root_name, ARRAY[category_name::text] AS sort_key
+    FROM product_categories WHERE parent_id IS NULL
+  UNION ALL
+  SELECT c.category_id, c.parent_id, c.category_name, t.depth + 1, t.category_path || '/' || c.category_name,
+         t.root_name, t.sort_key || c.category_name::text
+    FROM product_categories c JOIN t ON c.parent_id = t.category_id)
+SELECT category_id, parent_id, category_name, depth, category_path, root_name,
+       CASE WHEN EXISTS (SELECT 1 FROM product_categories k WHERE k.parent_id = t.category_id) THEN 0 ELSE 1 END
+         AS is_leaf
+  FROM t ORDER BY sort_key""",
+}
+
+LITERAL = {
+    A.PRODUCT_LABEL: (CORRECT[A.PRODUCT_LABEL]
+                      .replace("DECLARE v_sku text;", "DECLARE v_sku products.sku%TYPE;")
+                      .replace("SELECT rpad(sku, 10),", "SELECT sku,")),
+    A.ORDER_STATUS_LABEL: (CORRECT[A.ORDER_STATUS_LABEL]
+                           .replace("CASE WHEN status IS NULL THEN 'Draft' WHEN status = 'NEW'",
+                                    "CASE status WHEN NULL THEN 'Draft' WHEN 'NEW'")
+                           .replace("WHEN status = 'RESERVED'", "WHEN 'RESERVED'")
+                           .replace("WHEN status = 'SHIPPED'", "WHEN 'SHIPPED'")
+                           .replace("INTO STRICT", "INTO")),
+    A.SYNC_INVENTORY_COUNT: (CORRECT[A.SYNC_INVENTORY_COUNT]
+                             .replace("  WHEN MATCHED AND c.counted_qty = 0 THEN DELETE\n", "")
+                             .replace("WHEN NOT MATCHED AND c.counted_qty > 0 THEN", "WHEN NOT MATCHED THEN")),
+    A.RESERVE_ORDER: CORRECT[A.RESERVE_ORDER].replace("INTO STRICT v_warehouse", "INTO v_warehouse"),
+}
+
+#: The cases each literal version must fail (EXPECTED.md, "What a literal conversion gets wrong").
+LITERAL_FAILS = {
+    A.PRODUCT_LABEL: {"pl-01", "pl-02"},
+    A.ORDER_STATUS_LABEL: {"os-04"},               # os-06 still returns NULL without STRICT
+    A.SYNC_INVENTORY_COUNT: {"si-01"},
+    A.RESERVE_ORDER: {"ro-05"},
+}
+
+#: ORD-F2 and ORD-F3: versions that are wrong, yet the answer key judges them passed.
+WRONG_BUT_PASSED = {
+    "ORD-F2": (A.SYNC_INVENTORY_COUNT, "si-01",
+               CORRECT[A.SYNC_INVENTORY_COUNT].replace("  WHEN MATCHED AND c.counted_qty = 0 THEN DELETE\n", "")),
+    "ORD-F3": (A.RESERVE_ORDER, "ro-02",
+               CORRECT[A.RESERVE_ORDER].replace("RAISE EXCEPTION 'Not enough stock for product %', r.product_id",
+                                                "RAISE EXCEPTION 'Order % is not NEW', p_order_id")),
+    "ORD-F4": (A.ORDERS_FOR_CUSTOMER, "rc-04", """
+CREATE FUNCTION orders_for_customer(p_customer_id numeric) RETURNS refcursor LANGUAGE plpgsql AS $$
+DECLARE v_rc refcursor;
+BEGIN
+  OPEN v_rc FOR SELECT order_id, order_date, status FROM orders ORDER BY order_date DESC, order_id;
+  RETURN v_rc;
+END $$"""),
+}
+
+
+def judged(code_by_object: dict[str, str], only: dict[str, set[str]] | None = None) -> dict[str, TestStatus]:
+    """Deploy ``code_by_object`` as pv_deployer on a fresh sample target, run each object's golden cases as
+    pv_runner with the harness's runner, and judge them as the demo engine does; test id -> status."""
+    from app.orchestration import demo_engine
+    from app.orchestration.oracle_dialect import ORACLE
+    from app.orchestration.pipeline import analyse
+    from app.validation.answer_key import judge
+    from app.validation.golden_tests import MASKED_COLUMNS
+    from app.validation.postgres_runner import run_postgres
+
+    _server_or_skip().close()
+    objects = {o.object_id: o for o in analyse(sources(), ORACLE).objects}
+    statuses: dict[str, TestStatus] = {}
+    with orders_answer_key(), demo_engine.sample_target(ADMIN_URL) as env:
+        with psycopg.connect(env.deployer_url.get_secret_value(), autocommit=True) as deployer:
+            for code in code_by_object.values():
+                deployer.execute(code)
+        with psycopg.connect(env.runner_url.get_secret_value()) as runner:
+            for object_id in code_by_object:
+                for case in A.GOLDEN_TESTS[object_id]:
+                    if only is None or case.test_id in only.get(object_id, ()):
+                        result = run_postgres(runner, objects[object_id], case, A.TABLES, objects)
+                        statuses[case.test_id] = judge(case, result, MASKED_COLUMNS).status
+    return statuses
+
+
+def test_db_a_faithful_postgresql_version_passes_every_hand_written_answer():
+    statuses = judged(CORRECT)
+    expected = {c.test_id for o in CORRECT for c in A.GOLDEN_TESTS[o]}
+    assert set(statuses) == expected and len(expected) == 18
+    assert {t for t, s in statuses.items() if s is not TestStatus.PASSED} == set()
+
+
+def test_db_a_literal_postgresql_version_fails_exactly_the_trap_cases():
+    statuses = judged(LITERAL)
+    assert {t for t, s in statuses.items() if s is TestStatus.FAILED} == set().union(*LITERAL_FAILS.values())
+    assert not any(s is TestStatus.ERROR for s in statuses.values())
+
+
+@pytest.mark.parametrize("finding", sorted(WRONG_BUT_PASSED))
+@pytest.mark.xfail(strict=True, raises=AssertionError,
+                   reason="ORD-F2/F3/F4 (samples/oracle_orders/README.md): the answer key judges this wrong version passed")
+def test_db_a_wrong_version_is_judged_failed(finding):
+    object_id, test_id, code = WRONG_BUT_PASSED[finding]
+    assert judged({object_id: code}, {object_id: {test_id}}) == {test_id: TestStatus.FAILED}
+
+
+def test_db_ord_f2_f3_f4_the_wrong_versions_are_today_judged_passed():
+    """The same three cases, stated as today's outcome, so the findings stay visible in a green run."""
+    for object_id, test_id, code in WRONG_BUT_PASSED.values():
+        assert judged({object_id: code}, {object_id: {test_id}}) == {test_id: TestStatus.PASSED}, test_id
+
+
+def test_db_no_database_is_left_behind():
+    with _server_or_skip() as server:
+        left = server.execute("SELECT count(*) FROM pg_database WHERE datname LIKE 'pv_run_%'").fetchone()[0]
+    assert left == 0
