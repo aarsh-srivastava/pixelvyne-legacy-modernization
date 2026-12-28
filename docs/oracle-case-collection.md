@@ -1,0 +1,692 @@
+# Oracle case collection: what PixelVyne does with 369 hand-written Oracle uploads
+
+This is a diagnostic collection. It records what PixelVyne should do with each Oracle object and what it does
+today. It changes no product code and fixes nothing: every defect it shows is listed below with a finding id and a
+minimal reproduction, and the tests that show it are strict expected failures.
+
+Base: `233623f` (the reviewed head of the schema-map work, branch `feat/schema-map-corrections`).
+
+**What a green result means, and what it does not.** A case "passes" when PixelVyne's real analysis and pipeline
+reach the outcome the case expects. Oracle's side of every hand-written test is written by hand in the case file,
+from Oracle's documented behaviour; no Oracle database was run. A passing case is therefore never proof that the
+converted object behaves like Oracle.
+
+## Layout
+
+```
+backend/tests/oracle_cases/
+  cases/<category>/<id>.sql   one file per case: a header, then the Oracle source (one or more files)
+  manifest.json               the index of the cases (checked against the files by a test)
+  catalogue.py                reads and checks the case files; the header keys are documented there
+  runner.py                   runs a case through the analysis and the pipeline and judges every object
+  known.py                    the findings below, and which cases show them
+backend/tests/test_oracle_case_collection.py   the pytest module
+scripts/run_oracle_cases.py                    the command-line runner (deterministic JSON output)
+```
+
+A case header holds the id, category, title, `why` (the justification of the expected outcome), one `expect`
+line per object the analysis must discover, and optionally routes, dependencies (`dep`, `nodep`), readiness
+findings, `blocked`, the run status, the schema map, `uncertain`, and hand-written tests (`test:` lines with
+Oracle's answer). Tables and views are kept in their own file of the case, so no case depends on D2 (mixed files).
+
+### Expected outcome classes
+
+| Class | Allowed final status | Used when |
+| --- | --- | --- |
+| `pass` | `passed` | a correct conversion is plausible and a hand-written test proves it; for a table or sequence, the product's own planner and target check agree with the Oracle DDL |
+| `convert` | `passed` or `passed_needs_review` | the product supports the construct; refusing it is unnecessary |
+| `not_pass` | anything but `passed` | PixelVyne cannot establish the behaviour ("must not pass silently") |
+| `stop` | `needs_human` or `not_converted` | the product's own rules (D5 review features, the allow-list, quoted names, the schema map, Gemini off) say it must not be converted |
+
+An `uncertain` case never expects `pass`. Totals over the 625 expected objects: 357 `pass` (most of them tables
+and sequences), 36 `convert`, 44 `not_pass`, 188 `stop`.
+
+### Verdicts
+
+| Verdict | Meaning |
+| --- | --- |
+| incorrect pass | `passed` where the case says it must not pass, or converted and deployed (`passed_needs_review`) where the product's rules say it must be stopped |
+| wrong conversion | a hand-written test failed or the converted code failed on PostgreSQL: the safety net worked, but without that test the object ends `passed_needs_review` |
+| crash | an exception, an `error` outcome, or a failing statement of the product's own plan |
+| unnecessary refusal | stopped although a correct conversion is plausible and supported |
+| analysis | the analysis differs from the case (objects, routes, dependencies, findings) |
+
+## How the cases are run
+
+* **Analysis** (every case, no database, in the default test run): `orchestration.pipeline.analyse` with the
+  case's schema map in force.
+* **Pipeline** (PostgreSQL): `PipelineEngine.run_migration`, as the demo engine runs it, on a throwaway database per
+  case on the test server (dropped afterwards): the real rules converter with Gemini off, the restricted deployer,
+  the repair loop, `PreparedTargetSchema`, and validation as `pv_runner` with the product's comparator. Two parts
+  differ from `demo_engine.run_demo_migration`, as in `tests/test_multi_schema_pipeline.py`: the target's tables
+  and sequences are created by the product's planner (`schema/ddl.plan_schema`) from the case's own DDL instead of
+  the sample's, and Oracle's answers come from the case instead of the sample's recording. The case's trigger
+  actions are added to the trusted set (`validation/actions.py`) for that run only; every other check of an action
+  still applies.
+* The default test run runs 36 representative cases on PostgreSQL; `PV_ORACLE_CASES=all` runs all 369.
+
+```bash
+cd backend
+export PV_ENV=development PV_TEST_ADMIN_URL=postgresql://user:pw@localhost:5440/postgres   # a throwaway server
+python -m pytest -q -p no:cacheprovider tests/test_oracle_case_collection.py                     # default
+PV_ORACLE_CASES=all python -m pytest -q -p no:cacheprovider tests/test_oracle_case_collection.py # every case
+cd ..
+python scripts/run_oracle_cases.py --pipeline -o oracle-cases.json      # JSON results and a summary
+python scripts/run_oracle_cases.py --pipeline --no-hand-tests            # as an ordinary upload: no tests
+python scripts/run_oracle_cases.py --markdown                            # the table in the appendix
+```
+
+Two runs of the script on the same code give byte-identical JSON (checked).
+
+## Results
+
+369 cases, 220 hand-written tests, 625 objects. Each case is counted once, under its most serious verdict.
+
+| Category | cases | as expected | incorrect pass | wrong conversion | crash | unnecessary refusal | analysis | other |
+| --- | --- | --- | --- | --- | --- | --- | --- | --- |
+| collections | 22 | 22 | 0 | 0 | 0 | 0 | 0 | 0 |
+| cursors | 26 | 26 | 0 | 0 | 0 | 0 | 0 | 0 |
+| dates_numbers | 70 | 60 | 0 | 10 | 0 | 0 | 0 | 0 |
+| ddl | 32 | 21 | 8 | 0 | 0 | 2 | 1 | 0 |
+| dynamic_sql | 18 | 18 | 0 | 0 | 0 | 0 | 0 | 0 |
+| exceptions | 26 | 19 | 0 | 2 | 0 | 5 | 0 | 0 |
+| hierarchical | 18 | 17 | 0 | 0 | 0 | 1 | 0 | 0 |
+| packages | 29 | 22 | 1 | 1 | 0 | 2 | 2 | 1 |
+| quoted_names | 22 | 17 | 3 | 0 | 1 | 1 | 0 | 0 |
+| routines | 36 | 35 | 0 | 0 | 0 | 1 | 0 | 0 |
+| schemas | 22 | 21 | 0 | 0 | 0 | 1 | 0 | 0 |
+| triggers | 28 | 26 | 0 | 1 | 0 | 1 | 0 | 0 |
+| views | 20 | 18 | 0 | 0 | 0 | 1 | 1 | 0 |
+| **total** | 369 | 322 | 12 | 14 | 1 | 15 | 4 | 1 |
+
+Final statuses of the 618 objects that reached the pipeline: 341 passed (most of them tables and sequences), 46
+passed_needs_review, 168 needs_human, 63 not_converted, 0 error. (dn-021 is counted as a wrong conversion by the
+runner; it is a comparator gap, OC-27.)
+
+**Without the hand-written tests** (`--no-hand-tests`, which is what an ordinary upload gets, since only the
+sample's objects have golden tests), all 15 objects whose test exposed a wrong conversion end
+`passed_needs_review`, with the generic reason "No test ran for this object". Nothing in the run tells a reviewer
+what is wrong with them.
+
+What worked, as far as these tests reach: `''` arguments as NULL in NVL and DECODE, `||` with NULL, ADD_MONTHS
+month-end, LAST_DAY keeping the time, `DATE + 1/24`, date minus date, TRUNC on dates (DD, MM, YYYY, Q, IW),
+INTEGER division, NUMBER(p,s) and NUMBER(p,-s) rounding, NO_DATA_FOUND / TOO_MANY_ROWS / ZERO_DIVIDE /
+DUP_VAL_ON_INDEX, cursor FOR loops over inline queries, ROWNUM top-N, row and statement triggers with WHEN and
+UPDATE OF, package constants and internal calls, every D5 feature, cursors, collections and CONNECT BY stopped
+with Gemini off, quoted tables and routines stopped, and the schema-map rules.
+
+## Findings
+
+Ordered by severity. "Reproduction" is the smallest upload that shows it (add the table DDL in its own file
+where a table is used). "Area" is where the cause is suspected, not a diagnosis.
+
+### Incorrect passes: a table reported `passed` although its target differs from Oracle
+
+**OC-01: CHECK constraints are dropped and the table passes** (dd-002, dd-003).
+Reproduction: `CREATE TABLE priced_item (item_id NUMBER(8) PRIMARY KEY, cost NUMBER(12,2) CHECK (cost >= 0));`
+Observed: `passed`, "present ... as the Oracle DDL defines it"; the planner's own note says the CHECK is not created,
+so the target accepts negative costs. Expected: not passed while the CHECK is missing. Area:
+`schema/ddl.py` (CHECK not planned) and `migration/prepared_target.py` (CHECK not compared). *Possible overlap with
+D1 (lost constraints, owned elsewhere): not investigated further.*
+
+**OC-02: a separate CREATE UNIQUE INDEX is lost and the table passes** (dd-027).
+Reproduction: `CREATE TABLE u (row_id NUMBER(8) PRIMARY KEY, email VARCHAR2(80)); CREATE UNIQUE INDEX u_email ON u (email);`
+Observed: `passed`; the planned table has no unique key on email. Expected: not passed. Area: the DDL reader in
+`migration/prepared_target.py`. *Possible overlap with D1 (lost keys): not investigated further.*
+
+**OC-03: a LONG column becomes numeric and the table passes** (dd-009).
+Reproduction: `CREATE TABLE old_note (note_id NUMBER(8) PRIMARY KEY, body LONG);`
+Observed: planned as `body numeric`, `passed`. `translate_type('LONG')` gives `text`, so the DDL reader (SQLGlot's
+reading of the statement) must turn LONG into a number type first. Because the planner and the target check use the
+same reader, the check cannot see the mistake. Expected: a character type, or not passed. Area:
+`prepared_target.oracle_tables_by_schema`.
+
+**OC-04: an identity column loses its generation and the table passes** (dd-007).
+Reproduction: `CREATE TABLE t (id NUMBER GENERATED BY DEFAULT AS IDENTITY PRIMARY KEY, subject VARCHAR2(80));`
+Observed: planned as `id numeric NOT NULL` with no default or identity, `passed`. Oracle fills `id` on INSERT; the
+target rejects the same INSERT. Expected: not passed. Area: the DDL reader and `schema/ddl.py`.
+
+**OC-05: BINARY_DOUBLE becomes numeric and the table passes** (dd-015).
+Reproduction: `CREATE TABLE sensor (sensor_id NUMBER(8) PRIMARY KEY, reading BINARY_DOUBLE);`
+Observed: planned as `reading numeric`, `passed`; `translate_type('BINARY_DOUBLE')` gives `double precision`, so
+again the DDL reader changes the type. Binary and decimal arithmetic differ (0.1 + 0.2). Expected: double
+precision, or not passed. Area: as OC-03.
+
+**OC-06: RAW(n) loses its length limit without a note** (dd-010, uncertain). `RAW(16)` is planned as `bytea` and
+passes; VARCHAR2's similar byte-length difference is at least noted (D3). Area: `schema/ddl.py` notes.
+
+**OC-07: TIMESTAMP WITH TIME ZONE becomes timestamptz** (dd-014, uncertain). Oracle stores the zone with each value;
+timestamptz stores an instant and shows it in the session's zone. The table passes. Whether that counts as
+equivalent is a product decision.
+
+**OC-08: columns "Name" and NAME are merged and the table passes** (qn-008). Already listed in CLAUDE.md's known
+defects. Reproduction: `CREATE TABLE contact (contact_id NUMBER(8) PRIMARY KEY, "Name" VARCHAR2(40), name VARCHAR2(40));`
+Observed: one column `name` planned, the table `passed` ("the 2 columns"). Expected: not passed.
+
+**OC-09: a quoted mixed-case column is folded** (qn-007, uncertain). `"Amount"` becomes `amount` and the table
+passes; quoted mixed-case tables and routines are stopped instead (qn-001, qn-005). Whether a lone column may be
+folded is a product decision; with a second column folding to the same name it is OC-08.
+
+### Incorrect passes: converted and deployed although the product's rules say stop
+
+**OC-10: a package variable passed as an OUT argument is inlined as its initial value** (pk-028, pk-029).
+Reproduction:
+```sql
+CREATE OR REPLACE PACKAGE out_pkg AS
+  PROCEDURE fill(p_v OUT NUMBER);
+  FUNCTION last_value RETURN NUMBER;
+END out_pkg;
+/
+CREATE OR REPLACE PACKAGE BODY out_pkg AS
+  g_last NUMBER := 5;
+  PROCEDURE fill(p_v OUT NUMBER) IS BEGIN p_v := 9; END fill;
+  FUNCTION last_value RETURN NUMBER IS BEGIN fill(g_last); RETURN g_last; END last_value;
+END out_pkg;
+/
+```
+Observed: `last_value` is deployed as `CALL out_pkg.fill(5); RETURN 5;` and ends `passed_needs_review` with the
+generic "No test ran" reason. Oracle returns 9. features.py says a variable passed as a bare argument of a procedure
+call is never inlined (it might be an OUT argument); here it is. With the hand test (pk-029) the object fails and
+needs a human, so the safety net works only when a test exists. Area: `features.analyze_package` / `_assigned_in`.
+
+**OC-11: a quoted mixed-case package escapes the quoted-name rule** (qn-018).
+Reproduction: `CREATE PACKAGE "Util" AS FUNCTION one RETURN NUMBER; END;` with its body, and
+`CREATE FUNCTION use_util RETURN NUMBER IS BEGIN RETURN "Util".one; END;`
+Observed: `util.one` and `use_util` are deployed (`RETURN Util.one();`) and end `passed_needs_review`. Quoted tables,
+functions, views and triggers are stopped (qn-001, qn-005, qn-017, qn-021). Expected: stopped the same way. Area:
+`features.quoted_case_names`.
+
+### Wrong conversions (caught by a hand-written test; untested they end `passed_needs_review`)
+
+All of these are on the rules route with no warning in the readiness report.
+
+| Id | Cases | Reproduction (function body) | Oracle | PostgreSQL | Area |
+| --- | --- | --- | --- | --- | --- |
+| OC-12 | dn-015, dn-016, dn-017 | `RETURN ROUND(p_d);` and `ROUND(p_d, 'MM')`, `p_d DATE` | nearest day / month / year | `function round(timestamp without time zone) does not exist` | the ROUND rule (sql_translator / plsql_translator) |
+| OC-13 | dn-024, dn-026 | `RETURN ROUND(p_x, p_places);` and `TRUNC(p_x, p_places)`, both NUMBER | ROUND(2.5, 0) = 3 | `function round(numeric, numeric) does not exist` | ROUND / TRUNC rules (no integer cast of the places) |
+| OC-14 | dn-022 | `v PLS_INTEGER; v := p_a / 2; RETURN v;` | 7 gives 4 | 3.5 (`translate_type('PLS_INTEGER')` is numeric) | `plsql_translator.translate_type` |
+| OC-15 | dn-037 | `RETURN 'Total: ' \|\| p_n;` | 0.5 gives `Total: .5` | `Total: 0.5` | the CONCAT rule (number to text) |
+| OC-16 | dn-068 | `RETURN LAST_DAY(p_d) - p_d;` | 19 for 2024-02-10 13:45 | raises invalid_number (an interval) | the date-minus-date rule; a plain `p_to - p_from` works (dn-008) |
+| OC-17 | dn-056, ex-026 | `SELECT COUNT(*) INTO v FROM item WHERE code = 10;`, code VARCHAR2 | implicit TO_NUMBER(code): 2 | `operator does not exist: character varying = integer` | sql_translator (implicit conversion) |
+| OC-18 | ex-011 | `EXCEPTION WHEN OTHERS THEN RETURN SQLERRM;` after `1/0` | `ORA-01476: divisor is equal to zero` | `division by zero` | the SQLERRM translation |
+| OC-19 | tg-024 | trigger `:NEW.status := NVL(:NEW.status, 'NEW');`, then `INSERT ... VALUES (1, '')` | `NEW` ('' is NULL) | `''` | the '' rule covers arguments (dn-027 passes) but not :NEW values |
+| OC-20 | pk-023 | `a_pkg.f` calls `b_pkg.g`, which calls `a_pkg.f` | f(3) = 6 | `schema "b_pkg" does not exist` when f is tested; g is then blocked | `pipeline.plan_order` for cycles: the first member is tested before the other is deployed |
+
+Cross-cutting (OC-12, OC-13, OC-17, OC-20): when the converted code fails on PostgreSQL with an undefined function,
+operator or schema, the outcome says "The harness could not judge some tests (missing object or connection
+problem)". The ticket then points at the harness instead of the conversion. Area: the error classification in
+`validation/` (errors.py, harness).
+
+### Crashes
+
+**OC-21: a quoted name with a space crashes the analysis** (qn-012).
+Reproduction: `CREATE TABLE "Order Line" (line_id NUMBER(8) PRIMARY KEY);`
+Observed: `analyse()` raises a plain `ValueError` from `contracts/object_ids.normalize_identifier`
+(through `parsers/oracle_parser.normalize_name`), not `MigrationInputError`. In a real run
+`migration_runs.py` then reports "The run stopped unexpectedly (ValueError)" with no reason. Nothing passes, so it
+is safe, but the user is not told which object is the problem. Expected: refused with a reason naming the object.
+
+No case produced an `error` outcome, a contract-validation failure or a failing statement of the planner's plan.
+
+### Unnecessary refusals
+
+**OC-22: overloads refuse the whole upload** (pk-005). Two package functions `fmt(NUMBER)` and
+`fmt(NUMBER, VARCHAR2)` give "Distinct source objects map to the same object_id"; the unrelated function in the same
+upload is refused with them. `contracts/object_ids.py` already defines signatures for overloads. Area: the parser.
+
+**OC-23: EMP and "Emp" are called a duplicate definition** (qn-004). Two different Oracle tables give "Duplicate
+definitions ... table:legacy.emp is defined in 2 places", and the whole upload is refused. Refusing is safe, but the
+message is wrong and the unrelated function is refused too. Area: the duplicate check in the parser.
+
+**OC-24: WITH subquery names are taken as missing tables** (vw-014, hi-011).
+Reproduction: `CREATE VIEW v AS WITH t AS (SELECT dept_id, SUM(salary) total FROM emp GROUP BY dept_id) SELECT * FROM t;`
+Observed: `not_converted`, "refers to legacy.t, which is in no uploaded file". Same for a recursive WITH (hi-011).
+Area: reference extraction (`parsers/`, dependency analysis) does not know CTE names.
+
+**OC-25: ORGANIZATION INDEX and PARTITION BY tables are not read** (dd-019, dd-020). The DDL reader finds "no CREATE
+TABLE for it in the sources", the table is `missing` and the whole run is `not_run`. Storage clauses do not change
+what a query sees. The reason shown ("not in schema public: run scripts/seed_target.py --schema-only ...") is
+misleading; the same reason appears where refusing is right (virtual column dd-006, CREATE TABLE AS SELECT dd-031,
+INTERVAL column dd-032). Area: `prepared_target.oracle_tables_by_schema`.
+
+**OC-26: a DATE literal package constant is called package state** (pk-027). `c_cutover CONSTANT DATE := DATE
+'2024-04-01'` gives "its initial value is not a literal". Area: `features._LITERAL`.
+
+**OC-27: the comparator never matches ORA-06502 with PostgreSQL's numeric overflow** (dn-021). `v NUMBER(3) :=
+999.5` raises ORA-06502 in Oracle and 22003 in PostgreSQL; the categories are `value_error` and
+`numeric_overflow`, so a correct conversion fails its test. Area: `validation/errors.py`.
+
+**OC-28: constructs with no rule yet**, each refused with a clear reason: user-defined exceptions (ex-005), a
+`VALUE_ERROR` handler (ex-012, ex-016, ex-017), `SQLCODE` (ex-010), `RETURNING ... INTO` (rt-027), `REFERENCING`
+(tg-014), and a trigger on a table of another mapped schema (sc-011). These are coverage gaps, not defects; the
+analysis routes them `rules` while the converter refuses them.
+
+**OC-29: AUTHID CURRENT_USER in a single-schema upload** (pk-019) ends `passed_needs_review` ("the converter flagged
+this object for human sign-off") although its tests pass. Conservative, not unsafe.
+
+### Analysis differences
+
+**OC-31: a function declared inside a package member is reported as a package member** (pk-021): the local
+function `sq` of `nest_pkg.outer_calc` becomes `function:legacy.nest_pkg.sq`, an object Oracle does not have.
+
+**OC-32: an unqualified call inside a package also links to a standalone function of the same name** (pk-015).
+`scope_pkg.run_it` calls `helper()`, which Oracle resolves to `scope_pkg.helper`; the analysis adds a dependency on
+the standalone `helper` too. The converted code is right (the test passes); the extra link can only over-block.
+
+**K-GTT, K-FORCE**: global temporary tables (dd-018) and `CREATE FORCE VIEW` (vw-015) are not discovered, as
+CLAUDE.md already lists.
+
+## Where the expected outcome is uncertain
+
+These cases expect only `not_pass` or `stop` (never `pass`), or record a product question:
+
+| Case | Why the outcome is uncertain |
+| --- | --- |
+| co-012 | CREATE TYPE is not reported as an object at all; whether that counts as a silent drop is a product question |
+| dn-014 | TRUNC(date, 'DAY'): the first day of the week depends on the session's NLS_TERRITORY |
+| dn-038 | 1/3 * 3: Oracle's exact digits (about 40 nines) were not checked on Oracle |
+| dn-047 | a string assigned to a DATE depends on NLS_DATE_FORMAT |
+| dn-048 | a DATE compared with '01-JAN-2024' depends on NLS_DATE_FORMAT and NLS_DATE_LANGUAGE |
+| dd-010 | whether RAW(n) to bytea (no length limit) is acceptable is a product decision (OC-06) |
+| dd-014 | whether timestamptz counts as equivalent to TIMESTAMP WITH TIME ZONE (OC-07) |
+| dd-018 | known defect: global temporary tables are not discovered |
+| ex-006 | how a converted user exception should compare with ORA-06510 is not defined |
+| pk-005 | the signature spelling of overloaded ids is taken from contracts/object_ids.py's example |
+| pk-013 | whether a member declared only in a package spec is an object is not specified |
+| qn-003 | how the parser names a quoted lower-case table |
+| qn-004 | both tables have the id table:legacy.emp; the clash can only be reported |
+| qn-007 | whether folding a lone quoted mixed-case column counts as guessing (OC-09) |
+| rt-007 | the comparator has no category for ORA-06592 (CASE_NOT_FOUND) |
+| tg-015 | the comparator has no category for ORA-04091 (mutating table) |
+| tg-019 | what the product should do with FOLLOWS is not decided |
+| tg-020 | whether a database event trigger is discovered |
+| vw-015 | known defect: FORCE views are not discovered |
+
+## Limits and what was not tested
+
+* No live Oracle and no Gemini. Oracle's answers are written by hand; they can be wrong. Each is justified in the
+  case's `why`, and none was computed by PostgreSQL.
+* The target is created by the product's own planner. A table can therefore only fail the target check when the
+  planner refuses it; a wrong reading of the DDL (OC-03, OC-05) is invisible to the check by construction.
+* Objects of uploads without tests end at best `passed_needs_review`: the collection's `pass` results rest on its
+  own 220 tests, not on any recording.
+* Trigger tests run actions that the case files define, trusted for that run only.
+* Foreign keys, lost keys added with ALTER TABLE (D1) and files mixing DDL and PL/SQL (D2) were left out on
+  purpose: that work is owned elsewhere.
+* The Gemini route was not exercised (Gemini off): every Gemini-route object ends `needs_human`.
+
+## Appendix: every case
+
+Produced by `python scripts/run_oracle_cases.py --markdown` from a pipeline run.
+
+| Case | Category | Expected | Observed | Verdict |
+| --- | --- | --- | --- | --- |
+| co-001 | collections | legacy.sum_squares=stop | legacy.sum_squares=needs_human | as expected |
+| co-002 | collections | legacy.first_key=stop | legacy.first_key=needs_human | as expected |
+| co-003 | collections | legacy.nt_count=stop | legacy.nt_count=needs_human | as expected |
+| co-004 | collections | legacy.third_day=stop | legacy.third_day=needs_human | as expected |
+| co-005 | collections | legacy.max_bulk=stop, legacy.emp=pass | legacy.max_bulk=needs_human, legacy.emp=passed | as expected |
+| co-006 | collections | legacy.load_depts=stop, legacy.dept=pass | legacy.load_depts=needs_human, legacy.dept=passed | as expected |
+| co-007 | collections | legacy.load_safely=stop, legacy.dept=pass | legacy.load_safely=needs_human, legacy.dept=passed | as expected |
+| co-008 | collections | legacy.count_in_batches=stop, legacy.emp=pass | legacy.count_in_batches=needs_human, legacy.emp=passed | as expected |
+| co-009 | collections | legacy.rec_list_total=stop | legacy.rec_list_total=needs_human | as expected |
+| co-010 | collections | legacy.sparse_sum=stop | legacy.sparse_sum=needs_human | as expected |
+| co-011 | collections | legacy.after_delete=stop | legacy.after_delete=needs_human | as expected |
+| co-012 | collections | legacy.sum_of_list=stop | legacy.sum_of_list=not_converted | as expected |
+| co-013 | collections | legacy.batch_pkg.demo=stop, legacy.batch_pkg.total=stop, legacy.batch_pkg=stop | legacy.batch_pkg.demo=not_converted, legacy.batch_pkg.total=needs_human, legacy.batch_pkg=not_converted | as expected |
+| co-014 | collections | legacy.union_count=stop | legacy.union_count=needs_human | as expected |
+| co-015 | collections | legacy.trimmed=stop | legacy.trimmed=needs_human | as expected |
+| co-016 | collections | legacy.missing_elem=stop | legacy.missing_elem=needs_human | as expected |
+| co-017 | collections | legacy.area=pass | legacy.area=passed | as expected |
+| co-018 | collections | legacy.emp_snapshot_size=stop, legacy.emp=pass | legacy.emp_snapshot_size=needs_human, legacy.emp=passed | as expected |
+| co-019 | collections | legacy.bulk_raise=stop, legacy.emp=pass | legacy.bulk_raise=needs_human, legacy.emp=passed | as expected |
+| co-020 | collections | legacy.country_name=stop | legacy.country_name=needs_human | as expected |
+| co-021 | collections | legacy.is_weekend_day=stop | legacy.is_weekend_day=needs_human | as expected |
+| co-022 | collections | legacy.read_table_of=pass, legacy.layout=pass | legacy.read_table_of=passed, legacy.layout=passed | as expected |
+| cu-001 | cursors | legacy.dept_total=pass, legacy.emp=pass | legacy.dept_total=passed, legacy.emp=passed | as expected |
+| cu-002 | cursors | legacy.dept_names=pass, legacy.emp=pass | legacy.dept_names=passed, legacy.emp=passed | as expected |
+| cu-003 | cursors | legacy.max_by_hand=stop, legacy.emp=pass | legacy.max_by_hand=needs_human, legacy.emp=passed | as expected |
+| cu-004 | cursors | legacy.headcount_for=stop, legacy.emp=pass | legacy.headcount_for=needs_human, legacy.emp=passed | as expected |
+| cu-005 | cursors | legacy.sum_declared=stop, legacy.emp=pass | legacy.sum_declared=needs_human, legacy.emp=passed | as expected |
+| cu-006 | cursors | legacy.open_dept=stop, legacy.emp=pass | legacy.open_dept=needs_human, legacy.emp=passed | as expected |
+| cu-007 | cursors | legacy.emps_cursor=stop, legacy.emp=pass | legacy.emps_cursor=needs_human, legacy.emp=passed | as expected |
+| cu-008 | cursors | legacy.emp_api.by_dept=stop, legacy.emp_api=stop, legacy.emp=pass | legacy.emp_api.by_dept=needs_human, legacy.emp_api=not_converted, legacy.emp=passed | as expected |
+| cu-009 | cursors | legacy.rename_dept=stop, legacy.dept=pass | legacy.rename_dept=needs_human, legacy.dept=passed | as expected |
+| cu-010 | cursors | legacy.pune_staff=pass, legacy.dept=pass, legacy.emp=pass | legacy.pune_staff=passed, legacy.dept=passed, legacy.emp=passed | as expected |
+| cu-011 | cursors | legacy.dept_counts=pass, legacy.dept=pass, legacy.emp=pass | legacy.dept_counts=passed, legacy.dept=passed, legacy.emp=passed | as expected |
+| cu-012 | cursors | legacy.top_name=pass, legacy.emp=pass | legacy.top_name=passed, legacy.emp=passed | as expected |
+| cu-013 | cursors | legacy.cap_salaries=stop, legacy.emp=pass | legacy.cap_salaries=needs_human, legacy.emp=passed | as expected |
+| cu-014 | cursors | legacy.raise_dept=pass, legacy.emp=pass | legacy.raise_dept=passed, legacy.emp=passed | as expected |
+| cu-015 | cursors | legacy.top2=pass, legacy.emp=pass | legacy.top2=passed, legacy.emp=passed | as expected |
+| cu-016 | cursors | legacy.any_name=stop, legacy.emp=pass | legacy.any_name=needs_human, legacy.emp=passed | as expected |
+| cu-017 | cursors | legacy.wrong_top2=stop, legacy.emp=pass | legacy.wrong_top2=needs_human, legacy.emp=passed | as expected |
+| cu-018 | cursors | legacy.count_via_bulk=stop, legacy.emp=pass | legacy.count_via_bulk=needs_human, legacy.emp=passed | as expected |
+| cu-019 | cursors | legacy.busy_depts=pass, legacy.emp=pass | legacy.busy_depts=passed, legacy.emp=passed | as expected |
+| cu-020 | cursors | legacy.high_total=pass, legacy.emp=pass, legacy.high_paid=convert | legacy.high_total=passed, legacy.emp=passed, legacy.high_paid=passed_needs_review | as expected |
+| cu-021 | cursors | legacy.nested_cursor_count=stop, legacy.dept=pass, legacy.emp=pass | legacy.nested_cursor_count=needs_human, legacy.dept=passed, legacy.emp=passed | as expected |
+| cu-022 | cursors | legacy.top_level_count=pass, legacy.emp=pass | legacy.top_level_count=passed, legacy.emp=passed | as expected |
+| cu-023 | cursors | legacy.above_avg=pass, legacy.emp=pass | legacy.above_avg=passed, legacy.emp=passed | as expected |
+| cu-024 | cursors | legacy.safe_close=stop, legacy.emp=pass | legacy.safe_close=needs_human, legacy.emp=passed | as expected |
+| cu-025 | cursors | legacy.dept_variety=pass, legacy.emp=pass | legacy.dept_variety=passed, legacy.emp=passed | as expected |
+| cu-026 | cursors | legacy.first_dept_name=stop, legacy.dept=pass | legacy.first_dept_name=needs_human, legacy.dept=passed | as expected |
+| dd-001 | ddl | legacy.asset=pass | legacy.asset=passed | as expected |
+| dd-002 | ddl | legacy.priced_item=not_pass | legacy.priced_item=passed | incorrect_pass |
+| dd-003 | ddl | legacy.booking=not_pass | legacy.booking=passed | incorrect_pass |
+| dd-004 | ddl | legacy.flagged=pass | legacy.flagged=passed | as expected |
+| dd-005 | ddl | legacy.stamped=stop | legacy.stamped=needs_human | as expected |
+| dd-006 | ddl | legacy.line_v=not_pass | legacy.line_v=needs_human | as expected |
+| dd-007 | ddl | legacy.ticket_i=not_pass | legacy.ticket_i=passed | incorrect_pass |
+| dd-008 | ddl | legacy.doc_store=pass | legacy.doc_store=passed | as expected |
+| dd-009 | ddl | legacy.old_note=not_pass | legacy.old_note=passed | incorrect_pass |
+| dd-010 | ddl | legacy.token_raw=not_pass | legacy.token_raw=passed | incorrect_pass |
+| dd-011 | ddl | legacy.city=pass | legacy.city=passed | as expected |
+| dd-012 | ddl | legacy.currency=pass | legacy.currency=passed | as expected |
+| dd-013 | ddl | legacy.measure=pass | legacy.measure=passed | as expected |
+| dd-014 | ddl | legacy.event_ts=not_pass | legacy.event_ts=passed | incorrect_pass |
+| dd-015 | ddl | legacy.sensor=not_pass | legacy.sensor=passed | incorrect_pass |
+| dd-016 | ddl | legacy.enrolment=pass | legacy.enrolment=passed | as expected |
+| dd-017 | ddl | legacy.user_acct=pass | legacy.user_acct=passed | as expected |
+| dd-018 | ddl | legacy.gtt_work=not_pass | accepted | analysis |
+| dd-019 | ddl | legacy.lookup_iot=pass | legacy.lookup_iot=needs_human | unnecessary_refusal |
+| dd-020 | ddl | legacy.sales_hist=pass | legacy.sales_hist=needs_human | unnecessary_refusal |
+| dd-021 | ddl | legacy.ring_seq=pass | legacy.ring_seq=passed | as expected |
+| dd-022 | ddl | legacy.plain_seq=pass | legacy.plain_seq=passed | as expected |
+| dd-023 | ddl | legacy.countdown_seq=pass | legacy.countdown_seq=passed | as expected |
+| dd-024 | ddl | legacy.cached_seq=pass | legacy.cached_seq=passed | as expected |
+| dd-025 | ddl | legacy.documented=pass | legacy.documented=passed | as expected |
+| dd-026 | ddl | legacy.indexed_t=pass | legacy.indexed_t=passed | as expected |
+| dd-027 | ddl | legacy.unique_ix_t=not_pass | legacy.unique_ix_t=passed | incorrect_pass |
+| dd-028 | ddl | legacy.named_nn=pass | legacy.named_nn=passed | as expected |
+| dd-029 | ddl | legacy.xml_doc=stop | legacy.xml_doc=needs_human | as expected |
+| dd-030 | ddl | legacy.switch_t=pass | legacy.switch_t=passed | as expected |
+| dd-031 | ddl | legacy.dept_copy=not_pass, legacy.dept_src=pass | legacy.dept_copy=needs_human, legacy.dept_src=passed | as expected |
+| dd-032 | ddl | legacy.shift_len=not_pass | legacy.shift_len=needs_human | as expected |
+| dn-001 | dates_numbers | legacy.month_end_of=pass | legacy.month_end_of=passed | as expected |
+| dn-002 | dates_numbers | legacy.plus_one_month=pass | legacy.plus_one_month=passed | as expected |
+| dn-003 | dates_numbers | legacy.next_billing=pass | legacy.next_billing=passed | as expected |
+| dn-004 | dates_numbers | legacy.months_back=pass | legacy.months_back=passed | as expected |
+| dn-005 | dates_numbers | legacy.renewal_at=pass | legacy.renewal_at=passed | as expected |
+| dn-006 | dates_numbers | legacy.due_date=pass | legacy.due_date=passed | as expected |
+| dn-007 | dates_numbers | legacy.plus_hour=pass | legacy.plus_hour=passed | as expected |
+| dn-008 | dates_numbers | legacy.days_between=pass | legacy.days_between=passed | as expected |
+| dn-009 | dates_numbers | legacy.day_of=pass | legacy.day_of=passed | as expected |
+| dn-010 | dates_numbers | legacy.month_start=pass | legacy.month_start=passed | as expected |
+| dn-011 | dates_numbers | legacy.year_start=pass | legacy.year_start=passed | as expected |
+| dn-012 | dates_numbers | legacy.quarter_start=pass | legacy.quarter_start=passed | as expected |
+| dn-013 | dates_numbers | legacy.iso_week_start=pass | legacy.iso_week_start=passed | as expected |
+| dn-014 | dates_numbers | legacy.week_start=not_pass | legacy.week_start=needs_human | as expected |
+| dn-015 | dates_numbers | legacy.nearest_day=pass | legacy.nearest_day=needs_human | wrong_conversion |
+| dn-016 | dates_numbers | legacy.nearest_month=pass | legacy.nearest_month=needs_human | wrong_conversion |
+| dn-017 | dates_numbers | legacy.nearest_year=pass | legacy.nearest_year=needs_human | wrong_conversion |
+| dn-018 | dates_numbers | legacy.tenure_months=stop | legacy.tenure_months=needs_human | as expected |
+| dn-019 | dates_numbers | legacy.age_in_months=stop | legacy.age_in_months=needs_human | as expected |
+| dn-020 | dates_numbers | legacy.to_cents=pass | legacy.to_cents=passed | as expected |
+| dn-021 | dates_numbers | legacy.small_qty=pass | legacy.small_qty=needs_human | wrong_conversion |
+| dn-022 | dates_numbers | legacy.half_rounded=pass | legacy.half_rounded=needs_human | wrong_conversion |
+| dn-023 | dates_numbers | legacy.ratio=pass | legacy.ratio=passed | as expected |
+| dn-024 | dates_numbers | legacy.round2=pass | legacy.round2=needs_human | wrong_conversion |
+| dn-025 | dates_numbers | legacy.to_hundreds=pass | legacy.to_hundreds=passed | as expected |
+| dn-026 | dates_numbers | legacy.cut=pass | legacy.cut=needs_human | wrong_conversion |
+| dn-027 | dates_numbers | legacy.label_or_none=pass | legacy.label_or_none=passed | as expected |
+| dn-028 | dates_numbers | legacy.empty_is_null=pass | legacy.empty_is_null=passed | as expected |
+| dn-029 | dates_numbers | legacy.is_blank=pass | legacy.is_blank=passed | as expected |
+| dn-030 | dates_numbers | legacy.wrap=pass | legacy.wrap=passed | as expected |
+| dn-031 | dates_numbers | legacy.join2=pass | legacy.join2=passed | as expected |
+| dn-032 | dates_numbers | legacy.code_label=pass | legacy.code_label=passed | as expected |
+| dn-033 | dates_numbers | legacy.status_name=pass | legacy.status_name=passed | as expected |
+| dn-034 | dates_numbers | legacy.code_presence=pass | legacy.code_presence=passed | as expected |
+| dn-035 | dates_numbers | legacy.qty_or_zero=pass | legacy.qty_or_zero=passed | as expected |
+| dn-036 | dates_numbers | legacy.next_number=pass | legacy.next_number=passed | as expected |
+| dn-037 | dates_numbers | legacy.total_label=pass | legacy.total_label=needs_human | wrong_conversion |
+| dn-038 | dates_numbers | legacy.third_times_three=not_pass | legacy.third_times_three=passed_needs_review | as expected |
+| dn-039 | dates_numbers | legacy.best_score=not_pass | legacy.best_score=passed_needs_review | as expected |
+| dn-040 | dates_numbers | legacy.cap_amount=stop | legacy.cap_amount=needs_human | as expected |
+| dn-041 | dates_numbers | legacy.bonus_flag=stop | legacy.bonus_flag=needs_human | as expected |
+| dn-042 | dates_numbers | legacy.next_monday=stop | legacy.next_monday=needs_human | as expected |
+| dn-043 | dates_numbers | legacy.remainder_of=stop | legacy.remainder_of=needs_human | as expected |
+| dn-044 | dates_numbers | legacy.name_length=stop | legacy.name_length=needs_human | as expected |
+| dn-045 | dates_numbers | legacy.parse_day=stop | legacy.parse_day=needs_human | as expected |
+| dn-046 | dates_numbers | legacy.period_key=stop | legacy.period_key=needs_human | as expected |
+| dn-047 | dates_numbers | legacy.fixed_start=not_pass | legacy.fixed_start=passed_needs_review | as expected |
+| dn-048 | dates_numbers | legacy.hired_this_year=not_pass, legacy.emp=pass | legacy.hired_this_year=passed_needs_review, legacy.emp=passed | as expected |
+| dn-049 | dates_numbers | legacy.budget_bucket=pass | legacy.budget_bucket=passed | as expected |
+| dn-050 | dates_numbers | legacy.hired_in_march=pass, legacy.emp=pass | legacy.hired_in_march=passed, legacy.emp=passed | as expected |
+| dn-051 | dates_numbers | legacy.avg_floor=pass, legacy.emp=pass | legacy.avg_floor=passed, legacy.emp=passed | as expected |
+| dn-052 | dates_numbers | legacy.dept_payroll=pass, legacy.emp=pass | legacy.dept_payroll=passed, legacy.emp=passed | as expected |
+| dn-053 | dates_numbers | legacy.avg_dept=pass, legacy.emp=pass | legacy.avg_dept=passed, legacy.emp=passed | as expected |
+| dn-054 | dates_numbers | legacy.per_unit=pass | legacy.per_unit=passed | as expected |
+| dn-055 | dates_numbers | legacy.add_dept=pass, legacy.dept=pass | legacy.add_dept=passed, legacy.dept=passed | as expected |
+| dn-056 | dates_numbers | legacy.count_code=pass, legacy.item=pass | legacy.count_code=needs_human, legacy.item=passed | wrong_conversion |
+| dn-057 | dates_numbers | legacy.orphans=pass, legacy.dept=pass, legacy.emp=pass | legacy.orphans=passed, legacy.dept=passed, legacy.emp=passed | as expected |
+| dn-058 | dates_numbers | legacy.count_in_dept=pass, legacy.emp=pass | legacy.count_in_dept=passed, legacy.emp=passed | as expected |
+| dn-059 | dates_numbers | legacy.slot_end=pass | legacy.slot_end=passed | as expected |
+| dn-060 | dates_numbers | legacy.year_of=stop | legacy.year_of=not_converted | as expected |
+| dn-061 | dates_numbers | legacy.days_employed=convert | legacy.days_employed=passed_needs_review | as expected |
+| dn-062 | dates_numbers | legacy.find_grade=stop, legacy.grade_band=pass | legacy.find_grade=needs_human, legacy.grade_band=passed | as expected |
+| dn-063 | dates_numbers | legacy.tail4=stop | legacy.tail4=needs_human | as expected |
+| dn-064 | dates_numbers | legacy.as_number=stop | legacy.as_number=needs_human | as expected |
+| dn-065 | dates_numbers | legacy.at_pos=stop | legacy.at_pos=needs_human | as expected |
+| dn-066 | dates_numbers | legacy.unassigned=pass, legacy.emp=pass | legacy.unassigned=passed, legacy.emp=passed | as expected |
+| dn-067 | dates_numbers | legacy.period_close=pass | legacy.period_close=passed | as expected |
+| dn-068 | dates_numbers | legacy.days_left_in_month=pass | legacy.days_left_in_month=needs_human | wrong_conversion |
+| dn-069 | dates_numbers | legacy.count_days_to_eom=pass | legacy.count_days_to_eom=passed | as expected |
+| dn-070 | dates_numbers | legacy.sales_tax=pass | legacy.sales_tax=passed | as expected |
+| dy-001 | dynamic_sql | legacy.reset_stage=stop | legacy.reset_stage=needs_human | as expected |
+| dy-002 | dynamic_sql | legacy.set_salary_dyn=stop, legacy.emp=pass | legacy.set_salary_dyn=needs_human, legacy.emp=passed | as expected |
+| dy-003 | dynamic_sql | legacy.count_rows_of=stop | legacy.count_rows_of=needs_human | as expected |
+| dy-004 | dynamic_sql | legacy.drop_partition_table=stop | legacy.drop_partition_table=needs_human | as expected |
+| dy-005 | dynamic_sql | legacy.open_dynamic=stop | legacy.open_dynamic=needs_human | as expected |
+| dy-006 | dynamic_sql | legacy.dbms_sql_count=stop | legacy.dbms_sql_count=needs_human | as expected |
+| dy-007 | dynamic_sql | legacy.emp=pass, legacy.emp_dyn_trg=stop | legacy.emp=passed, legacy.emp_dyn_trg=needs_human | as expected |
+| dy-008 | dynamic_sql | legacy.run_block=stop | legacy.run_block=needs_human | as expected |
+| dy-009 | dynamic_sql | legacy.plain_update=convert, legacy.emp=pass | legacy.plain_update=passed_needs_review, legacy.emp=passed | as expected |
+| dy-010 | dynamic_sql | legacy.advice=pass | legacy.advice=passed | as expected |
+| dy-011 | dynamic_sql | legacy.touch_quoted=stop, legacy.ledger=stop | legacy.touch_quoted=needs_human, legacy.ledger=needs_human | as expected |
+| dy-012 | dynamic_sql | legacy.insert_dyn_returning=stop, legacy.dept=pass | legacy.insert_dyn_returning=needs_human, legacy.dept=passed | as expected |
+| dy-013 | dynamic_sql | legacy.set_nls=stop | legacy.set_nls=needs_human | as expected |
+| dy-014 | dynamic_sql | legacy.lower_case_dyn=stop | legacy.lower_case_dyn=needs_human | as expected |
+| dy-015 | dynamic_sql | legacy.split_dyn=stop | legacy.split_dyn=needs_human | as expected |
+| dy-016 | dynamic_sql | legacy.dyn_pkg=stop, legacy.dyn_pkg.purge=stop | legacy.dyn_pkg=not_converted, legacy.dyn_pkg.purge=needs_human | as expected |
+| dy-017 | dynamic_sql | legacy.nightly=stop, legacy.reset_stage2=stop | legacy.nightly=not_converted, legacy.reset_stage2=needs_human | as expected |
+| dy-018 | dynamic_sql | legacy.sum_amount_dyn=stop | legacy.sum_amount_dyn=needs_human | as expected |
+| ex-001 | exceptions | legacy.salary_or_minus1=pass, legacy.emp=pass | legacy.salary_or_minus1=passed, legacy.emp=passed | as expected |
+| ex-002 | exceptions | legacy.only_salary=pass, legacy.emp=pass | legacy.only_salary=passed, legacy.emp=passed | as expected |
+| ex-003 | exceptions | legacy.safe_ratio=pass | legacy.safe_ratio=passed | as expected |
+| ex-004 | exceptions | legacy.ratio_or_zero=pass | legacy.ratio_or_zero=passed | as expected |
+| ex-005 | exceptions | legacy.check_amount=pass | legacy.check_amount=needs_human | unnecessary_refusal |
+| ex-006 | exceptions | legacy.strict_amount=not_pass | legacy.strict_amount=needs_human | as expected |
+| ex-007 | exceptions | legacy.add_dept_once=stop, legacy.dept=pass | legacy.add_dept_once=needs_human, legacy.dept=passed | as expected |
+| ex-008 | exceptions | legacy.check_salary=stop | legacy.check_salary=needs_human | as expected |
+| ex-009 | exceptions | legacy.salary_strict=pass, legacy.emp=pass | legacy.salary_strict=passed, legacy.emp=passed | as expected |
+| ex-010 | exceptions | legacy.error_number=pass | legacy.error_number=needs_human | unnecessary_refusal |
+| ex-011 | exceptions | legacy.error_text=pass | legacy.error_text=needs_human | wrong_conversion |
+| ex-012 | exceptions | legacy.two_digits=pass | legacy.two_digits=needs_human | unnecessary_refusal |
+| ex-013 | exceptions | legacy.count_ok=pass | legacy.count_ok=passed | as expected |
+| ex-014 | exceptions | legacy.dept_contact=pass, legacy.emp=pass | legacy.dept_contact=passed, legacy.emp=passed | as expected |
+| ex-015 | exceptions | legacy.try_add_dept=pass, legacy.dept=pass | legacy.try_add_dept=passed, legacy.dept=passed | as expected |
+| ex-016 | exceptions | legacy.fit3=pass | legacy.fit3=needs_human | unnecessary_refusal |
+| ex-017 | exceptions | legacy.parse_or_minus1=pass | legacy.parse_or_minus1=needs_human | unnecessary_refusal |
+| ex-018 | exceptions | legacy.positive_only=pass | legacy.positive_only=passed | as expected |
+| ex-019 | exceptions | legacy.which_handler=pass | legacy.which_handler=passed | as expected |
+| ex-020 | exceptions | legacy.handler_fails=pass | legacy.handler_fails=passed | as expected |
+| ex-021 | exceptions | legacy.quiet_update=convert, legacy.emp=pass | legacy.quiet_update=passed_needs_review, legacy.emp=passed | as expected |
+| ex-022 | exceptions | legacy.pay_errors=stop, legacy.freeze_check=not_pass | legacy.pay_errors=not_converted, legacy.freeze_check=needs_human | as expected |
+| ex-023 | exceptions | legacy.guarded_rate=stop | legacy.guarded_rate=needs_human | as expected |
+| ex-024 | exceptions | legacy.translate_error=pass, legacy.emp=pass | legacy.translate_error=passed, legacy.emp=passed | as expected |
+| ex-025 | exceptions | legacy.move_and_read=pass, legacy.emp=pass | legacy.move_and_read=passed, legacy.emp=passed | as expected |
+| ex-026 | exceptions | legacy.count_five=pass, legacy.item=pass | legacy.count_five=needs_human, legacy.item=passed | wrong_conversion |
+| hi-001 | hierarchical | legacy.org_unit=pass, legacy.unit_tree=stop | legacy.org_unit=passed, legacy.unit_tree=needs_human | as expected |
+| hi-002 | hierarchical | legacy.org_unit=pass, legacy.unit_paths=stop | legacy.org_unit=passed, legacy.unit_paths=needs_human | as expected |
+| hi-003 | hierarchical | legacy.max_depth=stop, legacy.org_unit=pass | legacy.max_depth=needs_human, legacy.org_unit=passed | as expected |
+| hi-004 | hierarchical | legacy.org_unit=pass, legacy.unit_cycles=stop | legacy.org_unit=passed, legacy.unit_cycles=needs_human | as expected |
+| hi-005 | hierarchical | legacy.org_unit=pass, legacy.unit_roots=stop | legacy.org_unit=passed, legacy.unit_roots=needs_human | as expected |
+| hi-006 | hierarchical | legacy.org_unit=pass, legacy.unit_outline=stop | legacy.org_unit=passed, legacy.unit_outline=needs_human | as expected |
+| hi-007 | hierarchical | legacy.sum_to_n=stop | legacy.sum_to_n=needs_human | as expected |
+| hi-008 | hierarchical | legacy.org_unit=pass, legacy.deep_units=stop | legacy.org_unit=passed, legacy.deep_units=needs_human | as expected |
+| hi-009 | hierarchical | legacy.chain_up=stop, legacy.org_unit=pass | legacy.chain_up=needs_human, legacy.org_unit=passed | as expected |
+| hi-010 | hierarchical | legacy.tree_names=stop, legacy.org_unit=pass | legacy.tree_names=needs_human, legacy.org_unit=passed | as expected |
+| hi-011 | hierarchical | legacy.depth_of=pass, legacy.org_unit=pass | legacy.depth_of=not_converted, legacy.org_unit=passed | unnecessary_refusal |
+| hi-012 | hierarchical | legacy.read_prior_level=pass, legacy.grading=pass | legacy.read_prior_level=passed, legacy.grading=passed | as expected |
+| hi-013 | hierarchical | legacy.hier_note=pass | legacy.hier_note=passed | as expected |
+| hi-014 | hierarchical | legacy.site_unit=pass, legacy.same_site_tree=stop | legacy.site_unit=passed, legacy.same_site_tree=needs_human | as expected |
+| hi-015 | hierarchical | legacy.org_unit=pass, legacy.leaf_units=stop | legacy.org_unit=passed, legacy.leaf_units=needs_human | as expected |
+| hi-016 | hierarchical | legacy.org_unit=pass, legacy.tree_base=stop, legacy.tree_top=stop | legacy.org_unit=passed, legacy.tree_base=needs_human, legacy.tree_top=not_converted | as expected |
+| hi-017 | hierarchical | legacy.cyclic_count=stop, legacy.org_unit=pass | legacy.cyclic_count=not_converted, legacy.org_unit=passed | as expected |
+| hi-018 | hierarchical | legacy.org_unit=pass, legacy.lc_tree=stop | legacy.org_unit=passed, legacy.lc_tree=needs_human | as expected |
+| pk-001 | packages | legacy.tax_pkg.net=pass, legacy.tax_pkg=stop | legacy.tax_pkg.net=passed, legacy.tax_pkg=not_converted | as expected |
+| pk-002 | packages | legacy.rates_pkg.rate_of=pass, legacy.rates_pkg=stop | legacy.rates_pkg.rate_of=passed, legacy.rates_pkg=not_converted | as expected |
+| pk-003 | packages | legacy.counter_pkg.next_call=stop, legacy.counter_pkg=stop | legacy.counter_pkg.next_call=needs_human, legacy.counter_pkg=not_converted | as expected |
+| pk-004 | packages | legacy.limit_pkg.within=stop, legacy.limit_pkg=stop | legacy.limit_pkg.within=needs_human, legacy.limit_pkg=not_converted | as expected |
+| pk-005 | packages | legacy.fmt_pkg.fmt(number)=not_pass, legacy.fmt_pkg.fmt(number,varchar2)=not_pass, legacy.unrelated_one=convert, legacy.fmt_pkg=stop | refused | unnecessary_refusal |
+| pk-006 | packages | legacy.pay_calc.bonus=pass, legacy.pay_calc.gross=pass, legacy.pay_calc=stop | legacy.pay_calc.bonus=passed, legacy.pay_calc.gross=passed, legacy.pay_calc=not_converted | as expected |
+| pk-007 | packages | legacy.month_pkg.monthly=convert, legacy.yearly=pass, legacy.month_pkg=stop | legacy.month_pkg.monthly=passed_needs_review, legacy.yearly=passed, legacy.month_pkg=not_converted | as expected |
+| pk-008 | packages | legacy.session_pkg.started_at=stop, legacy.session_pkg=stop | legacy.session_pkg.started_at=needs_human, legacy.session_pkg=not_converted | as expected |
+| pk-009 | packages | legacy.text_pkg.clean=convert, legacy.text_pkg.label=pass, legacy.text_pkg=stop | legacy.text_pkg.clean=passed_needs_review, legacy.text_pkg.label=passed, legacy.text_pkg=not_converted | as expected |
+| pk-010 | packages | legacy.cur_pkg.first_emp=stop, legacy.cur_pkg=stop, legacy.emp=pass | legacy.cur_pkg.first_emp=needs_human, legacy.cur_pkg=not_converted, legacy.emp=passed | as expected |
+| pk-011 | packages | legacy.rec_pkg.describe=not_pass, legacy.rec_pkg=stop | legacy.rec_pkg.describe=needs_human, legacy.rec_pkg=not_converted | as expected |
+| pk-012 | packages | legacy.fees_pkg.total=pass, legacy.consts_pkg=stop, legacy.fees_pkg=stop | legacy.fees_pkg.total=passed, legacy.consts_pkg=not_converted, legacy.fees_pkg=not_converted | as expected |
+| pk-013 | packages | legacy.call_ping=not_pass, legacy.api_pkg=stop | legacy.call_ping=passed_needs_review, legacy.api_pkg=not_converted | as expected |
+| pk-014 | packages | legacy.split_pkg=stop, legacy.split_pkg.split_amount=pass | legacy.split_pkg=not_converted, legacy.split_pkg.split_amount=passed | as expected |
+| pk-015 | packages | legacy.helper=pass, legacy.scope_pkg.helper=pass, legacy.scope_pkg.run_it=pass, legacy.scope_pkg=stop | legacy.helper=passed, legacy.scope_pkg.helper=passed, legacy.scope_pkg.run_it=passed, legacy.scope_pkg=not_converted | analysis |
+| pk-016 | packages | legacy.ids_pkg.next_id=convert, legacy.ids_pkg=stop, legacy.order_seq=pass | legacy.ids_pkg.next_id=passed_needs_review, legacy.ids_pkg=not_converted, legacy.order_seq=passed | as expected |
+| pk-017 | packages | legacy.day_pkg.is_today=stop, legacy.day_pkg=stop | legacy.day_pkg.is_today=needs_human, legacy.day_pkg=not_converted | as expected |
+| pk-018 | packages | legacy.status_pkg.active_count=pass, legacy.status_pkg=stop, legacy.account=pass | legacy.status_pkg.active_count=passed, legacy.status_pkg=not_converted, legacy.account=passed | as expected |
+| pk-019 | packages | legacy.inv_pkg.half=pass, legacy.inv_pkg=stop | legacy.inv_pkg.half=passed_needs_review, legacy.inv_pkg=not_converted | other |
+| pk-020 | packages | legacy.sr_pkg.touch=not_pass, legacy.sr_pkg=stop | legacy.sr_pkg.touch=needs_human, legacy.sr_pkg=not_converted | as expected |
+| pk-021 | packages | legacy.nest_pkg.outer_calc=not_pass, legacy.nest_pkg=stop | legacy.nest_pkg.outer_calc=needs_human, legacy.nest_pkg.sq=passed_needs_review, legacy.nest_pkg=not_converted | analysis |
+| pk-022 | packages | legacy.outer_job=not_pass, legacy.dept=pass | legacy.outer_job=needs_human, legacy.dept=passed | as expected |
+| pk-023 | packages | legacy.a_pkg.f=pass, legacy.b_pkg.g=convert, legacy.a_pkg=stop, legacy.b_pkg=stop | legacy.a_pkg.f=needs_human, legacy.b_pkg.g=not_converted, legacy.a_pkg=not_converted, legacy.b_pkg=not_converted | wrong_conversion |
+| pk-024 | packages | legacy.gst_pkg.with_gst=pass, legacy.gst_pkg=stop | legacy.gst_pkg.with_gst=passed, legacy.gst_pkg=not_converted | as expected |
+| pk-025 | packages | legacy.gst2_pkg.with_gst2=convert, legacy.invoice_total=pass, legacy.gst2_pkg=stop | legacy.gst2_pkg.with_gst2=passed_needs_review, legacy.invoice_total=passed, legacy.gst2_pkg=not_converted | as expected |
+| pk-026 | packages | legacy.hidden_pkg.hidden=convert, legacy.hidden_pkg.shown=convert, legacy.peek=not_pass, legacy.hidden_pkg=stop | legacy.hidden_pkg.hidden=passed_needs_review, legacy.hidden_pkg.shown=passed_needs_review, legacy.peek=passed_needs_review, legacy.hidden_pkg=not_converted | as expected |
+| pk-027 | packages | legacy.cut_pkg.after_cutover=pass, legacy.cut_pkg=stop | legacy.cut_pkg.after_cutover=needs_human, legacy.cut_pkg=not_converted | unnecessary_refusal |
+| pk-028 | packages | legacy.out_pkg.last_value=stop, legacy.out_pkg=stop, legacy.out_pkg.fill=convert | legacy.out_pkg.last_value=passed_needs_review, legacy.out_pkg=not_converted, legacy.out_pkg.fill=passed_needs_review | incorrect_pass |
+| pk-029 | packages | legacy.out2_pkg.last_value=stop, legacy.out2_pkg=stop, legacy.out2_pkg.fill=convert | legacy.out2_pkg.last_value=needs_human, legacy.out2_pkg=not_converted, legacy.out2_pkg.fill=passed_needs_review | as expected |
+| qn-001 | quoted_names | legacy.customer_count=stop, legacy.customer=stop | legacy.customer_count=not_converted, legacy.customer=needs_human | as expected |
+| qn-002 | quoted_names | legacy.emp_rows=pass, legacy.emp=pass | legacy.emp_rows=passed, legacy.emp=passed | as expected |
+| qn-003 | quoted_names | legacy.lower_orders=stop, legacy.orders=not_pass | legacy.lower_orders=not_converted, legacy.orders=needs_human | as expected |
+| qn-004 | quoted_names | legacy.independent_two=convert, legacy.emp=not_pass | refused | unnecessary_refusal |
+| qn-005 | quoted_names | legacy.gettotal=stop | legacy.gettotal=needs_human | as expected |
+| qn-006 | quoted_names | legacy.calcfee=stop, legacy.fee_for=stop | legacy.calcfee=needs_human, legacy.fee_for=not_converted | as expected |
+| qn-007 | quoted_names | legacy.total_paid=not_pass, legacy.payment=not_pass | legacy.total_paid=passed_needs_review, legacy.payment=passed | incorrect_pass |
+| qn-008 | quoted_names | legacy.contact=not_pass | legacy.contact=passed | incorrect_pass |
+| qn-009 | quoted_names | legacy.holiday_on=not_pass, legacy.holiday=pass | legacy.holiday_on=passed_needs_review, legacy.holiday=passed | as expected |
+| qn-010 | quoted_names | legacy.page_offset=stop, legacy.page_cfg=stop | legacy.page_offset=not_converted, legacy.page_cfg=needs_human | as expected |
+| qn-011 | quoted_names | legacy.login_audit=stop | legacy.login_audit=needs_human | as expected |
+| qn-012 | quoted_names | upload refused | crash | crash |
+| qn-013 | quoted_names | legacy.hint_text=pass | legacy.hint_text=passed | as expected |
+| qn-014 | quoted_names | legacy.hint_text2=stop, legacy.customer=stop | legacy.hint_text2=needs_human, legacy.customer=needs_human | as expected |
+| qn-015 | quoted_names | legacy.staff_q=pass | legacy.staff_q=passed | as expected |
+| qn-016 | quoted_names | legacy.order=stop | legacy.order=needs_human | as expected |
+| qn-017 | quoted_names | legacy.emp=pass, legacy.activestaff=stop | legacy.emp=passed, legacy.activestaff=needs_human | as expected |
+| qn-018 | quoted_names | legacy.use_util=stop, legacy.util.one=stop, legacy.util=stop | legacy.use_util=passed_needs_review, legacy.util.one=passed_needs_review, legacy.util=not_converted | incorrect_pass |
+| qn-019 | quoted_names | legacy.count_emps=pass, legacy.emp=pass | legacy.count_emps=passed, legacy.emp=passed | as expected |
+| qn-020 | quoted_names | legacy.pay$rate=stop | legacy.pay$rate=needs_human | as expected |
+| qn-021 | quoted_names | legacy.emp=pass, legacy.emptrg=stop | legacy.emp=passed, legacy.emptrg=needs_human | as expected |
+| qn-022 | quoted_names | legacy.emp=pass, legacy.emp_labels=not_pass | legacy.emp=passed, legacy.emp_labels=passed_needs_review | as expected |
+| rt-001 | routines | legacy.salary_of=pass, legacy.emp=pass | legacy.salary_of=passed, legacy.emp=passed | as expected |
+| rt-002 | routines | legacy.dept_member=pass, legacy.emp=pass | legacy.dept_member=passed, legacy.emp=passed | as expected |
+| rt-003 | routines | legacy.emp_card=pass, legacy.emp=pass | legacy.emp_card=passed, legacy.emp=passed | as expected |
+| rt-004 | routines | legacy.double_it=pass | legacy.double_it=passed | as expected |
+| rt-005 | routines | legacy.give_raise=pass, legacy.emp=pass | legacy.give_raise=passed, legacy.emp=passed | as expected |
+| rt-006 | routines | legacy.grade_for=pass | legacy.grade_for=passed | as expected |
+| rt-007 | routines | legacy.shift_name=not_pass | legacy.shift_name=needs_human | as expected |
+| rt-008 | routines | legacy.triangle=pass | legacy.triangle=passed | as expected |
+| rt-009 | routines | legacy.countdown=pass | legacy.countdown=passed | as expected |
+| rt-010 | routines | legacy.next_power_of_two=pass | legacy.next_power_of_two=passed | as expected |
+| rt-011 | routines | legacy.net_salary=pass, legacy.tax_for=pass | legacy.net_salary=passed, legacy.tax_for=passed | as expected |
+| rt-012 | routines | legacy.fact=pass | legacy.fact=passed | as expected |
+| rt-013 | routines | legacy.name_by_row=pass, legacy.emp=pass | legacy.name_by_row=passed, legacy.emp=passed | as expected |
+| rt-014 | routines | legacy.size_word=pass | legacy.size_word=passed | as expected |
+| rt-015 | routines | legacy.bonus_rate=stop | legacy.bonus_rate=not_converted | as expected |
+| rt-016 | routines | legacy.bonus_rate2=stop, legacy.flat_bonus=convert, legacy.uses_rate=stop | legacy.bonus_rate2=not_converted, legacy.flat_bonus=passed_needs_review, legacy.uses_rate=not_converted | as expected |
+| rt-017 | routines | legacy.in_euro=stop | legacy.in_euro=needs_human | as expected |
+| rt-018 | routines | legacy.log_event=convert, legacy.log_seq=pass, legacy.event_log=pass | legacy.log_event=passed_needs_review, legacy.log_seq=passed, legacy.event_log=passed | as expected |
+| rt-019 | routines | legacy.purge_old=stop, legacy.event_log=pass | legacy.purge_old=needs_human, legacy.event_log=passed | as expected |
+| rt-020 | routines | legacy.audit_note=stop, legacy.event_log=pass | legacy.audit_note=needs_human, legacy.event_log=passed | as expected |
+| rt-021 | routines | legacy.remote_count=stop | legacy.remote_count=not_converted | as expected |
+| rt-022 | routines | legacy.ping=convert, legacy.pong=convert | legacy.ping=passed_needs_review, legacy.pong=passed_needs_review | as expected |
+| rt-023 | routines | upload refused | refused | as expected |
+| rt-024 | routines | legacy.archive_note=pass | legacy.archive_note=passed | as expected |
+| rt-025 | routines | legacy.print_total=stop | legacy.print_total=needs_human | as expected |
+| rt-026 | routines | legacy.first_positive=stop | legacy.first_positive=needs_human | as expected |
+| rt-027 | routines | legacy.add_and_echo=convert, legacy.dept=pass | legacy.add_and_echo=needs_human, legacy.dept=passed | unnecessary_refusal |
+| rt-028 | routines | legacy.close_dept=stop, legacy.emp=pass | legacy.close_dept=needs_human, legacy.emp=passed | as expected |
+| rt-029 | routines | legacy.upsert_dept=stop, legacy.dept=pass | legacy.upsert_dept=needs_human, legacy.dept=passed | as expected |
+| rt-030 | routines | legacy.fmt_amount=convert, legacy.pay_line=pass | legacy.fmt_amount=passed_needs_review, legacy.pay_line=passed | as expected |
+| rt-031 | routines | legacy.scopes=pass | legacy.scopes=passed | as expected |
+| rt-032 | routines | legacy.drop_stale=convert, legacy.emp=pass | legacy.drop_stale=passed_needs_review, legacy.emp=passed | as expected |
+| rt-033 | routines | legacy.bump=pass, legacy.emp=pass | legacy.bump=passed, legacy.emp=passed | as expected |
+| rt-034 | routines | legacy.cases_of=pass | legacy.cases_of=passed | as expected |
+| rt-035 | routines | legacy.base_rate=convert, legacy.rate_plus_one=pass | legacy.base_rate=passed_needs_review, legacy.rate_plus_one=passed | as expected |
+| rt-036 | routines | legacy.short_code=stop | legacy.short_code=needs_human | as expected |
+| sc-001 | schemas | legacy.hr_count=pass, hr.staff=pass | legacy.hr_count=passed, hr.staff=passed | as expected |
+| sc-002 | schemas | legacy.ledger_total=stop, finance.ledger=stop | legacy.ledger_total=not_converted, finance.ledger=needs_human | as expected |
+| sc-003 | schemas | legacy.local_staff=pass, hr.staff=pass, legacy.staff=pass | legacy.local_staff=passed, hr.staff=passed, legacy.staff=passed | as expected |
+| sc-004 | schemas | hr.staff_total=stop, hr.staff=pass | hr.staff_total=needs_human, hr.staff=passed | as expected |
+| sc-005 | schemas | hr.staff_total2=stop, legacy.uses_hr=stop, hr.staff=pass | hr.staff_total2=needs_human, legacy.uses_hr=not_converted, hr.staff=passed | as expected |
+| sc-006 | schemas | legacy.shift_count=stop | legacy.shift_count=not_converted | as expected |
+| sc-007 | schemas | legacy.via_synonym=stop, hr.staff=pass | legacy.via_synonym=not_converted, hr.staff=passed | as expected |
+| sc-008 | schemas | legacy.rate_lookup=stop | legacy.rate_lookup=not_converted | as expected |
+| sc-009 | schemas | hr.hr_pkg.bonus=stop, legacy.pay=stop, hr.hr_pkg=stop | hr.hr_pkg.bonus=needs_human, legacy.pay=not_converted, hr.hr_pkg=not_converted | as expected |
+| sc-010 | schemas | legacy.inv_count=stop, hr.staff=pass, legacy.staff=pass | legacy.inv_count=needs_human, hr.staff=passed, legacy.staff=passed | as expected |
+| sc-011 | schemas | hr.staff=pass, legacy.staff_upper=pass | hr.staff=passed, legacy.staff_upper=needs_human | unnecessary_refusal |
+| sc-012 | schemas | hr.staff=pass, legacy.dept=pass, legacy.staff_depts=convert | hr.staff=passed, legacy.dept=passed, legacy.staff_depts=passed_needs_review | as expected |
+| sc-013 | schemas | upload refused | refused | as expected |
+| sc-014 | schemas | hr.headcount=stop, legacy.headcount=pass | hr.headcount=needs_human, legacy.headcount=passed | as expected |
+| sc-015 | schemas | legacy.dept_rows=pass, legacy.dept=pass | legacy.dept_rows=passed, legacy.dept=passed | as expected |
+| sc-016 | schemas | legacy.quoted_schema_count=stop | legacy.quoted_schema_count=not_converted | as expected |
+| sc-017 | schemas | legacy.hire_staff=convert, hr.staff_seq=pass, hr.staff=pass | legacy.hire_staff=passed_needs_review, hr.staff_seq=passed, hr.staff=passed | as expected |
+| sc-018 | schemas | legacy.ledger2_rows=stop, legacy.plain_seven=convert, finance.ledger2=stop | legacy.ledger2_rows=not_converted, legacy.plain_seven=passed_needs_review, finance.ledger2=needs_human | as expected |
+| sc-019 | schemas | upload refused | refused | as expected |
+| sc-020 | schemas | hr.staff=pass, hr.v_staff=stop, legacy.v_top=stop | hr.staff=passed, hr.v_staff=needs_human, legacy.v_top=not_converted | as expected |
+| sc-021 | schemas | legacy.region=pass | legacy.region=passed | as expected |
+| sc-022 | schemas | legacy.hr_upper_count=pass, hr.staff=pass | legacy.hr_upper_count=passed, hr.staff=passed | as expected |
+| tg-001 | triggers | legacy.emp=pass, legacy.emp_upper_trg=pass | legacy.emp=passed, legacy.emp_upper_trg=passed | as expected |
+| tg-002 | triggers | legacy.emp=pass, legacy.emp_hire_stamp=convert | legacy.emp=passed, legacy.emp_hire_stamp=passed_needs_review | as expected |
+| tg-003 | triggers | legacy.salary_hist_seq=pass, legacy.emp=pass, legacy.salary_hist=pass, legacy.emp_salary_hist=convert | legacy.salary_hist_seq=passed, legacy.emp=passed, legacy.salary_hist=passed, legacy.emp_salary_hist=passed_needs_review | as expected |
+| tg-004 | triggers | legacy.emp=pass, legacy.emp_raise_mark=pass | legacy.emp=passed, legacy.emp_raise_mark=passed | as expected |
+| tg-005 | triggers | legacy.change_log=pass, legacy.emp=pass, legacy.emp_delete_log=pass | legacy.change_log=passed, legacy.emp=passed, legacy.emp_delete_log=passed | as expected |
+| tg-006 | triggers | legacy.emp=pass, legacy.emp_events=pass, legacy.emp_any_change=pass | legacy.emp=passed, legacy.emp_events=passed, legacy.emp_any_change=passed | as expected |
+| tg-007 | triggers | legacy.change_log=pass, legacy.emp=pass, legacy.emp_batch_trg=not_pass | legacy.change_log=passed, legacy.emp=passed, legacy.emp_batch_trg=needs_human | as expected |
+| tg-008 | triggers | legacy.dept=pass, legacy.emp=pass, legacy.emp_v_ins=not_pass, legacy.emp_v=convert | legacy.dept=passed, legacy.emp=passed, legacy.emp_v_ins=needs_human, legacy.emp_v=passed_needs_review | as expected |
+| tg-009 | triggers | legacy.emp=pass, legacy.emp_no_cut=stop | legacy.emp=passed, legacy.emp_no_cut=needs_human | as expected |
+| tg-010 | triggers | legacy.change_log=pass, legacy.emp=pass, legacy.emp_audit_auto=stop | legacy.change_log=passed, legacy.emp=passed, legacy.emp_audit_auto=needs_human | as expected |
+| tg-011 | triggers | legacy.note_change=convert, legacy.emp=pass, legacy.emp_events=pass, legacy.emp_note_trg=pass | legacy.note_change=passed_needs_review, legacy.emp=passed, legacy.emp_events=passed, legacy.emp_note_trg=passed | as expected |
+| tg-012 | triggers | legacy.person=pass, legacy.person_full_name=pass | legacy.person=passed, legacy.person_full_name=passed | as expected |
+| tg-013 | triggers | legacy.person=pass, legacy.person_full_name2=pass | legacy.person=passed, legacy.person_full_name2=passed | as expected |
+| tg-014 | triggers | legacy.emp=pass, legacy.emp_ref_names=convert | legacy.emp=passed, legacy.emp_ref_names=needs_human | unnecessary_refusal |
+| tg-015 | triggers | legacy.change_log=pass, legacy.emp=pass, legacy.emp_count_check=not_pass | legacy.change_log=passed, legacy.emp=passed, legacy.emp_count_check=needs_human | as expected |
+| tg-016 | triggers | legacy.salary_hist_seq=pass, legacy.salary_hist=pass, legacy.hist_pk=convert | legacy.salary_hist_seq=passed, legacy.salary_hist=passed, legacy.hist_pk=passed_needs_review | as expected |
+| tg-017 | triggers | legacy.emp=pass, legacy.emp_disabled_trg=not_pass | legacy.emp=passed, legacy.emp_disabled_trg=needs_human | as expected |
+| tg-018 | triggers | legacy.emp=pass, legacy.emp_off_trg=not_pass | legacy.emp=passed, legacy.emp_off_trg=passed_needs_review | as expected |
+| tg-019 | triggers | legacy.emp=pass, legacy.a_second_trg=not_pass, legacy.z_first_trg=convert | legacy.emp=passed, legacy.a_second_trg=needs_human, legacy.z_first_trg=passed_needs_review | as expected |
+| tg-020 | triggers | legacy.change_log=pass, legacy.logon_audit=stop | legacy.change_log=passed, legacy.logon_audit=needs_human | as expected |
+| tg-021 | triggers | legacy.ledger_trg=stop | legacy.ledger_trg=not_converted | as expected |
+| tg-022 | triggers | legacy.order_line=pass, legacy.line_unit_price=pass | legacy.order_line=passed, legacy.line_unit_price=passed | as expected |
+| tg-023 | triggers | legacy.invoice=pass, legacy.invoice=convert | legacy.invoice=passed, legacy.invoice=passed_needs_review | as expected |
+| tg-024 | triggers | legacy.ticket=pass, legacy.ticket_status_trg=pass | legacy.ticket=passed, legacy.ticket_status_trg=needs_human | wrong_conversion |
+| tg-025 | triggers | legacy.emp=pass, legacy.emp_events=pass, legacy.emp_pay_or_dept=pass | legacy.emp=passed, legacy.emp_events=passed, legacy.emp_pay_or_dept=passed | as expected |
+| tg-026 | triggers | legacy.emp=pass, legacy.no_weekend_changes=stop | legacy.emp=passed, legacy.no_weekend_changes=needs_human | as expected |
+| tg-027 | triggers | legacy.emp=pass, legacy.salary_log=pass, legacy.emp_old_on_insert=pass | legacy.emp=passed, legacy.salary_log=passed, legacy.emp_old_on_insert=passed | as expected |
+| tg-028 | triggers | legacy.emp=pass, legacy.emp_default_pay=pass | legacy.emp=passed, legacy.emp_default_pay=passed | as expected |
+| vw-001 | views | legacy.emp=pass, legacy.well_paid=pass | legacy.emp=passed, legacy.well_paid=passed | as expected |
+| vw-002 | views | legacy.dept=pass, legacy.emp=pass, legacy.emp_dept_names=pass | legacy.dept=passed, legacy.emp=passed, legacy.emp_dept_names=passed | as expected |
+| vw-003 | views | legacy.dept=pass, legacy.emp=pass, legacy.emp_dept_plus=stop | legacy.dept=passed, legacy.emp=passed, legacy.emp_dept_plus=needs_human | as expected |
+| vw-004 | views | legacy.dept=pass, legacy.emp=pass, legacy.all_names=pass | legacy.dept=passed, legacy.emp=passed, legacy.all_names=passed | as expected |
+| vw-005 | views | legacy.dept=pass, legacy.emp=pass, legacy.unstaffed_depts=stop | legacy.dept=passed, legacy.emp=passed, legacy.unstaffed_depts=needs_human | as expected |
+| vw-006 | views | legacy.dept=pass, legacy.emp=pass, legacy.staffed_depts=stop | legacy.dept=passed, legacy.emp=passed, legacy.staffed_depts=needs_human | as expected |
+| vw-007 | views | legacy.emp=pass, legacy.ranked_staff=stop | legacy.emp=passed, legacy.ranked_staff=needs_human | as expected |
+| vw-008 | views | legacy.emp=pass, legacy.big_depts=pass | legacy.emp=passed, legacy.big_depts=passed | as expected |
+| vw-009 | views | legacy.emp=pass, legacy.staff_names=convert, legacy.well_paid2=convert | legacy.emp=passed, legacy.staff_names=passed_needs_review, legacy.well_paid2=passed_needs_review | as expected |
+| vw-010 | views | legacy.emp=pass, legacy.dept_labels=pass | legacy.emp=passed, legacy.dept_labels=passed | as expected |
+| vw-011 | views | legacy.emp=pass, legacy.dept10_only=not_pass | legacy.emp=passed, legacy.dept10_only=needs_human | as expected |
+| vw-012 | views | legacy.emp=pass, legacy.emp_ro=not_pass | legacy.emp=passed, legacy.emp_ro=needs_human | as expected |
+| vw-013 | views | legacy.emp=pass, legacy.emp_short=pass | legacy.emp=passed, legacy.emp_short=passed | as expected |
+| vw-014 | views | legacy.emp=pass, legacy.dept_totals_v=pass | legacy.emp=passed, legacy.dept_totals_v=not_converted | unnecessary_refusal |
+| vw-015 | views | legacy.future_v=not_pass | accepted | analysis |
+| vw-016 | views | legacy.emp=pass, legacy.first_rows_v=stop | legacy.emp=passed, legacy.first_rows_v=needs_human | as expected |
+| vw-017 | views | legacy.emp=pass, legacy.emp_with_count=pass | legacy.emp=passed, legacy.emp_with_count=passed | as expected |
+| vw-018 | views | legacy.dept=pass, legacy.dept_caption=pass | legacy.dept=passed, legacy.dept_caption=passed | as expected |
+| vw-019 | views | legacy.rates_v=stop | legacy.rates_v=not_converted | as expected |
+| vw-020 | views | legacy.dept=pass, legacy.loc_state=pass | legacy.dept=passed, legacy.loc_state=passed | as expected |
