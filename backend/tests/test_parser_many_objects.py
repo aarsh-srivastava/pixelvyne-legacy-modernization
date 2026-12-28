@@ -1,11 +1,11 @@
-"""Many small objects: dependency extraction stays linear (perf/parser-many-tables, 28 Dec).
+"""Many small objects: dependency extraction does not compile a pattern per name (28 Dec).
 
 About 1,500 small tables took over a minute to analyse while 400 took under a second.
 extract_dependencies searched each object's text once per uploaded name, building a new pattern
 for every name. Python's re module keeps only 512 compiled patterns, so past about 512 names every
-search compiled its pattern again: 600 tables compiled 373,812 patterns (27 now), 800 tables took
-29 s (0.7 s now). The guard counts compilations, not seconds, so a slow or busy machine cannot
-make it fail and a fast one cannot hide the problem.
+search compiled its pattern again: about 374,000 compilations for 600 tables, under 100 now. The
+guard counts compilations, not seconds, so a slow or busy machine cannot make it fail and a fast one
+cannot hide the problem.
 """
 
 from __future__ import annotations
@@ -51,8 +51,8 @@ def _compilations(call) -> tuple[object, int]:
 
 
 def test_parsing_many_tables_compiles_a_bounded_number_of_patterns():
-    """600 tables, more names than the re cache holds. 233623f compiled 373,812 patterns here (about
-    one per object and name); now the count does not grow with the number of tables."""
+    """600 tables, more names than the re cache holds. 233623f compiled about 374,000 patterns
+    here (one per object and name); now the count does not grow with the number of tables."""
     parsed, compiled = _compilations(lambda: parse_sources_detailed(_tables(600)))
     _, compiled_small = _compilations(lambda: parse_sources_detailed(_tables(50)))
 

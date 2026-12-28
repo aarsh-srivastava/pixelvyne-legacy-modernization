@@ -10,10 +10,13 @@ The inputs are generated from the size alone, so every run (and every checkout) 
 
     tables      N small tables, each with a primary key, a unique key and foreign keys to two earlier ones
     views       N/2 tables and N/2 views, each joining two of them
-    functions   N/2 tables and N/2 functions, each counting rows of one and calling the one before
+    functions   N/2 tables and N/2 functions, each counting rows of one and calling an earlier one
     packages    N/2 tables and N/2 packages (spec and body), each inserting into one
     triggers    N/2 tables and N/2 triggers, each writing an audit row into another table
     mixed       N objects: tables, a sequence, views, functions, packages and triggers together
+
+No input has a long dependency chain: the dependency analyser recurses along one, and about 1,000
+links reach Python's recursion limit.
 
 --layout one puts every statement in one file, many puts each in its own file. Steps timed, the ones
 pipeline.analyse runs in order (parse, dependencies, references, routes, readiness), then the two DDL
@@ -41,7 +44,7 @@ STEPS = ("parse", "dependencies", "references", "routes", "readiness", "plan_sch
 def _table(i: int) -> str:
     keys = f",\n  parent_id NUMBER(10) REFERENCES t_{i // 2:05d}(id)" if i else ""
     if i > 1:
-        keys += f",\n  prev_id NUMBER(10),\n  CONSTRAINT fk_{i:05d}_prev FOREIGN KEY (prev_id) REFERENCES t_{i - 1:05d}(id)"
+        keys += f",\n  other_id NUMBER(10),\n  CONSTRAINT fk_{i:05d}_other FOREIGN KEY (other_id) REFERENCES t_{i // 3:05d}(id)"
     return (f"CREATE TABLE t_{i:05d} (\n  id NUMBER(10) PRIMARY KEY,\n  name VARCHAR2(50) NOT NULL,\n"
             f"  code VARCHAR2(10) UNIQUE,\n  amount NUMBER(12,2) DEFAULT 0{keys}\n);\n")
 
@@ -53,7 +56,7 @@ def _view(i: int, tables: int) -> str:
 
 
 def _function(i: int, tables: int) -> str:
-    call = f" + f_{i - 1:05d}(p_id)" if i else ""
+    call = f" + f_{i // 2:05d}(p_id)" if i else ""
     return (f"CREATE OR REPLACE FUNCTION f_{i:05d}(p_id IN NUMBER) RETURN NUMBER IS\n  v_count NUMBER;\nBEGIN\n"
             f"  SELECT COUNT(*) INTO v_count FROM t_{i % tables:05d} WHERE id = p_id;\n"
             f"  RETURN v_count{call};\nEND;\n/\n")
