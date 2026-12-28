@@ -182,9 +182,10 @@ detail:
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
-  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including a comment with no
-  space around it such as `FOR/*c*/v_sql` or `EXECUTE/*c*/IMMEDIATE`; not an explicit cursor declared in the
-  routine), or a call into a package with one of
+  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including one comment with
+  no space around it, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE` or `BEGIN/*c*/OPEN`; two comments inside
+  one word, such as `OPEN/*c*/rc/*c*/FOR/*c*/v_sql`, are not recognised. An explicit cursor whose name ends in
+  `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
   qualified by another owner is **not** recognised (`CTXSYS.CTX_QUERY`, `XDB.DBMS_XMLSCHEMA`,
@@ -198,7 +199,8 @@ detail:
   `PORT_STRING`, `CURRENT_INSTANCE`) and of `DBMS_ASSERT` (`NOOP`, `ENQUOTE_NAME`, `ENQUOTE_LITERAL`,
   `SIMPLE_SQL_NAME`, `QUALIFIED_SQL_NAME`). Any other package or member, such as
   `DBMS_UTILITY.EXEC_DDL_STATEMENT` or `ANALYZE_SCHEMA`, counts until it is examined. A static
-  `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks) does not count.
+  `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks, also for a cursor named like
+  `rc_for`) does not count.
 * a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or
   bare (`'Emp'`) for human fixes, because code inside or outside the upload could run it
   (`util_pkg.exec_sql('DELETE FROM "Emp"')`). The one exception is a string passed straight to a message

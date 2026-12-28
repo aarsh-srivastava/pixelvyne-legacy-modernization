@@ -1287,7 +1287,10 @@ def test_sql_text_counts_when_a_comment_or_quote_leaves_no_space(statement):
     ("OPEN rc FOR/*c*/SELECT id FROM plain; CLOSE rc", "rc SYS_REFCURSOR;"),
     ("OPEN rc FOR(/*c*/SELECT id FROM plain); CLOSE rc", "rc SYS_REFCURSOR;"),
     ("OPEN c_forecast; CLOSE c_forecast", "CURSOR c_forecast IS SELECT id FROM plain;"),
-    ("OPEN c_for(1); CLOSE c_for", "CURSOR c_for(p NUMBER) IS SELECT id FROM plain WHERE id = p;"),
+    ("OPEN rc_for FOR SELECT id FROM plain; CLOSE rc_for", "rc_for SYS_REFCURSOR;"),
+    ("OPEN cur_for FOR\n  SELECT id FROM plain; CLOSE cur_for", "cur_for SYS_REFCURSOR;"),
+    ("IF c%ISOPEN THEN CLOSE c; END IF", "CURSOR c IS SELECT id FROM plain;"),
+    ("BEGIN/*c*/DBMS_OUTPUT.PUT_LINE('done'); END", "v NUMBER;"),
     ("OPEN c FOR SELECT id FROM plain FOR UPDATE; CLOSE c", "c SYS_REFCURSOR;"),
     ("opened_for := 1", "opened_for NUMBER;"),
 ])
@@ -1295,3 +1298,35 @@ def test_a_static_or_explicit_cursor_never_counts_however_comments_fall(statemen
     from app.orchestration.human_fix import _quoted_reach
 
     assert "function:legacy.f_x" not in _quoted_reach(_with_routine(statement, declare=declare))
+
+
+@pytest.mark.parametrize("statement, declare", [
+    ("DECLARE CURSOR c1 IS SELECT id FROM plain; BEGIN OPEN c1; CLOSE c1; END; "
+     "DECLARE c1 SYS_REFCURSOR; BEGIN OPEN c1 FOR v_sql; CLOSE c1; END", "v_sql VARCHAR2(400);"),   # name reused
+    ("IF v_sql IS NOT NULL THEN/*c*/EXECUTE IMMEDIATE v_sql; END IF", "v_sql VARCHAR2(400);"),
+    ("BEGIN/*c*/EXECUTE IMMEDIATE v_sql; END", "v_sql VARCHAR2(400);"),
+    ("FOR i IN 1..2 LOOP/*c*/EXECUTE IMMEDIATE v_sql; END LOOP", "v_sql VARCHAR2(400);"),
+    ("IF v_sql IS NOT NULL THEN/*c*/OPEN rc FOR v_sql; CLOSE rc; END IF", "rc SYS_REFCURSOR; v_sql VARCHAR2(400);"),
+    ("BEGIN/*c*/OPEN rc FOR v_sql; CLOSE rc; END", "rc SYS_REFCURSOR; v_sql VARCHAR2(400);"),
+    ("BEGIN/*c*/DBMS_SQL.CLOSE_CURSOR(v); END", "v NUMBER;"),
+])
+def test_sql_text_counts_with_a_reused_cursor_name_or_a_comment_glued_to_a_keyword(statement, declare):
+    # 28 Dec, recheck of e095338: these fixes were verified against public.emp
+    from app.orchestration.human_fix import _quoted_reach
+
+    assert _quoted_reach(_with_routine(statement, declare=declare))["function:legacy.f_x"].startswith(
+        "has dynamic SQL (")
+
+
+def test_the_cursor_check_stays_linear_on_one_huge_statement():
+    # 28 Dec, recheck of e095338: one 1 MB statement full of "for" took 23.6 s
+    import time
+
+    from app.migration.features import runs_sql_text
+
+    big = "BEGIN OPEN rc FOR SELECT " + ", ".join(["format_code"] * 70_000) + " FROM t; v := v_for; END;"
+    many = "BEGIN " + "OPEN c_forecast; " * 40_000 + "END;"
+    started = time.perf_counter()
+    assert runs_sql_text(big) is None                                   # static: nothing to count
+    assert runs_sql_text(many) is None
+    assert time.perf_counter() - started < 3

@@ -694,39 +694,45 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
 
 #: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
 #: cursor FOR a string or a variable (_opens_for_text). The parser deletes a one-line block comment without
-#: leaving a space (remove_comments), so "EXECUTE/*c*/IMMEDIATE" reaches us as "EXECUTEIMMEDIATE" and
-#: "FOR/*c*/v_sql" as "FORv_sql": both are matched without the space (28 Dec).
-_DYNAMIC_SQL = re.compile(r"(?<![\w$#])EXECUTE\s*IMMEDIATE", re.I)
+#: leaving a space (remove_comments), so "EXECUTE/*c*/IMMEDIATE" reaches us as "EXECUTEIMMEDIATE",
+#: "BEGIN/*c*/OPEN" as "BEGINOPEN" and "FOR/*c*/v_sql" as "FORv_sql": all are matched (28 Dec).
+_DYNAMIC_SQL = re.compile(r"EXECUTE\s*IMMEDIATE", re.I)
 
+#: Where a statement can start: after a non-word character, or glued to a keyword a removed comment left
+#: in front of it (BEGIN/*c*/OPEN, THEN/*c*/DBMS_SQL.PARSE, RETURN/*c*/DBMS_XMLGEN.GETXML).
+_STATEMENT_START = (r"(?:(?<![\w$#])|(?<=BEGIN)|(?<=THEN)|(?<=ELSE)|(?<=LOOP)|(?<=RETURN)|(?<=WHEN)|(?<=AND)"
+                    r"|(?<=OR)|(?<=NOT)|(?<=IF))")
 _NAME = r'(?:[\w$#]+|"(?:[^"]|"")+")'
 _CURSOR_REF = re.compile(rf"\s*{_NAME}(?:\s*\.\s*{_NAME})*\s*", re.I)
-_OPEN = re.compile(r"(?<![\w$#])OPEN(?=[\s\w$#\"])(\s*+)([^;]*)", re.I)
+_OPEN = re.compile(rf"{_STATEMENT_START}OPEN(?=[\s\w$#\"])(\s*+)([^;]{{0,600}})", re.I)
 _STATIC_QUERY = re.compile(r"\s*+(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#])", re.I)
 _NOT_AN_EXPRESSION = re.compile(r"\s*(?::=|=>|=|\.|,|;|$)")
+_FOR = re.compile(r"FOR", re.I)
+_LOOKAHEAD = 400            # a cursor reference is short: FOR is looked for only this far after OPEN
 
 
 def _opens_for_text(masked: str) -> bool:
     """Whether ``masked`` has OPEN cursor FOR something other than a static SELECT / WITH: a string, a
     variable or an expression, with any spacing (FOR v_sql, FOR(v_sql), FOR'...', FOR"V", across line
-    breaks and comments, also where a removed comment glued FOR to its neighbours: "FORv_sql",
-    "rcFOR v_sql", "OPENrc FOR"). A FOR inside one word (OPEN c_forecast), the name of a cursor declared
-    in the routine (CURSOR c_for IS ...; OPEN c_for(1)), an assignment (x_for := 1) and a word that starts
-    with OPEN and holds FOR (opened_for NUMBER) do not count: each would need two removed comments."""
-    declared = {m.group(1).upper() for m in re.finditer(r"\bCURSOR\s+([\w$#]+)", masked, re.I)}
+    breaks and comments, also where a removed comment glued words: "FORv_sql", "rcFOR v_sql",
+    "OPENrc FOR", "BEGINOPEN rc FOR"). A FOR standing on its own decides; only without one is a FOR glued
+    to a neighbour tried. A FOR inside one word (OPEN c_forecast) and a word that starts with OPEN and holds
+    FOR (opened_for) do not count; each would need two removed comments. Linear: each OPEN looks only
+    _LOOKAHEAD characters ahead (28 Dec)."""
     for opening in _OPEN.finditer(masked):
         open_glued, rest = not opening.group(1), opening.group(2)
-        first = re.match(r"[\w$#]+", rest)
-        if first and first.group(0).upper() in declared:
-            continue                                   # an explicit cursor declared here: static
-        for word in re.finditer(r"FOR", rest, re.I):
-            before, after = rest[:word.start()], rest[word.end():]
-            glued_before = word.start() > 0 and re.match(r"[\w$#]", rest[word.start() - 1])
-            glued_after = re.match(r"[\w$#]", after)
-            if glued_before and (glued_after or (open_glued and not re.search(r"[\s.\"]", before))):
+        standalone, glued = [], []
+        for word in _FOR.finditer(rest, 0, _LOOKAHEAD):
+            i, j = word.start(), word.end()
+            before_glued = i > 0 and (rest[i - 1].isalnum() or rest[i - 1] in "_$#")
+            after_glued = j < len(rest) and (rest[j].isalnum() or rest[j] in "_$#")
+            (glued if before_glued or after_glued else standalone).append((i, j, before_glued, after_glued))
+        for i, j, before_glued, after_glued in standalone or glued:
+            if before_glued and (after_glued or (open_glued and not re.search(r"[\s.\"]", rest[:i]))):
                 continue                               # a FOR inside one word (c_forecast, opened_for)
-            if not before.strip() or not _CURSOR_REF.fullmatch(before):
+            if not rest[:i].strip() or not _CURSOR_REF.fullmatch(rest, 0, i):
                 continue
-            if _STATIC_QUERY.match(after) or _NOT_AN_EXPRESSION.match(after):
+            if _STATIC_QUERY.match(rest, j) or _NOT_AN_EXPRESSION.match(rest, j):
                 continue
             return True
     return False
@@ -738,7 +744,8 @@ def _opens_for_text(masked: str) -> bool:
 #: OWA_UTIL.CELLSPRINT, DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted
 #: case-sensitive names every such call counts as able to run SQL text, except what SQL_SAFE_PACKAGES lists.
 _SQL_TEXT_PACKAGE = re.compile(
-    r"(?<![\w$#.\"])(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL|OWA|CTX|HTMLDB|WWV)_[A-Za-z0-9_$#]*)\"?\s*\.\s*"
+    r"(?:(?<![\w$#.\"])|(?<=BEGIN)|(?<=THEN)|(?<=ELSE)|(?<=LOOP)|(?<=RETURN)|(?<=WHEN)|(?<=AND)|(?<=OR)|(?<=NOT)"
+    r"|(?<=IF))(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL|OWA|CTX|HTMLDB|WWV)_[A-Za-z0-9_$#]*)\"?\s*\.\s*"
     r"\"?([A-Za-z_][\w$#]*)?", re.I)
 
 #: Oracle packages examined and found unable to run SQL text (24 Dec). None = every member; a set = only
