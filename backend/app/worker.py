@@ -9,11 +9,15 @@ from celery.signals import setup_logging as celery_setup_logging
 
 from app.config import settings
 from app.observability import setup_logging
+from app.upload_schema import upload_schema, warn_about_placeholder
+
+upload_schema(settings)             # an ORACLE_USER no run could use stops the worker here
 
 
 @celery_setup_logging.connect
 def _logging(**_kwargs) -> None:   # the worker logs like the API: redacted, JSON outside development
     setup_logging()
+    warn_about_placeholder(settings)
 
 celery_app = Celery(
     "pixelvyne",

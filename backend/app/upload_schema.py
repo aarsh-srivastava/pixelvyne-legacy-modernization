@@ -4,13 +4,13 @@ Live runs connect to Oracle as ORACLE_USER, so there it must be a real Oracle us
 engine never connects (it replays the sample's recorded answers), and deploy/env.prod.example gives
 it a placeholder, ORACLE_USER=not-used. Only there, and only for exactly that value, does it mean the
 sample's schema, "legacy". Anything else that is no Oracle identifier is refused everywhere, an empty
-value included: a mistyped setting must not silently choose a schema.
+value included: a mistyped setting must not silently choose a schema. The API and the worker check it
+when they start, so neither accepts a run that the parser would refuse.
 """
 
 from __future__ import annotations
 
 import logging
-from functools import lru_cache
 from typing import Any
 
 from app.contracts.object_ids import FALLBACK_SCHEMA, normalize_identifier
@@ -34,16 +34,20 @@ def require_oracle_user_name(value: str) -> str:
         raise ValueError(NOT_AN_ORACLE_USER) from None
 
 
-def upload_schema(settings: Any) -> str:
-    """The schema ORACLE_USER names. The placeholder counts only when the settings select the demo engine."""
+def uses_placeholder(settings: Any) -> bool:
+    """Whether ORACLE_USER is the placeholder where it counts: the settings select the demo engine."""
     demo = settings.PV_ENV == "development" and settings.PV_ENGINE != "live"     # as live_engine.engine_name
-    return _upload_schema(settings.ORACLE_USER, demo)
+    return demo and settings.ORACLE_USER == PLACEHOLDER
 
 
-@lru_cache      # the parser and the golden tests both ask: one log line
-def _upload_schema(oracle_user: str, demo: bool) -> str:
-    if not (demo and oracle_user == PLACEHOLDER):
-        return require_oracle_user_name(oracle_user)
-    log.warning("ORACLE_USER is a placeholder, not an Oracle user name. The demo engine does not use Oracle: "
-                "unqualified names belong to the sample's schema, %s.", FALLBACK_SCHEMA)
-    return FALLBACK_SCHEMA
+def upload_schema(settings: Any) -> str:
+    """The schema ORACLE_USER names, or ValueError. Never logs: the parser calls this while it is
+    imported, and the log formatter's masking may be what is importing it."""
+    return FALLBACK_SCHEMA if uses_placeholder(settings) else require_oracle_user_name(settings.ORACLE_USER)
+
+
+def warn_about_placeholder(settings: Any) -> None:
+    """One log line when the API or the worker starts, once logging is set up."""
+    if uses_placeholder(settings):
+        log.warning("ORACLE_USER is a placeholder, not an Oracle user name. The demo engine does not use Oracle: "
+                    "unqualified names belong to the sample's schema, %s.", FALLBACK_SCHEMA)

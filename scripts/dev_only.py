@@ -66,13 +66,16 @@ def require_non_production(script: str) -> None:
 
 
 def require_oracle_user(script: str) -> None:
-    """Stop with exit code 2, before any Oracle connection, unless ORACLE_USER in the shell (or the
-    scripts' default, the sample's user) is a name Oracle could have. The demo engine accepts a
-    placeholder in development; these scripts connect, so they never do."""
+    """Stop with exit code 2, before any Oracle connection, unless ORACLE_USER is a name Oracle could
+    have: the one the scripts connect with (the shell's, or their default, the sample's user) and the
+    one the parser uses (also from .env). The demo engine accepts a placeholder in development; these
+    scripts connect, so they never do."""
+    from app.config import settings
     from app.upload_schema import require_oracle_user_name
 
     try:
-        require_oracle_user_name(os.getenv("ORACLE_USER", "legacy"))
+        for name in (os.getenv("ORACLE_USER", "legacy"), settings.ORACLE_USER):
+            require_oracle_user_name(name)
     except ValueError as exc:
         print(f"{script}: {exc}. Nothing was run on Oracle.")
         raise SystemExit(2) from None

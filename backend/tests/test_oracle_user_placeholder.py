@@ -7,6 +7,7 @@ is refused everywhere, so a mistyped setting never silently chooses a schema.
 """
 
 import importlib.util
+import json
 import os
 import subprocess
 import sys
@@ -15,7 +16,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from app.upload_schema import _upload_schema, upload_schema
+from app.upload_schema import upload_schema
 
 ROOT = Path(__file__).resolve().parents[2]
 BACKEND = ROOT / "backend"
@@ -56,16 +57,49 @@ def test_the_api_and_the_engine_start_with_the_hosted_example(tmp_path):
                  "print(DEFAULT_SCHEMA, g.SAMPLE_SCHEMA, f.object_id)", tmp_path)
     assert done.returncode == 0, done.stderr
     assert done.stdout.split() == ["legacy", "legacy", "function:legacy.f"]
-    assert "ORACLE_USER" in done.stderr and "not-used" not in done.stderr     # says so; names, never values
+    assert "Logging error" not in done.stderr and "not-used" not in done.stderr
 
 
 @pytest.mark.parametrize("engine", [None, "demo"])
-def test_the_demo_reads_the_exact_placeholder_as_the_samples_schema(engine, monkeypatch):
-    said = []                     # not caplog: Alembic's logging setup in other tests disables loggers
-    monkeypatch.setattr("app.upload_schema.log", SimpleNamespace(warning=lambda text, *args: said.append(text % args)))
-    _upload_schema.cache_clear()                                               # it warns once per process
+def test_the_demo_reads_the_exact_placeholder_as_the_samples_schema(engine):
     assert upload_schema(settings(PLACEHOLDER, engine=engine)) == "legacy"
-    assert len(said) == 1 and "ORACLE_USER is a placeholder" in said[0] and PLACEHOLDER not in said[0]
+
+
+START_API = "import app.main\n"
+START_WORKER = ("from celery.signals import setup_logging\nimport app.worker\n"
+                "setup_logging.send(sender=None)\n")                  # what `celery worker` does before it logs
+USE_IT = "import app.orchestration.demo_engine, app.validation.golden_tests\n"      # what the first run imports
+
+
+@pytest.mark.parametrize("start", [START_API, START_WORKER], ids=["api", "worker"])
+@pytest.mark.parametrize("log_format", ["json", "text"])
+def test_a_process_warns_about_the_placeholder_once_in_a_clean_line(start, log_format, tmp_path):
+    """Before: the warning came from the parser's import, which the log formatter's masking had started,
+    so stderr held a "Logging error" traceback instead."""
+    done = fresh(start + USE_IT, tmp_path, LOG_FORMAT=log_format)
+    assert done.returncode == 0, done.stderr
+    (line,) = done.stderr.splitlines()
+    if log_format == "json":
+        assert json.loads(line)["level"] == "WARNING"
+        line = json.loads(line)["message"]
+    assert "ORACLE_USER is a placeholder" in line and PLACEHOLDER not in line
+
+
+@pytest.mark.parametrize("start", [START_API, START_WORKER], ids=["api", "worker"])
+def test_a_process_with_a_valid_name_starts_without_a_warning(start, tmp_path):
+    done = fresh(start + USE_IT, tmp_path, ORACLE_USER="hr")
+    assert done.returncode == 0 and done.stderr == "", done.stderr
+
+
+@pytest.mark.parametrize("module", ["app.main", "app.worker"])
+@pytest.mark.parametrize("changes", [{"ORACLE_USER": "not-usedd"}, {"ORACLE_USER": ""},
+                                     {"PV_ENGINE": "live"}, {"PV_ENV": "production"}],
+                         ids=["mistyped", "empty", "live", "production"])
+def test_the_api_and_the_worker_do_not_start_with_a_refused_name(module, changes, tmp_path):
+    """Before: the API accepted a run, the worker crashed on it and the run stayed queued."""
+    done = fresh(f"import {module}\nprint('started')", tmp_path, **changes)
+    assert done.returncode != 0 and "started" not in done.stdout
+    assert "ORACLE_USER is not a supported Oracle user name" in done.stderr.splitlines()[-1]
 
 
 @pytest.mark.parametrize("engine", [None, "demo"])
@@ -147,9 +181,14 @@ def test_live_mode_still_needs_its_oracle_credentials():
     ("run_edge_cases.py", ["--record"]),
     ("record_generic.py", ["-o", "generic.json"]),
 ])
-def test_the_live_scripts_refuse_the_placeholder_before_connecting(name, args, tmp_path):
-    """They reach Oracle in development too. 127.0.0.1:1 answers nothing, and the refusal comes first."""
-    code = (f"import runpy, sys\nsys.argv = {[name, *args]!r}\nsys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
+@pytest.mark.parametrize("source", ["shell", ".env"])
+def test_the_live_scripts_refuse_the_placeholder_before_connecting(name, args, source, tmp_path):
+    """They reach Oracle in development too. 127.0.0.1:1 answers nothing, and the refusal comes first.
+    With the placeholder only in .env they would connect as their default user, not the one configured."""
+    if source == ".env":
+        (tmp_path / ".env").write_text("ORACLE_USER=not-used\n", encoding="utf-8")
+    unset = "import os; del os.environ['ORACLE_USER']\n" if source == ".env" else ""
+    code = (f"{unset}import runpy, sys\nsys.argv = {[name, *args]!r}\nsys.path.insert(0, {str(ROOT / 'scripts')!r})\n"
             f"runpy.run_path({str(ROOT / 'scripts' / name)!r}, run_name='__main__')")
     done = fresh(code, tmp_path, PV_ORACLE_NON_PRODUCTION="true", ORACLE_DSN="127.0.0.1:1/x",
                  TARGET_DEPLOYER_URL="postgresql://d:d@127.0.0.1:1/x", TARGET_RUNNER_URL="postgresql://r:r@127.0.0.1:1/x")

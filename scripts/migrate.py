@@ -252,6 +252,7 @@ def main(argv: list[str] | None = None) -> int:
         options = MigrationOptions(objects=args.objects, gemini=args.gemini,
                                    gemini_request_budget=args.gemini_budget if args.gemini else 0,
                                    with_edge_cases=args.with_edge_cases)
+        require_oracle_user_name(settings.ORACLE_USER)      # the parser's, which may come from .env
         env = environment(args.gemini)
     except ValueError as exc:   # bad options (e.g. a budget with Gemini off), before anything runs
         print(f"{exc}\nNothing was run.")
