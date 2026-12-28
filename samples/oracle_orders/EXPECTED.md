@@ -5,16 +5,22 @@ this file is the "functional responsibility" input and the golden answer key. Ea
 lists what it must do, golden test cases with the result Oracle should produce, and the
 migration trap it carries.
 
-**Standalone.** Nothing in the pipeline, the tests or the demo reads this folder yet. Wiring it
-in is a separate, approved step.
+**Wired in, as a test only.** `backend/tests/test_orders_sample_demo.py` runs this folder through
+the demo engine; [README.md](README.md) says what every object ends as in PixelVyne today, why, and
+which findings the sample exposes. The demo as it ships (the web app) does not use this sample.
 
-**How the golden values were made.** No Oracle database was available. The values were computed
-from Oracle semantics, then cross-checked by running a hand-written, Oracle-faithful emulation on
-PostgreSQL 16.15. That emulation stores CHAR values padded, turns `''` into NULL, treats DECODE's
-NULL as matching NULL, and applies MERGE's DELETE WHERE to updated rows only. Every number and
-string below came out of that run. **The first real Oracle run is the authority:** if it
-disagrees with this file, trust Oracle and fix the file. Section 10 lists the Oracle-semantics
-claims and how sure each one is.
+**How the golden values were made: by hand, never on Oracle.** No Oracle database was available.
+The values were derived from Oracle semantics and the seed rows. The original commit (9 Dec) also
+reports a cross-check with a hand-written, Oracle-like emulation on PostgreSQL 16.15; that run is not
+in the repository and was not repeated. What was repeated (28 Dec), by the test above, on
+PostgreSQL 16: hand-written PostgreSQL versions of `product_label`, `order_status_label`,
+`sync_inventory_count`, `reserve_order` and `category_tree` match every answer of their 18 cases,
+and PixelVyne's own conversions of the trigger and the three stacked views match their 6 cases.
+That shows the answers are consistent with a faithful PostgreSQL translation. It does not show that
+Oracle returns them. The machine-readable copy is `backend/tests/orders_sample_answers.py`, labelled
+hand-written. **The first real Oracle run is the authority:** if it disagrees with this file,
+trust Oracle and fix both files. Section 10 lists the Oracle-semantics claims and how sure each one
+is.
 
 All cases assume the seed data in `02_seed_data.sql`, freshly loaded, and run inside a
 transaction that is rolled back afterwards.
@@ -32,7 +38,7 @@ transaction that is rolled back afterwards.
 | 5 | `order_lines` | table | 01 | orders, products | **composite PK** (order_id, line_no) |
 | 6 | `inventory` | table | 01 | products | **composite PK** (warehouse_code, product_id) |
 | 7 | `inventory_counts` | table | 01 | | **composite PK**; MERGE source |
-| 8 | `stock_movements` | table | 01 | | `DEFAULT SYSDATE` |
+| 8 | `stock_movements` | table | 01 | | `moved_on` NOT NULL, set to SYSDATE by reserve_order (no `DEFAULT SYSDATE`: finding ORD-F1) |
 | 9 | `movement_seq` | sequence | 01 | | **descending** (INCREMENT BY -1), MAXVALUE, CACHE |
 | 10 | `product_label` | function | 03 | products | **CHAR(n)** padding in `\|\|` and `LENGTH` |
 | 11 | `order_status_label` | function | 03 | orders | **DECODE** with NULL, **NVL2**, `''` |
@@ -90,7 +96,9 @@ order has a promo code. Unknown order → NULL.
 - If the seed data is hand-ported to PostgreSQL with `''` kept, order 5003 has a real empty
   promo code, and **os-03 returns `Awaiting stock (promo )`**. Data copied *from* Oracle already
   holds NULL, so this trap only bites hand-ported seed scripts.
-- Without `STRICT`, os-06 never reaches its handler.
+- Without `STRICT`, os-06 never reaches its handler, but the result is still NULL (`NULL || ''` is
+  NULL in PostgreSQL), so os-06 does not catch a missing `STRICT`. (Corrected 28 Dec: the 9 Dec
+  summary listed os-06 as failing.)
 
 ---
 
@@ -102,14 +110,19 @@ rows, not an error.
 
 | Test | p_customer_id | Rows fetched from the cursor, in order |
 | --- | --- | --- |
-| oc-01 | 301 | (5002, 2026-10-05, NEW), (5001, 2026-10-01, SHIPPED) |
-| oc-02 | 304 | (5005, 2026-10-11, CANCELLED) |
-| oc-03 | 303 | (5004, 2026-10-09, NULL) |
-| oc-04 | 999 | no rows |
+| rc-01 | 301 | (5002, 2026-10-05, NEW), (5001, 2026-10-01, SHIPPED) |
+| rc-02 | 304 | (5005, 2026-10-11, CANCELLED) |
+| rc-03 | 303 | (5004, 2026-10-09, NULL) |
+| rc-04 | 999 | no rows |
 
 **Trap:** PostgreSQL returns a `refcursor`, which the caller must `FETCH` inside the same
 transaction. A test harness that just calls the function and reads a scalar sees only the
 cursor's name. The golden test therefore compares the **fetched rows**.
+
+The test ids were oc-01..oc-04 until 28 Dec; they are rc-01..rc-04 because the payroll sample's
+`org_chart` already uses oc-01. **The PixelVyne harness cannot fetch from a cursor** (it calls a
+function with `SELECT f(...)` and reads one value), so rc-01..rc-03 can never pass, and rc-04
+passes for any function at all (finding ORD-F4).
 
 ---
 
@@ -144,6 +157,11 @@ INSERT`. Oracle evaluates `DELETE WHERE` on the **updated** values, so the Postg
 must test the incoming `counted_qty`, not the old `qty_on_hand`. Dropping both clauses gives
 **6 rows: 206 kept with 0, and 202 inserted with 0** (checked on PostgreSQL 16.15).
 
+**What the test can check (finding ORD-F2).** The answer key states which tables change and which
+rows are inserted, not which rows are updated or deleted. So si-01 catches the extra 202 row, but a
+version that keeps 206 with 0 (only `DELETE WHERE` lost) is judged passed, and si-02 does not check
+the new DEL 202 quantity.
+
 ---
 
 ## 5. `reserve_order` (procedure, explicit cursor + BULK COLLECT)
@@ -160,7 +178,8 @@ A status other than NEW (NULL included) → ORA-20010. Unknown order → ORA-014
 
 **Golden test ro-01:** `reserve_order(5002, p_lines)` → `p_lines = 2`, and:
 - `inventory` BLR 203: 2 → **1**; BLR 204: 5 → **2**; nothing else changes.
-- `stock_movements` +2 rows (`moved_on` = SYSDATE, masked):
+- `stock_movements` +2 rows (`moved_on` = SYSDATE; in the test both `movement_id` and `moved_on` are
+  masked, as the payroll sample masks its sequence ids, so which line got which id is not checked):
 
 | movement_id | warehouse_code | product_id | qty_delta | reason | order_id |
 | --- | --- | --- | --- | --- | --- |
@@ -183,6 +202,7 @@ A status other than NEW (NULL included) → ORA-20010. Unknown order → ORA-014
   equivalent. They become arrays or a set-based UPDATE/INSERT, and line order must be preserved
   for the ids.
 - `RAISE_APPLICATION_ERROR` → `RAISE EXCEPTION` with a SQLSTATE; the message text must match.
+  The answer key cannot check that today: it compares the error's category only (finding ORD-F3).
 - Without `STRICT`, **ro-05 raises ORA-20010-style "not NEW" instead of no-data-found**, because
   the status is NULL.
 
@@ -268,6 +288,8 @@ The seed inserts categories out of alphabetical order, so insert order cannot fa
   collation and on how `/` and spaces compare with letters.
 - `CONNECT_BY_ROOT` (carry the root's name down) and `CONNECT_BY_ISLEAF` (a "has no children"
   check) have no direct equivalent. This goes beyond the first sample's `org_chart`.
+- **What the test checks:** ct-01 compares the rows in `category_id` order, because no column carries
+  the ORDER SIBLINGS BY order. Every value is checked; the order of the view is not.
 - **Order caveat:** Oracle returns the view's ORDER SIBLINGS order for a plain `SELECT *`, but a
   query on a view without its own ORDER BY is not formally guaranteed. Confirm it on the first
   Oracle run.
@@ -282,7 +304,7 @@ The seed inserts categories out of alphabetical order, so insert order cannot fa
 | CHAR(n) | `products.sku` stays `char(10)` with padding: `octet_length(sku) = 10` for every row; CHAR(1)/CHAR(3) keep their lengths |
 | `''` in seed | `orders.promo_code` for 5003 is **NULL** after copying (Oracle stored NULL) |
 | Self-FK | `product_categories.parent_id` FK to itself; rows need parents before children, or deferred/after-load constraints |
-| Defaults | `products.status DEFAULT 'A'`, `inventory.reorder_level DEFAULT 0`, `stock_movements.moved_on DEFAULT SYSDATE` (→ a PostgreSQL date/time default) |
+| Defaults | `products.status DEFAULT 'A'`, `inventory.reorder_level DEFAULT 0`. (`stock_movements.moved_on DEFAULT SYSDATE` was removed on 28 Dec: finding ORD-F1) |
 | Row counts | product_categories 10, products 7, customers 4, orders 5, order_lines 8, inventory 7, inventory_counts 5, stock_movements 2 |
 | `movement_seq` | descending: INCREMENT BY -1, MAXVALUE 900000, MINVALUE 1, NOCYCLE, CACHE 20. With the M3 descending rule (`min(LAST_NUMBER, lowest copied id + increment)` = `min(899998, 899999 − 1)`), the **next value must be 899998**. An ascending rule would give 900001, which is above MAXVALUE: the sequence would be exhausted. |
 
@@ -309,13 +331,19 @@ The seed inserts categories out of alphabetical order, so insert order cannot fa
 | Object | Failing tests | Root cause |
 | --- | --- | --- |
 | product_label | pl-01, pl-02 | CHAR(n) padding / LENGTH |
-| order_status_label | os-04 (os-03 with a hand-ported seed), os-06 | DECODE NULL; `''`; no `STRICT` |
+| order_status_label | os-04 (os-03 with a hand-ported seed) | DECODE NULL; `''` (no `STRICT` is not caught: os-06 still returns NULL) |
 | orders_for_customer | all, if the harness does not FETCH | REF cursor |
 | sync_inventory_count | si-01 | MERGE DELETE WHERE / insert WHERE |
-| reserve_order | ro-01, ro-05 | descending sequence; collections; no `STRICT` |
+| reserve_order | ro-05 (no `STRICT`); ro-01 only if the target's sequence ascends, which the prepared-target check refuses first | descending sequence; collections; no `STRICT` |
 | order_lines_price_trg | tp-03 | no `STRICT` |
 | v_customer_sales | vc-01 (row 303) | DECODE NULL |
 | v_order_line_amounts, v_order_totals | none expected if converted correctly | NVL2 rewrite only |
 | category_tree | ct-01 | CONNECT BY with ROOT, ISLEAF, ORDER SIBLINGS |
 
-Two views deliberately have no hidden semantic trap, so a run shows clean passes too.
+Two views deliberately have no hidden semantic trap, so a run shows clean passes too. Today they
+do not: NVL2 has no deterministic rule, so `v_order_line_amounts` waits for Gemini or a person and
+both views above it are blocked. They pass only in the labelled variant (README.md).
+
+`backend/tests/test_orders_sample_demo.py` holds a literal PostgreSQL version of product_label,
+order_status_label, sync_inventory_count and reserve_order, and checks that the answer key fails
+exactly pl-01, pl-02, os-04, si-01 and ro-05 for them.
