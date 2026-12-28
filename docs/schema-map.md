@@ -112,11 +112,16 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
 * **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
   routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
   changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
-  CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma,
-  in brackets, with no space before a quoted name); and everything that uses those. A `FROM` clause is not
-  parsed form by form: a name in it that could be the table counts, and when it cannot be told which column a
-  statement changes, the routine is blocked. Only this blocking uses these links: the conversion order and the
-  impact analysis keep the parser's.
+  CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma, in
+  brackets, with no space before a quoted name); and everything that uses those. An object that **fails in the
+  run** blocks by the same rules, so a routine that can fire a failed trigger only through a cascade, a view, a
+  package or another routine never passes. A `FROM` clause is not parsed form by form: a name in it that could
+  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. The
+  conversion order follows these links too, because a failure can stop only what comes after it; the impact
+  analysis keeps the parser's.
+* **Cycles**: tables whose foreign keys reference each other (`dept` and `emp`) and everything that uses them
+  are checked and converted like any other. Routines or triggers that need each other cannot all come after what
+  they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence.
 * These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
   yet, so it is neither checked nor reported. A run checks foreign keys in a prepared target; it creates none.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in

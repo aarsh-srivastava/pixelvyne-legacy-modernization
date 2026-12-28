@@ -184,7 +184,7 @@ def test_a_cycle_through_an_unmapped_table_never_blocks_a_table_by_itself():
 def test_no_mix_of_good_and_bad_keys_makes_a_run_contradict_itself():
     """Random uploads: every run ends without an exception (its contract checks each promise), a table
     passes only if every key it reaches can be migrated, and a table with no path to a bad one passes."""
-    rng = random.Random(20281228)
+    rng, cyclic = random.Random(20281228), 0
     for _ in range(120):
         names = ["a", "b", "c", "finance.p", "finance.q", "hr.e", "hr.f"]
         keys = {n: rng.sample([x for x in [*names, "hr.ghost", "nowhere"] if x != n], rng.choice([0, 0, 1, 1, 2]))
@@ -195,7 +195,6 @@ def test_no_mix_of_good_and_bad_keys_makes_a_run_contradict_itself():
 
         ddl = "".join("CREATE TABLE {} (id NUMBER(4) PRIMARY KEY{});\n".format(
             n, "".join(f", k{i} NUMBER(4) REFERENCES {ref(k)} (id)" for i, k in enumerate(keys[n]))) for n in names)
-        # A routine only where its table is in no key cycle: planning those is a separate defect (FK-6).
         def reach(n, seen=None):
             seen = set() if seen is None else seen
             for k in keys.get(n, ()):
@@ -204,16 +203,16 @@ def test_no_mix_of_good_and_bad_keys_makes_a_run_contradict_itself():
                     reach(k, seen)
             return seen
 
-        clear = [n for n in names if not any(m in reach(m) for m in {n, *reach(n)})]
-        code = "".join(count(f"f_{n.replace('.', '_')}", n) for n in clear) or count("f_dual", "dual")
-        result = offline(ddl, code)
+        cyclic += any(n in reach(n) for n in names)
+        result = offline(ddl, "".join(count(f"f_{n.replace('.', '_')}", n) for n in names))
         assert result.status is RunStatus.COMPLETED, ddl
         for n in names:
             bad = any(k in ("hr.ghost", "nowhere") or k.startswith("finance.") for k in {n, *reach(n)})
             got = statuses(result)[f"table:{ref(n)}"]
             assert got == ("needs_human" if bad else "passed"), (n, ddl)
-            if n in clear:
-                assert (statuses(result)[f"function:legacy.f_{n.replace('.', '_')}"] == "not_converted") is bad, (n, ddl)
+            assert statuses(result)[f"function:legacy.f_{n.replace('.', '_')}"] == (
+                "not_converted" if bad else "passed"), (n, ddl)
+    assert cyclic > 30
 
 
 # ================================================================== what reaches a set-aside table without naming it

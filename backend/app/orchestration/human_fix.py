@@ -139,8 +139,11 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
     if fixed_object_cases is not None:   # the fix itself is judged by more than the run used (Option C);
         tests[obj.object_id] = fixed_object_cases(obj.object_id)   # objects re-tested keep the run's tests
-    connected = failure_paths(analysis.graph, obj.object_id)
-    plan = [o for o in plan_order(objects, analysis.graph, lambda i: tests[i]) if o.object_id in connected]
+    reach = analysis.reach                             # as the run blocks: also what fires a trigger indirectly
+    connected = failure_paths(reach, obj.object_id)
+    plan = [o for o in plan_order(objects, reach, lambda i: tests[i]) if o.object_id in connected]
+    unsound = [o.object_id for o in run.objects if o.status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR)
+               and o.object_id != obj.object_id and obj.object_id in failure_paths(reach, o.object_id)]
 
     retested: list[Retest] = []
     with engine.stages(env, objects, options, None) as stages:
@@ -191,7 +194,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                 if now not in _WORKED:
                     broken.add(other.object_id)
 
-    status, reason = _verdict(fixed, fix, retested, ticket)
+    status, reason = _verdict(fixed, fix, retested, ticket, unsound)
     from app.migration.features import invoker_rights, package_symbols
 
     if status is not TicketStatus.STILL_NEEDS_INTERVENTION and invoker_rights(obj, package_symbols(objects)):
@@ -267,8 +270,8 @@ def _value(status) -> str:
     return status.value if status is not None else "not in the run"
 
 
-def _verdict(fixed: ObjectStatus, fix: RepairRun, retested: list[Retest], ticket: RepairTicket
-             ) -> tuple[TicketStatus, str]:
+def _verdict(fixed: ObjectStatus, fix: RepairRun, retested: list[Retest], ticket: RepairTicket,
+             unsound: list[str]) -> tuple[TicketStatus, str]:
     if fixed not in _WORKED:
         return TicketStatus.STILL_NEEDS_INTERVENTION, f"the fix did not pass: {fix.reason}"
     failed = [r for r in retested if r.after is not None and r.after not in (s.value for s in _WORKED)]
@@ -276,8 +279,9 @@ def _verdict(fixed: ObjectStatus, fix: RepairRun, retested: list[Retest], ticket
         return (TicketStatus.STILL_NEEDS_INTERVENTION,
                 "the fix passed its tests but breaks " + ", ".join(f"{r.object_id} ({r.after})" for r in failed))
     unchecked = [r for r in retested if r.after is None]
-    if not ticket.impact.impact_complete or unchecked:
+    if not ticket.impact.impact_complete or unchecked or unsound:
         why = list(ticket.impact.incomplete_reasons) + [f"{r.object_id}: {r.how}" for r in unchecked]
+        why += [f"it relies on {i}, which failed in the run" for i in unsound]
         return (TicketStatus.VERIFIED_IMPACT_INCOMPLETE,
                 "the fix passed and every re-tested object passed, but not everything could be checked: "
                 + "; ".join(why))
