@@ -6,6 +6,9 @@ it a placeholder, ORACLE_USER=not-used. Only there, and only for exactly that va
 sample's schema, "legacy". Anything else that is no Oracle identifier is refused everywhere, an empty
 value included: a mistyped setting must not silently choose a schema. The API and the worker check it
 when they start, so neither accepts a run that the parser would refuse.
+
+Unset, the development default ("legacy", the sample's user) is the demo's too, but the live engine must
+be told its user, also with PV_ENV=development. Elsewhere config.py already refuses an unset ORACLE_USER.
 """
 
 from __future__ import annotations
@@ -23,6 +26,8 @@ PLACEHOLDER = "not-used"
 NOT_AN_ORACLE_USER = ("ORACLE_USER is not a supported Oracle user name (letters, digits, _, $ and #, starting with "
                       "a letter or _). Only the demo engine (PV_ENV=development without PV_ENGINE=live) accepts the "
                       "placeholder of deploy/env.prod.example, written exactly as there")
+NOT_SET_FOR_LIVE = ("ORACLE_USER is not set. PV_ENGINE=live connects to Oracle, so it must be set explicitly, also with "
+                    "PV_ENV=development: the built-in default is for the demo engine only")
 
 
 def require_oracle_user_name(value: str) -> str:
@@ -43,6 +48,8 @@ def uses_placeholder(settings: Any) -> bool:
 def upload_schema(settings: Any) -> str:
     """The schema ORACLE_USER names, or ValueError. Never logs: the parser calls this while it is
     imported, and the log formatter's masking may be what is importing it."""
+    if settings.PV_ENGINE == "live" and "ORACLE_USER" not in settings.model_fields_set:
+        raise ValueError(NOT_SET_FOR_LIVE)
     return FALLBACK_SCHEMA if uses_placeholder(settings) else require_oracle_user_name(settings.ORACLE_USER)
 
 

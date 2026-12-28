@@ -32,16 +32,19 @@ def example_settings() -> dict[str, str]:
     return dict(line.split("=", 1) for line in lines if line and not line.startswith("#"))
 
 
-def fresh(code: str, cwd: Path, **changes: str) -> subprocess.CompletedProcess:
-    """`code` in a new process whose settings are the hosted example's plus `changes`. These values are
-    read at import time, so this test run's own imports cannot show them. cwd has no .env."""
+def fresh(code: str | list[str], cwd: Path, **changes: str | None) -> subprocess.CompletedProcess:
+    """`code` (or `python -m` with these arguments) in a new process whose settings are the hosted
+    example's plus `changes`; None leaves a setting unset. These values are read at import time, so this
+    test run's own imports cannot show them. cwd has no .env."""
     keep = {k: v for k, v in os.environ.items() if k in ("PATH", "HOME", "SYSTEMROOT", "TEMP", "TMP")}
     env = {**keep, "PYTHONPATH": str(BACKEND), **example_settings(), **changes}
-    return subprocess.run([sys.executable, "-c", code], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
+    env = {k: v for k, v in env.items() if v is not None}
+    command = ["-c", code] if isinstance(code, str) else ["-m", *code]
+    return subprocess.run([sys.executable, *command], cwd=cwd, env=env, capture_output=True, text=True, timeout=120)
 
 
 def settings(user: str, pv_env: str | None = "development", engine: str | None = None) -> SimpleNamespace:
-    return SimpleNamespace(ORACLE_USER=user, PV_ENV=pv_env, PV_ENGINE=engine)
+    return SimpleNamespace(ORACLE_USER=user, PV_ENV=pv_env, PV_ENGINE=engine, model_fields_set={"ORACLE_USER"})
 
 
 # --- development mode with the demo engine ---------------------------------------------------------
@@ -117,8 +120,8 @@ def test_a_demo_process_with_a_mistyped_or_empty_name_does_not_import_the_parser
 
 
 def test_an_unset_name_keeps_the_development_default(tmp_path):
-    done = fresh("import os; del os.environ['ORACLE_USER']\n"
-                 "from app.parsers.oracle_parser import DEFAULT_SCHEMA; print(DEFAULT_SCHEMA)", tmp_path)
+    done = fresh("from app.parsers.oracle_parser import DEFAULT_SCHEMA; print(DEFAULT_SCHEMA)", tmp_path,
+                 ORACLE_USER=None)
     assert done.returncode == 0 and done.stdout.split() == ["legacy"], done.stderr
 
 
@@ -130,6 +133,39 @@ def test_a_misspelling_that_is_a_valid_name_is_never_taken_for_legacy():
 @pytest.mark.parametrize("engine", [None, "demo", "live"])
 def test_a_valid_name_still_names_the_schema(engine):
     assert [upload_schema(settings(u, engine=engine)) for u in ("legacy", "HR", "U$1")] == ["legacy", "hr", "u$1"]
+
+
+# --- ORACLE_USER not set at all ---------------------------------------------------------------------
+
+@pytest.mark.parametrize("start", [START_API, START_WORKER], ids=["api", "worker"])
+@pytest.mark.parametrize("engine", [None, "demo"])
+def test_the_demo_starts_on_the_default_without_oracle_user(start, engine, tmp_path):
+    done = fresh(start + USE_IT + "print(app.validation.golden_tests.SAMPLE_SCHEMA)", tmp_path,
+                 ORACLE_USER=None, PV_ENGINE=engine)
+    assert done.returncode == 0 and done.stdout.split() == ["legacy"] and done.stderr == "", done.stderr
+
+
+@pytest.mark.parametrize("command", [["uvicorn", "app.main:app", "--port", "0"],
+                                     ["celery", "-A", "app.worker:celery_app", "worker", "--concurrency=1"]],
+                         ids=["api", "worker"])
+@pytest.mark.parametrize("pv_env, engine, why", [
+    ("development", "live", "ORACLE_USER is not set. PV_ENGINE=live connects to Oracle"),
+    ("pilot", "live", "PV_ENV=pilot: set ORACLE_USER explicitly"),
+    ("pilot", None, "PV_ENV=pilot: set ORACLE_USER explicitly"),
+    ("production", "live", "PV_ENV=production: set ORACLE_USER explicitly"),
+    ("production", None, "PV_ENV=production: set ORACLE_USER explicitly"),
+    (None, "live", "PV_ENV is not set: set ORACLE_USER explicitly"),
+    (None, None, "PV_ENV is not set: set ORACLE_USER explicitly"),
+])
+def test_everything_but_the_demo_does_not_start_without_oracle_user(command, pv_env, engine, why, tmp_path):
+    """The commands the Compose files run. A live engine never takes its schema from the demo's default."""
+    done = fresh(command, tmp_path, ORACLE_USER=None, PV_ENV=pv_env, PV_ENGINE=engine)
+    assert done.returncode != 0 and why in done.stderr, done.stdout + done.stderr
+
+
+def test_a_live_development_process_starts_with_the_same_name_given_explicitly(tmp_path):
+    done = fresh("import app.main, app.worker", tmp_path, ORACLE_USER="legacy", PV_ENGINE="live")
+    assert done.returncode == 0, done.stderr
 
 
 # --- live configurations stay strict ---------------------------------------------------------------
