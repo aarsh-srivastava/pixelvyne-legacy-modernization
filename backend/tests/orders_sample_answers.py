@@ -42,6 +42,7 @@ CATEGORY_TREE = _id("view", "category_tree")
 
 TABLES = ("product_categories", "products", "customers", "orders", "order_lines", "inventory",
           "inventory_counts", "stock_movements")
+TABLE_IDS = tuple(_id("table", t) for t in TABLES)
 SEQUENCE = _id("sequence", "movement_seq")
 
 
@@ -99,6 +100,8 @@ GOLDEN_TESTS: dict[str, list[TestCase]] = {
               "INSERT INTO order_lines VALUES (5002, 3, 205, 1, 100, NULL)"),
         _fire("tp-03", "Trap: unknown product raises no-data-found before the FK check",
               "INSERT INTO order_lines (order_id, line_no, product_id, qty) VALUES (5002, 3, 999, 1)"),
+        _fire("tp-04", "Another product's list price (a constant price would fail)",
+              "INSERT INTO order_lines (order_id, line_no, product_id, qty) VALUES (5004, 2, 207, 2)"),
     ],
     LINE_AMOUNTS: [_view("vl-01", LINE_AMOUNTS, "NVL2: 0% counts as discounted; half-up rounding",
                          ["order_id", "line_no"])],
@@ -155,7 +158,8 @@ ORACLE_EXPECTED: dict[str, dict] = {
     "rc-02": {"rows": _ref_rows((5005, 11, "CANCELLED"))},
     "rc-03": {"rows": _ref_rows((5004, 9, None))},
     "rc-04": {"rows": []},
-    # The answer key can state the tables changed and the rows inserted, not updated or deleted rows.
+    # The answer key can state the tables changed and the rows inserted. It cannot state updated or
+    # deleted rows, so no updated value is checked here (ORD-F2): si-01..03 and ro-01 are weak there.
     "si-01": {"tables_changed": {"inventory"},
               "inserted": {"inventory": [{"warehouse_code": "BLR", "product_id": _d(205), "qty_on_hand": _d(6),
                                           "reorder_level": _d(0), "last_counted": dt.datetime(2026, 10, 15)}]}},
@@ -175,6 +179,9 @@ ORACLE_EXPECTED: dict[str, dict] = {
               "inserted": {"order_lines": [{"order_id": _d(5002), "line_no": _d(3), "product_id": _d(205),
                                             "qty": _d(1), "unit_price": _d(100), "discount_pct": None}]}},
     "tp-03": {"error": "ORA-01403"},
+    "tp-04": {"tables_changed": {"order_lines"},
+              "inserted": {"order_lines": [{"order_id": _d(5004), "line_no": _d(2), "product_id": _d(207),
+                                            "qty": _d(2), "unit_price": _d("9999.00"), "discount_pct": None}]}},
     "vl-01": {"rows": [
         _line(5001, 1, 201, 1, "24999.00", "Y", "22499.10"),
         _line(5001, 2, 206, 2, "499.00", "N", "998.00"),
