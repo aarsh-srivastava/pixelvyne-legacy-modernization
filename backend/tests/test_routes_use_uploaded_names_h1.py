@@ -14,7 +14,7 @@ from pathlib import Path
 import pytest
 
 from app.contracts import ObjectType, Route, SourceFile
-from app.migration.features import analyze_package, detect_features, known_names
+from app.migration.features import analyze_package, column_types, detect_features, known_names, quoted_case_names
 from app.orchestration.pipeline import analyse
 from app.orchestration.run_result import _ROUTE_BY_HANDLING, routes_for
 from app.parsers.oracle_parser import parse_sources_detailed
@@ -57,13 +57,15 @@ def _objects(files):
 
 
 def _converter_routes(objects):
-    """The route the converter's own classification implies (the converter builds packages and
-    names exactly like this, migration/converter.py)."""
-    names = known_names(objects)
+    """The route the converter's own classification implies (the converter builds packages, names,
+    column types and the quoted names exactly like this, migration/converter.py). Column types were
+    added when sample 2 arrived: without them its CHAR(3) comparison was missed (F2's CHAR_PADDING)."""
+    names, columns, quoted = known_names(objects), column_types(objects), quoted_case_names(objects)
     packages = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
                 for o in objects if o.type == ObjectType.PACKAGE}
-    return {o.object_id: _ROUTE_BY_HANDLING[detect_features(o.source_code, package=o.package, packages=packages,
-                                                            names=names).handling]
+    return {o.object_id: _ROUTE_BY_HANDLING[detect_features(
+                o.source_code, package=o.package, packages=packages, names=names, columns=columns,
+                references=[o.object_id, *o.depends_on], unsupported=quoted).handling]
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
