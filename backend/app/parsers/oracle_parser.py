@@ -16,6 +16,7 @@ from typing import Iterable
 from app.config import settings
 from app.contracts import (
     IRObject,
+    MigrationInputError,
     ObjectType,
     Param,
     ParamMode,
@@ -82,39 +83,61 @@ def _word_char(ch: str) -> bool:
     return ch.isalnum() or ch in "_$#"
 
 
-def _quoted_end(sql: str, i: int, never_closed: set[str]) -> int | None:
-    """Where the string or quoted identifier starting at ``i`` ends (the index after it), or None when
-    nothing is quoted there. Strings: '...' with '' inside, and q-quoting (q'[...]', Q'{...}', nq'<...>',
-    q'!...!'), recognised as features.mask_oracle recognises them. An unterminated quote ends where the
-    old pattern ended it (at its last doubled quote, or nowhere), so malformed text reads as before.
-    ``never_closed`` remembers the closing marks already searched to the end in vain (linear time)."""
+class _Quotes:
+    """Finds where quoted text ends, in linear time over the whole text.
 
-    def find(mark: str, at: int) -> int:
-        if mark in never_closed:
+    ``never_closed`` remembers the closing marks already searched to the end in vain; ``closers`` maps
+    each character to the last index where it stands right before an apostrophe, so a q-quote whose
+    closing mark never comes later fails at once, whatever its delimiter (a different, never-closed
+    delimiter each time made every q-quote search to the end: quadratic)."""
+
+    def __init__(self, sql: str):
+        self.sql = sql
+        self.never_closed: set[str] = set()
+        self.closers: dict[str, int] | None = None
+
+    def find(self, mark: str, at: int) -> int:
+        if mark in self.never_closed:
             return -1
-        found = sql.find(mark, at)
+        found = self.sql.find(mark, at)
         if found == -1:
-            never_closed.add(mark)
+            self.never_closed.add(mark)
         return found
 
-    ch = sql[i]
-    if ch in "qQ":
-        if sql[i + 1:i + 2] == "'" and i + 2 < len(sql) and (
-                i == 0 or not _word_char(sql[i - 1])
-                or (sql[i - 1] in "nN" and (i == 1 or not _word_char(sql[i - 2])))):
-            end = find(_Q_CLOSE.get(sql[i + 2], sql[i + 2]) + "'", i + 3)
-            if end != -1:
-                return end + 2
-        return None              # not q-quoting (or never closed): the quote after it is read on its own
-    j, last_pair = i + 1, None
-    while True:                  # '...' or "...", a doubled mark inside
-        j = find(ch, j)
-        if j == -1:
-            return None if last_pair is None else last_pair + 1
-        if sql[j + 1:j + 2] == ch:
-            last_pair, j = j, j + 2
-            continue
-        return j + 1
+    def _last_before_apostrophe(self, ch: str) -> int:
+        if self.closers is None:
+            self.closers = {}
+            sql, p = self.sql, self.sql.find("'", 1)
+            while p != -1:
+                self.closers[sql[p - 1]] = p - 1
+                p = sql.find("'", p + 1)
+        return self.closers.get(ch, -1)
+
+    def end(self, i: int) -> int | None:
+        """Where the string or quoted identifier starting at ``i`` ends (the index after it), or None when
+        nothing is quoted there. Strings: '...' with '' inside, and q-quoting (q'[...]', Q'{...}',
+        nq'<...>', q'!...!'), recognised as features.mask_oracle recognises them. An unterminated quote
+        ends where the old pattern ended it (at its last doubled quote, or nowhere), so malformed text
+        reads as before."""
+        sql = self.sql
+        ch = sql[i]
+        if ch in "qQ":
+            if sql[i + 1:i + 2] == "'" and i + 2 < len(sql) and (
+                    i == 0 or not _word_char(sql[i - 1])
+                    or (sql[i - 1] in "nN" and (i == 1 or not _word_char(sql[i - 2])))):
+                close = _Q_CLOSE.get(sql[i + 2], sql[i + 2])
+                if self._last_before_apostrophe(close) >= i + 3:
+                    return sql.find(close + "'", i + 3) + 2
+            return None          # not q-quoting (or never closed): the quote after it is read on its own
+        j, last_pair = i + 1, None
+        while True:              # '...' or "...", a doubled mark inside
+            j = self.find(ch, j)
+            if j == -1:
+                return None if last_pair is None else last_pair + 1
+            if sql[j + 1:j + 2] == ch:
+                last_pair, j = j, j + 2
+                continue
+            return j + 1
 
 
 _COMMENT_OR_QUOTE = re.compile(r"['\"qQ]|--|/\*")
@@ -136,7 +159,7 @@ def remove_comments(sql: str) -> str:
     start = i = 0
     n = len(sql)
     glued = False                # whether the text kept so far ends in something other than whitespace
-    never_closed: set[str] = set()
+    quotes = _Quotes(sql)
 
     def keep(piece: str) -> None:
         nonlocal glued
@@ -151,7 +174,7 @@ def remove_comments(sql: str) -> str:
         i = found.start()
         ch = sql[i]
         if ch in "'\"qQ":
-            end = _quoted_end(sql, i, never_closed)
+            end = quotes.end(i)
             i = end if end is not None else i + 1
             continue
         two = sql[i:i + 2]
@@ -162,9 +185,8 @@ def remove_comments(sql: str) -> str:
             start = i = end
             continue
         if two == "/*":
-            end = -1 if "*/" in never_closed else sql.find("*/", i + 2)
+            end = quotes.find("*/", i + 2)
             if end == -1:
-                never_closed.add("*/")
                 i += 1
                 continue
             end += 2
@@ -412,10 +434,15 @@ def _blank_strings(source: str) -> str:
     ``nq'{...}'``) are handled too. Unreadable source (an unterminated string) falls back
     to blanking ordinary literals; feature detection routes such an object to review.
     """
+    return _blanked(source)[0]
+
+
+def _blanked(source: str) -> tuple[str, bool]:
+    """_blank_strings, and whether the source could be read."""
     try:
-        return mask_oracle(source, keep_positions=True)
+        return mask_oracle(source, keep_positions=True), True
     except ValueError:
-        return re.sub(r"'(?:''|[^'])*'", "''", source)
+        return re.sub(r"'(?:''|[^'])*'", "''", source), False
 
 
 _LIST_TOKEN = re.compile(r'"[^"]*"|[\w$#]+|\S')
@@ -425,7 +452,7 @@ _FROM_OR_JOIN = re.compile(r"FROM|JOIN", re.IGNORECASE)
 _FROM_LIST_END = frozenset({
     "WHERE", "GROUP", "ORDER", "HAVING", "CONNECT", "START", "UNION", "INTERSECT", "MINUS", "EXCEPT",
     "SELECT", "WITH", "FOR", "RETURNING", "RETURN", "INTO", "VALUES", "SET", "THEN", "LOOP", "ELSE",
-    "ELSIF", "WHEN", "END", "BEGIN", "MODEL", "FETCH", "OFFSET", "LOG",
+    "ELSIF", "WHEN", "END", "BEGIN", "MODEL", "FETCH", "OFFSET", "LOG", "WINDOW",
 })
 #: Words that are never a table where one is expected: a subquery starts (SELECT, WITH), or the text is
 #: not a FROM list after all.
@@ -441,7 +468,8 @@ def _from_list_tables(masked: str) -> list[tuple[int, int]]:
     brackets; FROM"EMP" and JOIN"Dept". A subquery (a bracket starting with SELECT or WITH) is not a
     table: the FROM inside it is read on its own. TABLE(...), LATERAL (...) and other names followed by a
     bracket are not tables either. A list ends at a bracket closing it, a semicolon or a word of
-    _FROM_LIST_END. One pass over the tokens, with one frame per open bracket: linear in the text."""
+    _FROM_LIST_END (right before a comma such a word is an alias: FROM a log, b), or USING with no bracket
+    (bind values; JOIN b USING (x) goes on). One pass over the tokens, with one frame per open bracket: linear in the text."""
     if not _FROM_OR_JOIN.search(masked):
         return []                                # most routines: no list to read, no tokens to make
     matches = list(_LIST_TOKEN.finditer(masked))
@@ -483,8 +511,10 @@ def _from_list_tables(masked: str) -> list[tuple[int, int]]:
                     if not (last + 1 < n and tokens[last + 1] == "("):
                         spans.append((matches[k].start(), matches[last].end()))
                     k = last
-            elif word in _FROM_LIST_END:
-                frame[0] = False
+            elif word in _FROM_LIST_END or word == "USING":
+                follows = tokens[k + 1] if k + 1 < n else ""
+                if follows != "," and not (word == "USING" and follows == "("):
+                    frame[0] = False
         else:
             frame[1] = False
         k += 1
@@ -515,7 +545,7 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
 
     # Words inside string literals are not table references: a message such as
     # 'Loaded from staging' must not become a dependency on "staging" (PR 1, G2).
-    source = _blank_strings(source)
+    source, readable = _blanked(source)
 
     # Support regular and quoted Oracle identifiers.
     identifier = r'(?:"[^"]+"|[\w$#]+)'
@@ -582,8 +612,15 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
             reads.add(name_of(match.group(1)))
     # Every table of a FROM list and of a bracketed join, and a quoted name with no space after FROM or
     # JOIN. Added to what the patterns above find, so nothing they found is lost.
-    for start, end in _from_list_tables(source):
-        reads.add(name_of(source[start:end]))
+    # Not in unreadable text (an unterminated string): what looks like a list there may be a string's
+    # words, and the object goes to review anyway.
+    for start, end in _from_list_tables(source) if readable else ():
+        try:
+            reads.add(name_of(source[start:end]))
+        except ValueError as exc:
+            # "My Table": no object id can hold it. Leaving it out would hide a dependency, so the upload
+            # is refused with the reason.
+            raise MigrationInputError(f"a FROM list names a table PixelVyne cannot handle. {exc}") from exc
 
     for pattern in write_patterns:
         for match in pattern.finditer(dml_source):

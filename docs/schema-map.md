@@ -184,9 +184,9 @@ detail:
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
   `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including comments with no
   space around them, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE`, `BEGIN/*c*/OPEN` or
-  `OPEN/*c*/rc/*c*/FOR/*c*/v_sql` (the parser reads each comment as a space, as Oracle does). `FOR` is looked for up to about 600
-  characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor whose name
-  ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
+  `OPEN/*c*/rc/*c*/FOR/*c*/v_sql` (the parser reads each comment as a separator). `FOR` is looked for up to
+  about 600 characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor
+  whose name ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
   qualified by another owner is **not** recognised (`XDB.DBMS_XMLSCHEMA`, `FLOWS_030000.WWV_FLOW_...`; an owner

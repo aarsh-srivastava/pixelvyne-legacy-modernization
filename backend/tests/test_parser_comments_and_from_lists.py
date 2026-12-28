@@ -180,6 +180,18 @@ def test_glued_forms_from_older_parsers_still_count(glued):
     assert runs_sql_text(glued) is not None
 
 
+@pytest.mark.parametrize("text", [
+    "".join(f" q'{chr(c)} " for c in range(0x20000, 0x20000 + 200_000)),      # each searched to the end: 95 s
+    " q'[ " * 200_000,
+    "/* " * 300_000,
+    "'" + "'' " * 300_000,
+], ids=["distinct-q-delimiters", "one-q-delimiter", "block-comments", "doubled-quotes"])
+def test_removing_comments_stays_linear_when_nothing_is_closed(text):
+    started = time.perf_counter()
+    assert remove_comments(text) == text
+    assert time.perf_counter() - started < 5
+
+
 # ================================================================== 2. FROM lists
 
 @pytest.mark.parametrize("sql, reads", [
@@ -230,6 +242,9 @@ def test_every_table_of_a_from_list_is_read(sql, reads):
     ("BEGIN SELECT x INTO v1 FROM a; v2 := f(1, 2); END;", ["a"]),
     ("CURSOR c IS SELECT x FROM a; v1 NUMBER, v2 NUMBER", ["a"]),
     ("FOR r IN (SELECT x FROM a) LOOP p(r.x, 1); END LOOP;", ["a"]),
+    ("OPEN c FOR SELECT x FROM a USING v1, v2;", ["a"]),                  # bind values, not tables
+    ("SELECT x FROM a WINDOW w1 AS (ORDER BY x), w2 AS (ORDER BY y)", ["a"]),
+    ("SELECT x FROM a log, b window, c", ["a", "b", "c"]),                # clause words used as aliases
 ])
 def test_a_from_list_ends_where_the_clause_ends(sql, reads):
     assert extract_table_references(sql)[0] == reads
@@ -238,10 +253,22 @@ def test_a_from_list_ends_where_the_clause_ends(sql, reads):
 @pytest.mark.parametrize("sql, reads", [
     ('SELECT * FROM a, "b', ["a"]),                  # a stray quote is not a name
     ('SELECT * FROM a, "" x, c', ["a", "c"]),
-    ("SELECT 'x FROM a, b", ["a", "b"]),             # unreadable (goes to review anyway): no crash
+    ("SELECT 'x FROM a, b", ["a"]),                  # unreadable, goes to review: read as before
+    ("SELECT 'x FROM a, \"any words\"", ["a"]),
 ])
 def test_malformed_text_adds_no_empty_or_stray_names(sql, reads):
     assert extract_table_references(sql)[0] == reads
+
+
+@pytest.mark.parametrize("name", ['"My Table"', '"Emp/*c*/"'])
+def test_a_later_table_whose_name_cannot_be_an_id_is_refused_with_the_reason(name):
+    # leaving it out would hide a dependency; as the first table of the list it already stopped the parse
+    from app.contracts import MigrationInputError
+
+    with pytest.raises(MigrationInputError, match="Not a supported identifier"):
+        parsed({"v.sql": f"CREATE OR REPLACE VIEW v AS SELECT 1 x FROM emp, {name} t;\n"})
+    with pytest.raises(ValueError, match="Not a supported identifier"):
+        parsed({"v.sql": f"CREATE OR REPLACE VIEW v AS SELECT 1 x FROM {name} t;\n"})
 
 
 def test_delete_from_returning_reads_only_the_table():
