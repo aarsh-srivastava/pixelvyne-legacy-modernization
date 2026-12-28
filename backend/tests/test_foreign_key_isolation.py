@@ -216,6 +216,77 @@ def test_no_mix_of_good_and_bad_keys_makes_a_run_contradict_itself():
                 assert (statuses(result)[f"function:legacy.f_{n.replace('.', '_')}"] == "not_converted") is bad, (n, ddl)
 
 
+# ================================================================== what reaches a set-aside table without naming it
+# (independent review of 28 Dec: findings 1 to 5). ``emp`` is set aside for each of the four reasons.
+
+XML_EMP = "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, sal NUMBER(8,2), l NUMBER(4){key}, x XMLTYPE);\n"
+SET_ASIDE = {
+    "unmapped-key": (FIN + "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, sal NUMBER(8,2), l NUMBER(4){key}, "
+                     "d NUMBER(4) REFERENCES finance.dept (id));\n", "emp", "legacy.emp"),
+    "missing-key": ("CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, sal NUMBER(8,2), l NUMBER(4){key}, "
+                    "d NUMBER(4) REFERENCES hr.ghost (id));\n", "emp", "legacy.emp"),
+    "unsupported-type": (XML_EMP, "emp", "legacy.emp"),
+    "quoted": ('CREATE TABLE "Emp" (id NUMBER(4) PRIMARY KEY, sal NUMBER(8,2), l NUMBER(4){key});\n', '"Emp"',
+               "legacy.emp"),
+    "unmapped-schema": ("CREATE TABLE finance.emp (id NUMBER(4) PRIMARY KEY, sal NUMBER(8,2), l NUMBER(4){key});\n",
+                        "finance.emp", "finance.emp"),
+}
+BY_REASON = pytest.mark.parametrize("why", list(SET_ASIDE))
+CASCADE = " REFERENCES legacy.lone (id) ON DELETE CASCADE"
+
+
+def aside(why: str, key: str = "") -> str:
+    return SET_ASIDE[why][0].replace("{key}", key)
+
+
+def routine(name: str, body: str, declare: str = "") -> str:
+    return f"CREATE OR REPLACE FUNCTION {name} RETURN NUMBER AS {declare} BEGIN\n  {body}\n  RETURN 0; END;\n/\n"
+
+
+def trigger(name: str, when: str, body: str) -> str:
+    return f"CREATE OR REPLACE TRIGGER {name} AFTER {when} FOR EACH ROW BEGIN\n  {body}\nEND;\n/\n"
+
+
+def blocked(result, *names: str) -> None:
+    for name in names:
+        outcome = result.outcome(name if ":" in name else f"function:legacy.{name}")
+        assert outcome.status is ObjectStatus.NOT_CONVERTED and outcome.blocked_by, (name, outcome)
+
+
+def passed(result, *ids: str) -> None:
+    for object_id in ids:
+        assert result.outcome(object_id).status is ObjectStatus.PASSED, result.outcome(object_id)
+
+
+# ------------------------------------------------------------------ findings 1 and 5: a trigger stops itself, not its table
+
+@pytest.mark.parametrize("why", ["unsupported-type", "quoted", "unmapped-schema"])
+@pytest.mark.parametrize("target", ["audit_log", "bad"], ids=["missing-table", "set-aside-table"])
+def test_a_stopped_trigger_on_a_set_aside_table_does_not_crash_the_run(why, target):
+    name, object_id = SET_ASIDE[why][1:]
+    ddl = FIN + LONE + aside(why) + "CREATE TABLE bad (id NUMBER(4) PRIMARY KEY REFERENCES finance.dept (id));\n"
+    result = offline(ddl, count("reads", name) + count("cnt_lone", "lone")
+                     + trigger("trg", f"INSERT ON {name}", f"INSERT INTO {target} (id) VALUES (:NEW.id);"))
+    assert result.status is RunStatus.COMPLETED
+    assert result.outcome(f"table:{object_id}").status is ObjectStatus.NEEDS_HUMAN
+    assert result.outcome("function:legacy.reads").blocked_by == [f"table:{object_id}"]
+    blocked(result, "trigger:legacy.trg")
+    passed(result, CNT_LONE)
+
+
+def test_a_table_is_not_stopped_by_its_trigger_only():
+    code = (trigger("trg", "INSERT ON lone", "INSERT INTO audit_log (id) VALUES (:NEW.id);") + count("cnt_lone", "lone")
+            + routine("adds", "INSERT INTO lone (id) VALUES (1);"))
+    result = offline(LONE, code)
+    assert result.readiness.entry("table:legacy.lone").can_proceed
+    passed(result, "table:legacy.lone", CNT_LONE)
+    blocked(result, "trigger:legacy.trg", "adds")
+    assert result.outcome("function:legacy.adds").blocked_by == ["trigger:legacy.trg"]
+    (finding,) = [f for f in result.readiness.findings if f.code.value == "UNRESOLVED_REFERENCE"]
+    assert "table:legacy.lone" not in finding.blocks
+
+
+
 # ================================================================== the real target check, on PostgreSQL
 
 def on_postgres(ddl: str, target: str, code: str = CODE):
