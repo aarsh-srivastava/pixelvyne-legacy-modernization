@@ -258,6 +258,194 @@ def passed(result, *ids: str) -> None:
         assert result.outcome(object_id).status is ObjectStatus.PASSED, result.outcome(object_id)
 
 
+@BY_REASON
+def test_a_routine_typed_on_a_set_aside_table_is_blocked(why):
+    """Finding 2: emp.sal%TYPE and emp%ROWTYPE are no dependency, so nothing linked the routine to emp."""
+    name = SET_ASIDE[why][1]
+    code = (routine("col", "v := 0;", f"v {name}.sal%TYPE;") + routine("wide", "v := NULL;", f"v {name} % ROWTYPE;")
+            + f"CREATE OR REPLACE FUNCTION par(p {name}.sal%TYPE) RETURN NUMBER AS BEGIN RETURN 0; END;\n/\n"
+            + routine("calls", "v := col();", "v NUMBER;") + routine("own", "v := 1;", "a NUMBER; v a%TYPE;"))
+    result = offline(LONE + aside(why), code + count("cnt_lone", "lone"))
+    blocked(result, "col", "wide", "par", "calls")
+    passed(result, "function:legacy.own", CNT_LONE, "table:legacy.lone")
+
+
+def test_a_routine_typed_on_a_view_of_a_set_aside_table_is_blocked():
+    code = ("CREATE OR REPLACE VIEW v_emp AS SELECT id, sal FROM emp;\n/\n"
+            + routine("wide", "v := NULL;", "v v_emp%ROWTYPE;"))
+    blocked(offline(LONE + aside("unmapped-key"), code), "view:legacy.v_emp", "wide")
+
+
+def test_a_package_that_types_its_state_on_a_set_aside_table_blocks_its_members():
+    code = ("CREATE OR REPLACE PACKAGE pk AS\n  FUNCTION one RETURN NUMBER;\nEND pk;\n/\n"
+            "CREATE OR REPLACE PACKAGE BODY pk AS\n  g emp%ROWTYPE;\n"
+            "  FUNCTION one RETURN NUMBER IS\n  BEGIN\n    RETURN g.sal;\n  END one;\nEND pk;\n/\n"
+            "CREATE OR REPLACE PACKAGE ok AS\n  FUNCTION one RETURN NUMBER;\n  FUNCTION two(p emp.sal%TYPE) RETURN "
+            "NUMBER;\nEND ok;\n/\nCREATE OR REPLACE PACKAGE BODY ok AS\n"
+            "  FUNCTION one RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n  END one;\n"
+            "  FUNCTION two(p emp.sal%TYPE) RETURN NUMBER IS\n  BEGIN\n    RETURN 2;\n  END two;\nEND ok;\n/\n")
+    result = offline(LONE + aside("unmapped-key"), code)
+    blocked(result, "function:legacy.pk.one", "function:legacy.ok.two")
+    passed(result, "function:legacy.ok.one")
+
+
+@BY_REASON
+@pytest.mark.parametrize("key", [CASCADE, " REFERENCES legacy.lone (id) ON DELETE SET NULL", " REFERENCES legacy.lone"],
+                         ids=["cascade", "set-null", "no-action"])
+def test_deleting_from_a_table_a_set_aside_table_references_is_blocked(why, key):
+    """Finding 3: Oracle would delete, clear or refuse because of emp's rows; no target check covers that."""
+    code = (routine("purge", "DELETE FROM lone WHERE id = 1;") + routine("short", "DELETE lone;")
+            + routine("calls", "v := purge();", "v NUMBER;") + routine("adds", "INSERT INTO lone (id) VALUES (1);"))
+    result = offline(LONE + aside(why, key), code + count("cnt_lone", "lone"))
+    blocked(result, "purge", "short", "calls")
+    passed(result, "function:legacy.adds", CNT_LONE, "table:legacy.lone")
+
+
+PARENT = "CREATE TABLE lone (id NUMBER(4) PRIMARY KEY, note VARCHAR2(10), code NUMBER(4) UNIQUE);\n"
+
+
+@pytest.mark.parametrize("statement, stopped", [
+    ("UPDATE lone SET id = 2 WHERE id = 1;", True),
+    ("UPDATE lone l SET note = 'x', l.id = l.id + 1;", True),
+    ("UPDATE lone SET (note, id) = (SELECT 'x', 2 FROM dual);", True),
+    ("MERGE INTO lone l USING dual ON (l.note = 'x') WHEN MATCHED THEN UPDATE SET l.id = 3;", True),
+    ("MERGE INTO lone l USING dual ON (l.id = 1) WHEN MATCHED THEN UPDATE SET l.note = 'y' DELETE WHERE l.id = 1;", True),
+    ("UPDATE (SELECT id FROM lone) SET id = 2;", True),
+    ("UPDATE lone SET note = 'x' WHERE id = 1;", False),
+    ("UPDATE lone SET code = 5, note = (SELECT 'x' FROM dual WHERE id = 1);", False),
+    ("MERGE INTO lone l USING dual ON (l.id = 1) WHEN MATCHED THEN UPDATE SET l.note = 'y';", False),
+])
+@pytest.mark.parametrize("columns", [" (id)", ""], ids=["named-column", "primary-key"])
+def test_only_a_change_of_the_referenced_key_is_blocked(statement, stopped, columns):
+    result = offline(PARENT + aside("unmapped-key", f" REFERENCES legacy.lone{columns}"), routine("f", statement))
+    assert (result.outcome("function:legacy.f").status is ObjectStatus.NOT_CONVERTED) is stopped
+
+
+@pytest.mark.parametrize("why", ["unmapped-key", "unsupported-type", "quoted"])
+def test_a_cascade_over_several_tables_is_followed(why):
+    ddl = (LONE.replace("lone", "top") + "CREATE TABLE lone (id NUMBER(4) PRIMARY KEY, t NUMBER(4), "
+           "FOREIGN KEY (t) REFERENCES top (id) ON DELETE CASCADE);\n" + aside(why, CASCADE)
+           + "CREATE TABLE side (id NUMBER(4) PRIMARY KEY, t NUMBER(4) REFERENCES side2 (id));\n"
+             "CREATE TABLE side2 (id NUMBER(4) PRIMARY KEY);\n")
+    result = offline(ddl, routine("purge", "DELETE FROM top;") + routine("other", "DELETE FROM side2;"))
+    blocked(result, "purge")
+    passed(result, "function:legacy.other", "table:legacy.top", "table:legacy.lone")
+
+
+def test_a_cascade_that_stops_before_the_set_aside_table_is_not_blocked():
+    """top's rows can only go when no row of lone references them: emp is never touched."""
+    ddl = (LONE.replace("lone", "top") + "CREATE TABLE lone (id NUMBER(4) PRIMARY KEY, t NUMBER(4) REFERENCES "
+           "top (id));\n" + aside("unmapped-key", CASCADE))
+    passed(offline(ddl, routine("purge", "DELETE FROM top;")), "function:legacy.purge")
+
+
+def test_a_delete_through_a_view_or_a_trigger_is_followed():
+    code = ("CREATE OR REPLACE VIEW v_lone AS SELECT id FROM lone;\n/\n"
+            "CREATE OR REPLACE VIEW v2 AS SELECT id FROM v_lone;\n/\n" + routine("by_view", "DELETE FROM v2;")
+            + trigger("trg", "INSERT ON other", "DELETE FROM lone WHERE id = :NEW.id;")
+            + routine("fires", "INSERT INTO other (id) VALUES (1);") + count("reads", "other"))
+    result = offline(LONE + LONE.replace("lone", "other") + aside("unmapped-key", CASCADE), code)
+    blocked(result, "by_view", "trigger:legacy.trg", "fires")
+    passed(result, "function:legacy.reads", "view:legacy.v2", "table:legacy.other")
+
+
+@pytest.mark.parametrize("why", ["unmapped-key", "unsupported-type"])
+def test_a_table_named_where_the_parser_does_not_look_still_blocks(why):
+    """FROM lone, emp and INSERT ALL ... INTO emp: the parser links only the first table of each."""
+    code = (routine("joins", "SELECT COUNT(*) INTO v FROM (SELECT 1 FROM dual) x, lone l, emp e WHERE l.id = e.id;",
+                    "v NUMBER;")
+            + routine("later", "SELECT COUNT(*) INTO v FROM lone WHERE id IN (SELECT 1 FROM lone a, emp b);", "v NUMBER;")
+            + routine("fills", "INSERT ALL INTO lone (id) VALUES (1) INTO emp (id) VALUES (1) SELECT 1 FROM dual;")
+            + "CREATE OR REPLACE VIEW both AS SELECT l.id FROM lone l, emp e;\n/\n"
+            + routine("apart", "SELECT COUNT(*), MAX(emp) INTO v, emp FROM lone, dual WHERE emp = 1 GROUP BY emp, emp;",
+                      "v NUMBER; emp NUMBER;"))
+    result = offline(LONE + aside(why), code)
+    blocked(result, "joins", "later", "fills", "view:legacy.both")
+    passed(result, "function:legacy.apart")
+
+
+def test_a_trigger_fired_by_a_cascade_is_followed():
+    """Deleting from lone cascades to child, whose trigger writes emp: the trigger is not converted, so
+    what fires it through the cascade is not checked either."""
+    ddl = (LONE + "CREATE TABLE child (id NUMBER(4) PRIMARY KEY, l NUMBER(4) REFERENCES lone (id) ON DELETE CASCADE);\n"
+           + aside("unsupported-type"))
+    code = trigger("trg", "DELETE ON child", "INSERT INTO emp (id) VALUES (:OLD.id);") + routine("purge", "DELETE FROM lone;")
+    result = offline(ddl, code + routine("adds", "INSERT INTO lone (id) VALUES (1);"))
+    blocked(result, "trigger:legacy.trg", "purge")
+    passed(result, "function:legacy.adds", "table:legacy.child")
+
+
+
+def test_random_uploads_block_exactly_what_reaches_a_set_aside_table():
+    """Random keys (cascade, set null, plain), views, triggers, deletes and %ROWTYPE, against a second,
+    plain statement of the rule: nothing that reaches a set-aside table passes, and nothing else is stopped."""
+    rng = random.Random(58)
+    for _ in range(150):
+        names = ["a", "b", "c", "d", "e"]
+        why = {n: rng.choice([None, None, None, "xml", "ghost", "quoted"]) for n in names}
+        keys = {n: [(k, rng.choice(["CASCADE", "SET NULL", ""])) for k in rng.sample(names[:i], min(i, rng.choice([0, 1, 1, 2])))]
+                for i, n in enumerate(names)}
+        written = {n: f'"{n.upper()}x"' if why[n] == "quoted" else n for n in names}
+        ddl = ""
+        for n in names:
+            parts = "".join(f", k{i} NUMBER(4) REFERENCES {written[k]} (id)" + (f" ON DELETE {how}" if how else "")
+                            for i, (k, how) in enumerate(keys[n]))
+            parts += {"xml": ", x XMLTYPE", "ghost": ", g NUMBER(4) REFERENCES hr.ghost (id)"}.get(why[n], "")
+            ddl += f"CREATE TABLE {written[n]} (id NUMBER(4) PRIMARY KEY{parts});\n"
+        bad: set[str] = set()
+        for n in names:                                    # keys only lead to earlier tables
+            if why[n] or any(k in bad for k, _ in keys[n]):
+                bad.add(n)
+
+        def touched(table, event):
+            """(table, event) for all a change reaches; event None: rows of that table can refuse it."""
+            found = {(table, event)}
+            for child in names if event == "DELETE" else ():
+                for key, how in keys[child]:
+                    if key == table:
+                        found |= (touched(child, "DELETE") if how == "CASCADE" else
+                                  {(child, "UPDATE" if how == "SET NULL" else None)})
+            return found
+
+        code, does = "", {}
+        for i in range(2):
+            on, to = rng.sample(names, 2)
+            event, act = rng.choice(["INSERT", "DELETE", "UPDATE"]), rng.choice(["INSERT", "DELETE"])
+            row = "OLD" if event == "DELETE" else "NEW"
+            body = (f"INSERT INTO {written[to]} (id) VALUES (:{row}.id);" if act == "INSERT" else
+                    f"DELETE FROM {written[to]} WHERE id = :{row}.id;")
+            code += trigger(f"t{i}", f"{event} ON {written[on]}", body)
+            does[f"trigger:legacy.t{i}"] = ("trigger", on, event, act, to)
+        for i in range(6):
+            act, to = rng.choice(["READ", "INSERT", "DELETE", "TYPE", "VIEW"]), rng.choice(names)
+            if act == "VIEW":
+                code += f"CREATE OR REPLACE VIEW v{i} AS SELECT id FROM {written[to]};\n/\n"
+            code += (count(f"f{i}", written[to]) if act == "READ" else
+                     routine(f"f{i}", "v := NULL;", f"v {written[to]}%ROWTYPE;") if act == "TYPE" else
+                     routine(f"f{i}", {"INSERT": f"INSERT INTO {written[to]} (id) VALUES (1);",
+                                       "DELETE": f"DELETE FROM {written[to]};", "VIEW": f"DELETE FROM v{i};"}[act]))
+            does[f"function:legacy.f{i}"] = ("function", None, None, act, to)
+        stopped: set[str] = set()
+        while True:
+            more = set()
+            for object_id, (_, on, _, act, to) in does.items():
+                reach = touched(to, {"VIEW": "DELETE"}.get(act, act))
+                fires = {t for t, (kind, where, event, *_) in does.items() if kind == "trigger" and t != object_id and (
+                    (act in ("INSERT", "DELETE") and where == to) or (where, event) in reach)}
+                if on in bad or {t for t, _ in reach} & bad or fires & stopped:
+                    more.add(object_id)
+            if more <= stopped:
+                break
+            stopped |= more
+        result = offline(ddl, code)
+        assert result.status is RunStatus.COMPLETED, ddl + code
+        for n in names:
+            quoted = f"table:legacy.{n}x" if why[n] == "quoted" else f"table:legacy.{n}"
+            assert (statuses(result)[quoted] == "needs_human") is (n in bad), (n, ddl + code)
+        for object_id in does:
+            assert (statuses(result)[object_id] == "not_converted") is (object_id in stopped), (object_id, ddl + code)
+
+
 # ------------------------------------------------------------------ findings 1 and 5: a trigger stops itself, not its table
 
 @pytest.mark.parametrize("why", ["unsupported-type", "quoted", "unmapped-schema"])
@@ -285,6 +473,36 @@ def test_a_table_is_not_stopped_by_its_trigger_only():
     (finding,) = [f for f in result.readiness.findings if f.code.value == "UNRESOLVED_REFERENCE"]
     assert "table:legacy.lone" not in finding.blocks
 
+
+# ------------------------------------------------------------------ finding 4: names like Oracle's own, and views
+
+@pytest.mark.parametrize("key", [", d NUMBER(4) REFERENCES {}", ", d NUMBER(4), FOREIGN KEY (d) REFERENCES {}",
+                                 ", d NUMBER(4), CONSTRAINT fk FOREIGN KEY (d) REFERENCES {}"],
+                         ids=["inline", "unnamed", "named"])
+@pytest.mark.parametrize("target", ["user_errors (id)", "hr.dbms_audit (id)", "sys.registry (id)", "v_lone (id)"])
+def test_a_key_to_a_system_like_name_or_a_view_is_never_dropped(key, target):
+    ddl = DEPT + LONE + f"CREATE TABLE emp (id NUMBER(4) PRIMARY KEY{key.format(target)});\n"
+    result = offline(ddl, CODE + "CREATE OR REPLACE VIEW v_lone AS SELECT id FROM lone;\n/\n")
+    outcome = result.outcome(EMP)
+    assert outcome.status is ObjectStatus.NEEDS_HUMAN and target.split(" ")[0] in outcome.reason
+    assert target.split(" ")[0] in details(result, EMP)
+    blocked(result, "cnt_emp")
+    passed(result, CNT_LONE, "table:legacy.lone", "view:legacy.v_lone")
+
+
+def test_oracle_s_own_names_outside_a_key_still_stop_nothing():
+    ddl = LONE + "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, r VARCHAR2(20));\n"
+    code = count("cnt_emp", "emp") + routine("sees", "SELECT COUNT(*) INTO v FROM user_errors;", "v NUMBER;")
+    result = offline(ddl, code)
+    passed(result, EMP, CNT_EMP)
+    assert result.readiness.entry("function:legacy.sees").can_proceed
+
+
+def test_a_local_time_zone_column_has_a_type_rule():
+    """Finding 8: SQLGlot writes the type as TIMESTAMPLTZ, which was reported as having no rule."""
+    ddl = LONE + ("CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, a TIMESTAMP WITH LOCAL TIME ZONE, "
+                  "b TIMESTAMP(3) WITH LOCAL TIME ZONE);\n")
+    passed(offline(ddl), EMP, CNT_EMP)
 
 
 # ================================================================== the real target check, on PostgreSQL
@@ -355,6 +573,30 @@ def test_db_an_unsupported_referenced_table_stops_neither_itself_nor_the_run():
     assert {k: v for k, v in statuses(result).items() if k in (HR_DEPT, EMP, CNT_LONE)} == {
         HR_DEPT: "needs_human", EMP: "needs_human", CNT_LONE: "passed"}
     assert "XMLTYPE" in result.outcome(HR_DEPT).reason
+
+
+@pytest.mark.parametrize("target", [PG_LONE, PG_LONE + "CREATE TABLE public.emp (id bigint, sal integer, zzz text); "],
+                         ids=["emp-absent", "emp-wrong"])
+@pytest.mark.parametrize("why", ["unmapped-key", "unsupported-type", "quoted"])
+def test_db_what_reaches_a_set_aside_table_never_passes(why, target):
+    """All three passed before the review of 28 Dec, whatever the target held for emp."""
+    name = SET_ASIDE[why][1]
+    code = (routine("col", "v := 0;", f"v {name}.sal%TYPE;") + routine("wide", "NULL;", f"v {name}%ROWTYPE;")
+            + routine("purge", "DELETE FROM lone WHERE id = 1;") + count("cnt_lone", "lone"))
+    result = on_postgres(LONE + aside(why, CASCADE), target, code)
+    assert result.status is RunStatus.COMPLETED and result.problems == []
+    blocked(result, "col", "wide", "purge")
+    passed(result, CNT_LONE, "table:legacy.lone")
+
+
+@pytest.mark.parametrize("reference", ["user_errors (id)", "v_lone (id)"], ids=["system-like-name", "view"])
+def test_db_a_key_to_no_table_stops_its_table_not_the_run(reference):
+    result = on_postgres(LONE + emp(reference), PG_LONE + PG_EMP,
+                         CODE + "CREATE OR REPLACE VIEW v_lone AS SELECT id FROM lone;\n/\n")
+    assert result.status is RunStatus.COMPLETED and result.problems == []
+    assert result.outcome(EMP).status is ObjectStatus.NEEDS_HUMAN
+    blocked(result, "cnt_emp")
+    passed(result, CNT_LONE)
 
 
 @pytest.mark.parametrize("target, words", [

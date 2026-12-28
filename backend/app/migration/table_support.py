@@ -6,7 +6,8 @@ test harness (stages), so they can never disagree. A table is in it when:
 * it is declared with a quoted, case-sensitive name (features.quoted_case_names);
 * a column has an Oracle type with no type rule;
 * a foreign key leads, directly or through other tables, to a table like those, to one in an Oracle schema
-  the schema map in force leaves out, or to one the upload does not define.
+  the schema map in force leaves out, to a view, or to one the upload does not define. A key to a name like
+  Oracle's own (user_errors, dbms_audit) that no file defines is such a key: it is never skipped.
 
 Such a table needs a person and blocks what uses it, but never stops the run. A table that is not in it is
 expected in the target exactly as its DDL says, and one missing or different there still stops the run.
@@ -70,9 +71,29 @@ def unsupported_types(objects: Iterable) -> dict[str, str]:
     return found
 
 
+def unresolved_reference_kinds(objects: Iterable, graph) -> dict[tuple[str, str], str]:
+    """{(object id, unresolved reference): "missing" | "external" | "system"}, as the graph classifies it,
+    except that a foreign key never references Oracle's own objects: a key to a name like theirs is missing
+    (or external, in a schema the upload does not use)."""
+    from app.migration.table_reach import key_targets
+
+    objects = list(objects)
+    schemas = {parse_object_id(o.object_id).schema for o in objects}
+    keys = key_targets(o for o in objects if _is_table(o))
+    kinds = {}
+    for found in graph.unresolved:
+        for object_id in found.referenced_by:
+            kind = found.kind
+            if kind == "system" and found.reference in keys.get(object_id, ()):
+                kind = "missing" if _shown(found.reference).split(".")[0] in schemas else "external"
+            kinds[object_id, found.reference] = kind
+    return kinds
+
+
 def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
     """{table id: why}; see the module docstring. Every bad reference a table makes itself is named; one
     that only reaches a bad table through another says which. One walk: linear in the upload."""
+    from app.migration.table_reach import key_targets
     from app.parsers.dependency_analyzer import classify_reference
 
     objects = list(objects)
@@ -81,17 +102,20 @@ def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
     to_quoted = quoted_case_referrers(objects, quoted)
     types = unsupported_types(tables.values())
     references = {i: sorted(set(t.depends_on) - {i}) for i, t in tables.items()}
+    keys = frozenset().union(*key_targets(tables.values()).values())
     unmapped = outside_schema_map({r for refs in references.values() for r in refs} | set(tables))
 
     def problem(reference: str) -> str | None:
         """What is wrong with a referenced object itself."""
         if reference.startswith("unresolved:"):
-            if classify_reference(reference, ()) == "system":
+            if reference not in keys and classify_reference(reference, ()) == "system":
                 return None
             return "which PixelVyne cannot match to an object in the upload"
         if reference in unmapped:
             return (f"in Oracle schema {parse_object_id(reference).schema}, which is not in the project's schema "
                     "map, so nothing says where it goes in PostgreSQL")
+        if reference.startswith("view:") and reference in keys:
+            return "which is a view: a PostgreSQL foreign key can only reference a table"
         if reference in types:
             return f"which PixelVyne does not support ({types[reference].rsplit(', so ', 1)[0]})"
         return None

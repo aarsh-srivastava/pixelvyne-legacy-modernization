@@ -160,6 +160,8 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
         return "text", "text"
     if t == "DATE":
         return "timestamp(0)", "date"
+    # SQLGlot writes TIMESTAMP(p) WITH LOCAL TIME ZONE as TIMESTAMPLTZ(p) when it reads a table's DDL
+    t = re.sub(r"^TIMESTAMPLTZ\s*(\(\s*\d\s*\))?$", lambda m: f"TIMESTAMP{m.group(1) or ''} WITH LOCAL TIME ZONE", t)
     m = re.fullmatch(r"TIMESTAMP\s*(?:\(\s*(\d)\s*\))?(\s+WITH\s+(?:LOCAL\s+)?TIME\s+ZONE)?", t)
     if m:
         base = "timestamptz" if m.group(2) else "timestamp"

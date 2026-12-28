@@ -341,6 +341,41 @@ def test_record_generic_skips_routines_using_a_table_that_cannot_be_migrated(mon
     assert "hr.employees, in Oracle schema hr, which is not in the project's schema map" in out
 
 
+def test_record_generic_skips_what_reaches_a_table_that_cannot_be_migrated(monkeypatch, tmp_path, capsys):
+    """The run blocks these too, so their answers could never be used (review of PR 58, finding 7): a caller of
+    a routine using emp, what fires a trigger writing it, a %ROWTYPE and a delete that cascades to it."""
+    folder = tmp_path / "indirect"
+    folder.mkdir()
+    (folder / "1.sql").write_text(
+        "CREATE TABLE lone (id NUMBER(4) PRIMARY KEY);\nCREATE TABLE logs (id NUMBER(4) PRIMARY KEY);\n"
+        "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, x XMLTYPE, l NUMBER(4) REFERENCES lone (id) ON DELETE CASCADE);\n",
+        encoding="utf-8")
+    bodies = {"uses": ("n NUMBER;", "SELECT COUNT(*) INTO n FROM emp;"), "calls": ("n NUMBER;", "n := uses();"),
+              "fires": ("", "INSERT INTO logs (id) VALUES (1);"), "typed": ("n emp%ROWTYPE;", "NULL;"),
+              "purges": ("", "DELETE FROM lone;"), "fine": ("n NUMBER;", "SELECT COUNT(*) INTO n FROM logs;")}
+    (folder / "2.sql").write_text(
+        "CREATE OR REPLACE TRIGGER trg AFTER INSERT ON logs FOR EACH ROW BEGIN INSERT INTO emp (id) VALUES (:NEW.id); "
+        "END;\n/\n" + "".join(f"CREATE OR REPLACE FUNCTION {name} RETURN NUMBER AS {declare} BEGIN {body} RETURN 0; "
+                              "END;\n/\n" for name, (declare, body) in bodies.items()), encoding="utf-8")
+    import oracledb
+
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+    m = _script("record_generic")
+    monkeypatch.setattr(oracledb, "connect", lambda **_kw: _Conn())
+    seen = {}
+
+    def stop(objects, columns, data, **_kw):
+        seen["routines"] = {o.name for o in objects if o.type.value == "function"}
+        raise _Stop
+
+    monkeypatch.setattr(m.generic, "generate", stop)
+    with pytest.raises(_Stop):
+        m.main([str(folder), "-o", str(tmp_path / "out.json")])
+    assert seen["routines"] == {"fine"}
+    out = capsys.readouterr().out
+    assert "Not recorded: function:legacy.calls uses table:legacy.emp (through function:legacy.uses)" in out
+
+
 def test_record_generic_refuses_a_bad_map_before_connecting(monkeypatch, tmp_path, capsys):
     import oracledb
 

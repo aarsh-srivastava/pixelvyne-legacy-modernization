@@ -56,7 +56,8 @@ from app.migration.features import (
     schema_map_findings,
     semantic_risks,
 )
-from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate
+from app.migration.table_reach import with_unseen_uses
+from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unresolved_reference_kinds
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
 from app.contracts.readiness import redact
@@ -197,19 +198,19 @@ def build_readiness(
 
     # Missing and external references: each stops its object and everything downstream.
     stops: dict[str, list[str]] = {}       # object_id -> its own stopping references
-    for unresolved in graph.unresolved:
-        code = _STOPPING_KINDS.get(unresolved.kind)
-        if code is None:
-            continue                           # system objects never block
-        for object_id in unresolved.referenced_by:
-            stops.setdefault(object_id, []).append(unresolved.reference)
+    kinds = unresolved_reference_kinds(objects, graph)
+    for (object_id, reference), kind in kinds.items():
+        if kind in _STOPPING_KINDS:            # system objects never block
+            stops.setdefault(object_id, []).append(reference)
     # A table whose foreign key leads to an uploaded table of an unmapped schema is stopped the same way, with
     # all that uses it: that schema has no place in PostgreSQL until someone decides (FK-7, 28 Dec audit).
     unmapped = outside_schema_map(by_id)
     unmapped_refs = {o.object_id: refs for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
+    roots = {*stops, *unmapped_refs}
     tables = frozenset(o.object_id for o in objects if o.type is ObjectType.TABLE)
-    downstream = {root: _stopped_with(graph, root, tables) for root in {*stops, *unmapped_refs}}
+    reach = with_unseen_uses(objects, graph) if roots else graph
+    downstream = {root: _stopped_with(reach, root, tables) for root in roots}
     stopped_by = _root_causes(stops, unmapped_refs, downstream)
 
     def blocks(root: str) -> list[str]:
@@ -217,7 +218,6 @@ def build_readiness(
 
     for root, refs in stops.items():
         obj, location = by_id[root], locations.get(root)
-        kinds = {u.reference: u.kind for u in graph.unresolved}
         for ref in sorted(refs):
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
@@ -227,9 +227,10 @@ def build_readiness(
                     FindingCode.EXTERNAL_REFERENCE, obj, location, hit.line if hit else None,
                     hit.text if hit else None, "requires a decision: " + _noted(*note, path), blocks(root)))
                 continue
-            detail = (f"refers to {path}, which is in no uploaded file" if kinds[ref] == "missing"
+            kind = kinds[root, ref]
+            detail = (f"refers to {path}, which is in no uploaded file" if kind == "missing"
                       else f"requires a decision: refers to {path}, in another schema ({_map_note(path)})")
-            findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
+            findings.append(_finding(_STOPPING_KINDS[kind], obj, location, hit.line if hit else None,
                                      hit.text if hit else None, detail, blocks(root)))
     for table, refs in unmapped_refs.items():
         for ref in refs:

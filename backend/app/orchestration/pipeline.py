@@ -52,6 +52,7 @@ from app.contracts import (
     TargetEnvironment,
     status_for_repair,
 )
+from app.migration.table_reach import with_unseen_uses
 from app.orchestration.dialect import SourceDialect
 from app.orchestration.oracle_dialect import ORACLE
 from app.orchestration.readiness import build_tickets
@@ -234,8 +235,8 @@ def _cannot_migrate(result: SchemaMigrationResult, objects) -> tuple[SchemaMigra
     * one of an Oracle schema the map leaves out (nothing says where it goes, 16 Dec);
     * one declared with a quoted, case-sensitive name: a check goes by the folded name and could find
       another table (17 Dec);
-    * a table with an unsupported column type, or whose foreign keys lead to any of these or to a table that
-      is not in the upload (table_support, 28 Dec audit): so a table readiness stops never ends passed.
+    * a table with an unsupported column type, or whose foreign keys lead to any of these, to a view or to a
+      table that is not in the upload (table_support, 28 Dec audit): so a table readiness stops never ends passed.
     """
     from app.migration.features import quoted_case_names, quoted_name_reason
     from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unmapped_reason
@@ -324,9 +325,10 @@ class PipelineEngine:
 
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}
         failed: dict[str, tuple[ObjectStatus, dict]] = {}   # G5 roots: status, and the paths to what they block
-        for outcome in schema_result.objects:
-            if outcome.object_id in set_aside:
-                failed[outcome.object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(graph, outcome.object_id))
+        # A table set aside also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades.
+        reach = with_unseen_uses(objects, graph) if set_aside else graph
+        for object_id in sorted(set_aside):
+            failed[object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(reach, object_id))
         stand_in = False
         tests = {o.object_id: self.tests_for(o.object_id, options.with_edge_cases) for o in objects}
         if not problems:
