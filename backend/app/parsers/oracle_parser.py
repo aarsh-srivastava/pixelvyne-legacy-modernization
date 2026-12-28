@@ -462,6 +462,53 @@ _NOT_A_TABLE = frozenset({
 })
 
 
+class _Frame:
+    """What _from_list_tables knows about one open bracket."""
+
+    __slots__ = ("in_list", "expect", "names", "with_open", "defines", "recursive")
+
+    def __init__(self, tentative: bool = False, defines=None, recursive: bool = False):
+        self.in_list = tentative       # inside a FROM list
+        self.expect = tentative        # a table is expected next
+        self.names: list = []          # the WITH names visible until this bracket closes
+        self.with_open = False         # between a WITH's queries and its main SELECT: another may follow
+        self.defines = defines         # this bracket is the query of that WITH name
+        self.recursive = recursive     # ... which has a column list, so it may use itself after UNION ALL
+
+
+def _is_name(token: str) -> bool:
+    """A word, or a closed, non-empty quoted name (not a stray quote)."""
+    return _word_char(token[0]) or (token[0] == '"' and len(token) > 2)
+
+
+def _with_key(token: str) -> tuple[str, str]:
+    """A WITH name as Oracle compares it: quoted exact, unquoted folded. An unquoted name with other than
+    ASCII letters equals only the same spelling (how it folds is not certain)."""
+    if token[0] == '"':
+        return ("name", token[1:-1])
+    return ("name", token.upper()) if token.isascii() else ("as written", token)
+
+
+def _with_header(tokens: list[str], k: int) -> tuple[int, bool] | None:
+    """For ``name [(columns)] AS (SELECT`` (or WITH, or a bracket) at ``k``: the index of the bracket its
+    query opens, and whether it has a column list. None for anything else."""
+    n, columns = len(tokens), False
+    if k >= n or not _is_name(tokens[k]):
+        return None
+    k += 1
+    if k < n and tokens[k] == "(":
+        columns, k = True, k + 1
+        while k + 1 < n and _is_name(tokens[k]) and tokens[k + 1] == ",":
+            k += 2
+        if not (k + 1 < n and _is_name(tokens[k]) and tokens[k + 1] == ")"):
+            return None
+        k += 2
+    if k + 2 < n and tokens[k].upper() == "AS" and tokens[k + 1] == "(" and tokens[k + 2].upper() in (
+            "SELECT", "WITH", "("):
+        return k + 1, columns
+    return None
+
+
 def _from_list_tables(masked: str) -> list[tuple[int, int]]:
     """The spans of ``masked`` (strings and comments blanked) that name a table in a FROM list, after a
     comma or in a bracketed join included: FROM a, b c, hr.d; FROM (emp e JOIN dept d ON ...) and nested
@@ -469,56 +516,106 @@ def _from_list_tables(masked: str) -> list[tuple[int, int]]:
     table: the FROM inside it is read on its own. TABLE(...), LATERAL (...) and other names followed by a
     bracket are not tables either. A list ends at a bracket closing it, a semicolon or a word of
     _FROM_LIST_END (right before a comma such a word is an alias: FROM a log, b), or USING with no bracket
-    (bind values; JOIN b USING (x) goes on). One pass over the tokens, with one frame per open bracket: linear in the text."""
+    (bind values; JOIN b USING (x) goes on).
+
+    A name a WITH clause defines is left out where it is visible: in the queries after it in the same
+    WITH and in the main query, up to the closing bracket or semicolon, subqueries included; in its own
+    query only after UNION ALL when it has a column list (a recursive query). Anywhere else, qualified
+    (hr.w), at a link (w@l), or in a WITH not read for certain, it is a table: a name too many stops an
+    object, a missing one hides a dependency.
+
+    One pass over the tokens, with one frame per open bracket: linear in the text."""
     if not _FROM_OR_JOIN.search(masked):
         return []                                # most routines: no list to read, no tokens to make
     matches = list(_LIST_TOKEN.finditer(masked))
     tokens = [m.group() for m in matches]
     spans: list[tuple[int, int]] = []
-    # per open bracket: [inside a FROM list, a table expected next]
-    stack: list[list[bool]] = [[False, False]]
+    visible: dict[tuple[str, str], int] = defaultdict(int)     # WITH name -> how many open frames define it
+    stack = [_Frame()]
+    body: tuple | None = None                    # (name, recursive) of the WITH query the next bracket opens
     k, n = 0, len(tokens)
 
-    def is_name(token: str) -> bool:     # a word, or a closed, non-empty quoted name (not a stray ")
-        return _word_char(token[0]) or (token[0] == '"' and len(token) > 2)
+    def define(frame: _Frame, key: tuple[str, str]) -> None:
+        frame.names.append(key)
+        visible[key] += 1
+
+    def close(frame: _Frame) -> None:
+        for key in frame.names:
+            visible[key] -= 1
 
     while k < n:
         token, frame = tokens[k], stack[-1]
+        header = None                            # the index a WITH name is looked for at, if any
         if token == "(":
-            stack.append([frame[1], frame[1]])   # where a table was expected: a bracketed join, unless SELECT
-            frame[1] = False
-        elif token == ")":
-            if len(stack) > 1:
-                stack.pop()
+            if body is not None:
+                stack.append(_Frame(False, *body))
+                body = None
             else:
-                frame[0] = frame[1] = False
+                stack.append(_Frame(frame.expect))   # a table expected: a bracketed join, unless SELECT
+                frame.with_open = False
+            frame.expect = False
+        elif token == ")":
+            close(stack.pop())
+            if not stack:
+                stack.append(_Frame())
+            elif frame.defines is not None:
+                define(stack[-1], frame.defines)
+                stack[-1].with_open = True
         elif token == ";":
-            stack = [[False, False]]
+            for open_frame in stack:
+                close(open_frame)
+            stack = [_Frame()]
         elif token == ",":
-            frame[1] = frame[0]
-        elif is_name(token):
+            frame.expect = frame.in_list
+            if frame.with_open:
+                header = k + 1
+        elif _is_name(token):
             word = token.upper() if token[0] != '"' else ""
+            follows = tokens[k + 1] if k + 1 < n else ""
+            if word == "SELECT":
+                frame.with_open = False
+            if word == "UNION" and frame.recursive and follows.upper() == "ALL":
+                define(frame, frame.defines)
+                frame.recursive = False
             if word in ("FROM", "JOIN"):
-                frame[0] = frame[1] = True
-            elif frame[1]:
-                frame[1] = False
+                frame.in_list = frame.expect = True
+            elif frame.expect:
+                frame.expect = False
                 if word in _NOT_A_TABLE:
-                    frame[0] = False
+                    frame.in_list = False
+                    header = k + 1 if word == "WITH" else None
                 else:
                     last = k
-                    if k + 2 < n and tokens[k + 1] == "." and is_name(tokens[k + 2]):
+                    if follows == "." and k + 2 < n and _is_name(tokens[k + 2]):
                         last = k + 2
-                    if not (last + 1 < n and tokens[last + 1] == "("):
+                    after = tokens[last + 1] if last + 1 < n else ""
+                    is_with_name = last == k and after not in (".", "@") and visible.get(_with_key(token), 0) > 0
+                    if after != "(" and not is_with_name:
                         spans.append((matches[k].start(), matches[last].end()))
                     k = last
             elif word in _FROM_LIST_END or word == "USING":
-                follows = tokens[k + 1] if k + 1 < n else ""
                 if follows != "," and not (word == "USING" and follows == "("):
-                    frame[0] = False
+                    frame.in_list = False
+                    header = k + 1 if word == "WITH" else None
         else:
-            frame[1] = False
+            frame.expect = False
+        found = _with_header(tokens, header) if header is not None else None
+        if found is not None:
+            body = (_with_key(tokens[header]), found[1])
+            k = found[0]                         # the bracket its query opens
+            continue
         k += 1
     return spans
+
+
+class UnsupportedTableName(MigrationInputError):
+    """A table later in a FROM list has a name no object id can hold ("My Table"). Leaving it out would
+    hide a dependency, so the upload is refused. The name itself is not repeated: it is text of the file."""
+
+    def __init__(self, offset: int, where: str = ""):
+        self.offset = offset           # where the name starts, in the text that was read
+        super().__init__(f"{where or 'a FROM list'} names a table PixelVyne cannot handle: Not a supported "
+                         "identifier (letters, digits, _, $ and # only)")
 
 
 def extract_table_references(source: str) -> tuple[list[str], list[str]]:
@@ -617,10 +714,8 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
     for start, end in _from_list_tables(source) if readable else ():
         try:
             reads.add(name_of(source[start:end]))
-        except ValueError as exc:
-            # "My Table": no object id can hold it. Leaving it out would hide a dependency, so the upload
-            # is refused with the reason.
-            raise MigrationInputError(f"a FROM list names a table PixelVyne cannot handle. {exc}") from exc
+        except ValueError:
+            raise UnsupportedTableName(start) from None
 
     for pattern in write_patterns:
         for match in pattern.finditer(dml_source):
@@ -1599,7 +1694,13 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         object_type = TYPE_MAP[kind]
         source = "\n\n".join(item["source_parts"])
 
-        reads, writes = extract_table_references(source)
+        try:
+            reads, writes = extract_table_references(source)
+        except UnsupportedTableName as exc:      # the members of a package are inside its source
+            place = _member_location(item, exc.offset)
+            object_id = make_object_id(object_type.value, name, schema=item["schema_id"])
+            raise UnsupportedTableName(
+                exc.offset, f"{place.file} line {place.line}: a FROM list in {object_id}") from None
 
         # For CREATE TABLE foreign keys, capture referenced tables too, schema kept
         # (REFERENCES hr.departments is hr.departments, not hr; v11).

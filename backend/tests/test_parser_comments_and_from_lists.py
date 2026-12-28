@@ -271,6 +271,82 @@ def test_a_later_table_whose_name_cannot_be_an_id_is_refused_with_the_reason(nam
         parsed({"v.sql": f"CREATE OR REPLACE VIEW v AS SELECT 1 x FROM {name} t;\n"})
 
 
+def test_the_refusal_names_the_file_line_and_object_but_not_the_name():
+    from app.contracts import MigrationInputError
+
+    body = ("CREATE OR REPLACE PACKAGE pk AS\n  PROCEDURE p;\nEND pk;\n/\n"
+            "/* two\n lines */\nCREATE OR REPLACE PACKAGE BODY pk AS\n  PROCEDURE p IS\n    v NUMBER;\n  BEGIN\n"
+            "    SELECT 1 INTO v\n      FROM emp e,\n           \"pa55 word\" t;\n  END p;\nEND pk;\n/\n")
+    with pytest.raises(MigrationInputError) as info:
+        parsed({"ok.sql": "CREATE TABLE emp (id NUMBER);\n", "code/pk.sql": body})
+    assert "code/pk.sql line 13: a FROM list in package:legacy.pk" in str(info.value)
+    assert "pa55" not in str(info.value)
+
+
+@pytest.mark.parametrize("sql, reads", [
+    ("WITH w AS (SELECT id FROM plain) SELECT e.id FROM emp2 e, w c", ["emp2", "plain"]),
+    ("WITH w AS (SELECT id FROM plain) SELECT e.id FROM emp2 e, W c", ["emp2", "plain"]),
+    ('WITH w AS (SELECT id FROM plain) SELECT e.id FROM emp2 e, "W" c', ["emp2", "plain"]),
+    ('WITH "My Cte" AS (SELECT id FROM plain) SELECT e.id FROM emp2 e, "My Cte" c', ["emp2", "plain"]),
+    ("WITH größe AS (SELECT id FROM plain) SELECT e.id FROM emp2 e, größe c", ["emp2", "plain"]),
+    ("WITH w (a, b) AS (SELECT 1, 2 FROM t) SELECT 1 FROM e, w", ["e", "t"]),
+    ("WITH w AS (SELECT 1 FROM t), x AS (SELECT 1 FROM u, w) SELECT 1 FROM e, x, w", ["e", "t", "u"]),
+    ("WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a, w UNION SELECT 1 FROM b, w", ["a", "b", "t"]),
+    ("WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a WHERE EXISTS (SELECT 1 FROM b, w)", ["a", "b", "t"]),
+    ("WITH w AS (SELECT 1 FROM t) (SELECT 1 FROM a, w)", ["a", "t"]),
+    ("WITH w AS (SELECT 1 FROM t) SELECT 1 FROM (w JOIN a ON 1 = 1)", ["a", "t"]),
+    ("SELECT 1 FROM a, (WITH w AS (SELECT 1 FROM t) SELECT 1 FROM b, w) s, c", ["a", "b", "c", "t"]),
+    ("WITH w (n) AS (SELECT 1 FROM t UNION ALL SELECT n FROM a, w) SELECT 1 FROM b, w", ["a", "b", "t"]),   # recursive
+    ("WITH w (n) AS (SELECT 1 FROM t UNION ALL SELECT n FROM a, w) SEARCH DEPTH FIRST BY n, m SET o, "
+     "x AS (SELECT 1 FROM u, w) SELECT 1 FROM b, w, x", ["a", "b", "t", "u"]),
+    ("INSERT INTO z WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a, w", ["a", "t"]),
+])
+def test_a_name_a_with_clause_defines_is_not_a_later_table(sql, reads):
+    assert extract_table_references(sql)[0] == reads
+
+
+@pytest.mark.parametrize("sql, reads", [
+    ("WITH w AS (SELECT 1 FROM a, w) SELECT 1 FROM b", ["a", "b", "w"]),                       # its own query
+    ("WITH w (n) AS (SELECT 1 FROM a, w) SELECT 1 FROM b", ["a", "b", "w"]),                   # no UNION ALL
+    ("WITH w (n) AS (SELECT 1 FROM a, w UNION ALL SELECT 1 FROM c) SELECT 1 FROM b", ["a", "b", "c", "w"]),
+    ("WITH x AS (SELECT 1 FROM a, w), w AS (SELECT 1 FROM t) SELECT 1 FROM b", ["a", "b", "t", "w"]),   # earlier
+    ("BEGIN WITH w AS (SELECT 1 FROM t) SELECT 1 INTO v FROM a; SELECT 1 INTO v FROM b, w; END;",
+     ["a", "b", "t", "w"]),                                                                    # another statement
+    ("SELECT 1 FROM (WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a) s, w", ["a", "t", "w"]),      # outer query
+    ("SELECT 1 FROM a, w WHERE x IN (WITH w AS (SELECT 1 FROM t) SELECT 1 FROM b)", ["a", "b", "t", "w"]),
+    ("WITH w AS (WITH i AS (SELECT 1 FROM t) SELECT 1 FROM a, i) SELECT 1 FROM b, i", ["a", "b", "i", "t"]),
+    ("WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a, hr.w", ["a", "hr.w", "t"]),                 # qualified
+    ("WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a, w@remote", ["a", "t", "w"]),                # at a link
+    ('WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a, "w"', ["a", "t", "w"]),                     # another name
+    ('WITH "w" AS (SELECT 1 FROM t) SELECT 1 FROM a, w', ["a", "t", "w"]),
+    ("WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; w AS (SELECT 1 FROM t) SELECT 1 FROM a, w",
+     ["a", "t", "w"]),                                                                         # not certain
+    ("SELECT 1 FROM a, w START WITH w = 1 CONNECT BY PRIOR x = y", ["a", "w"]),
+    ("WITH w AS (SELECT 1 FROM t) SELECT 1 FROM w", ["t", "w"]),                               # first name: as before
+    ("WITH w AS (SELECT 1 FROM t) SELECT 1 FROM a JOIN w ON 1 = 1", ["a", "t", "w"]),
+])
+def test_outside_its_scope_the_same_name_is_still_a_table(sql, reads):
+    assert extract_table_references(sql)[0] == reads
+
+
+def test_a_view_using_its_with_name_later_in_the_list_can_proceed():
+    view = by_id(parsed({"a.sql": "CREATE TABLE plain (id NUMBER);\nCREATE TABLE emp2 (id NUMBER);\n"
+                                  "CREATE OR REPLACE VIEW v AS WITH w AS (SELECT id FROM plain)\n"
+                                  "SELECT e.id FROM emp2 e, w c WHERE e.id = c.id;\n"}))["view:legacy.v"]
+    assert view.depends_on == ["table:legacy.emp2", "table:legacy.plain"]
+
+
+def test_with_clauses_are_read_in_linear_time():
+    chain = "WITH " + ", ".join(f"w{i} (a, b) AS (SELECT 1 FROM t, w{i - 1})" for i in range(1, 30_000))
+    nested = "SELECT 1 FROM a, (WITH w AS (" * 30_000
+    broken = "WITH w (a, b, " * 60_000 + "WITH " * 200_000
+    started = time.perf_counter()
+    assert extract_table_references(chain + " SELECT 1 FROM a, w5")[0] == ["a", "t", "w0"]
+    extract_table_references(nested + " FROM ")
+    extract_table_references(broken + " FROM ")
+    assert time.perf_counter() - started < 15
+
+
 def test_delete_from_returning_reads_only_the_table():
     assert extract_table_references("DELETE FROM t RETURNING a, b INTO x, y;") == (["t"], ["t"])
 
