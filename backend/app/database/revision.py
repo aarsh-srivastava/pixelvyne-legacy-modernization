@@ -14,6 +14,7 @@ Reading the revision never changes the database.
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import re
@@ -101,10 +102,11 @@ class SchemaGuard:
         self.app, self.engine = app, engine
         self.active = False
         self.last: tuple[float, Revision] | None = None
+        self.looking = asyncio.Lock()
 
     async def __call__(self, scope: dict, receive: Any, send: Any) -> None:
         if scope["type"] == "lifespan":
-            self.active, self.last = True, None
+            self.active, self.last, self.looking = True, None, asyncio.Lock()      # a lock belongs to one event loop
             await self._look()
             try:
                 await self.app(scope, receive, send)
@@ -121,13 +123,14 @@ class SchemaGuard:
         await self.app(scope, receive, send)
 
     async def _look(self) -> Revision:
-        if self.last and time.monotonic() - self.last[0] < RECHECK_SECONDS:
-            return self.last[1]
-        found = await run_in_threadpool(check, self.engine())
-        if not found.ok and (self.last is None or self.last[1] != found):
-            log.error("not serving requests: %s", found.message)
-        self.last = (time.monotonic(), found)
-        return found
+        async with self.looking:            # requests at the same moment share one look
+            if self.last and time.monotonic() - self.last[0] < RECHECK_SECONDS:
+                return self.last[1]
+            found = await run_in_threadpool(check, self.engine())
+            if not found.ok and (self.last is None or self.last[1] != found):
+                log.error("not serving requests: %s", found.message)
+            self.last = (time.monotonic(), found)
+            return found
 
 
 async def _refuse(send: Any, message: str) -> None:

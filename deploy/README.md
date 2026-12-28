@@ -39,9 +39,9 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
 * Alerts: set `ALERT_WEBHOOK_URL` to a Slack, Teams or Google Chat incoming webhook; a failed
   run, a stale run and a fix check that could not run post there. Logs: `docker compose ... logs -f api worker`
   (JSON, credentials redacted).
-* Upgrade: `git pull`, then `deploy/upgrade.sh`. It builds, stops the API and worker, takes a backup,
-  migrates the database, and starts them again: a short outage. If the backup or the migration fails,
-  they stay stopped.
+* Upgrade: `git pull`, then `deploy/upgrade.sh`. It builds, stops the API and worker (a run in progress
+  finishes first, at most 15 minutes), takes a backup, migrates the database, and starts them again: a
+  short outage, longer if a run was in progress. If the backup or the migration fails, they stay stopped.
 * If the site answers 503, `docker compose ... logs api worker` shows the database's revision and the
   one the code expects. **Newer than the code:** go back to the code that has that revision. Do not run
   `alembic downgrade`: it can lose data.

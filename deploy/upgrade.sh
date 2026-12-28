@@ -12,9 +12,10 @@ $compose up -d --wait app-db
 stopped=""
 trap '[ -z "$stopped" ] || echo "UPGRADE FAILED: the API and worker are stopped. Fix the problem above, then run this again." >&2' ERR
 stopped=1
+echo "stopping the API and worker; a run in progress finishes first (at most 15 minutes)"
 $compose stop api worker
 deploy/backup.sh
 $compose run --rm -T api alembic upgrade head
 stopped=""
-$compose up -d || { echo "The database is migrated, but the stack did not come up healthy. See: $compose logs api worker" >&2; exit 1; }
+$compose up -d --wait || { echo "The database is migrated, but the stack did not come up healthy. See: $compose logs api worker" >&2; exit 1; }
 echo "upgraded; check: $compose ps"

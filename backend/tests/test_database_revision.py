@@ -8,10 +8,12 @@ blocked migration gives up in a bounded time and changes nothing.
 
 from __future__ import annotations
 
+import asyncio
 import os
 import subprocess
 import sys
 import threading
+import time
 import uuid
 from pathlib import Path
 
@@ -183,6 +185,28 @@ def test_the_api_stops_serving_when_the_database_moves_under_it(db, client):
     _stamp(db, "9999")
     assert client.get("/api/v1/health/ready").status_code == 503
     assert client.get("/api/v1/projects").status_code == 503
+
+
+def test_requests_at_the_same_moment_share_one_look_at_the_revision(monkeypatch):
+    looks, served = [], []
+
+    def slow_check(_engine):
+        looks.append(1)
+        time.sleep(0.1)
+        return revision.Revision("current", "ok")
+
+    async def app(scope, _receive, _send):
+        if scope["type"] == "http":
+            served.append(scope["path"])
+            return
+        guard.last = None                   # started; its last look has expired
+        looks.clear()
+        await asyncio.gather(*(guard({"type": "http", "path": "/api/v1/projects"}, None, None) for _ in range(10)))
+
+    monkeypatch.setattr(revision, "check", slow_check)
+    guard = revision.SchemaGuard(app, engine=lambda: None)
+    asyncio.run(guard({"type": "lifespan"}, None, None))
+    assert len(served) == 10 and len(looks) == 1
 
 
 # ------------------------------------------------------------------ the worker

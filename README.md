@@ -126,7 +126,8 @@ docker compose run --rm api alembic heads     # must print exactly one head
 ```
 
 After a pull or a branch switch that brings a new revision, stop the API and worker, migrate, and
-start them again:
+start them again. The worker first finishes the run in progress, at most 15 minutes
+(`docker compose stop -t 0 worker` gives that run up):
 
 ```bash
 docker compose stop api worker

@@ -119,6 +119,40 @@ def test_restore_and_upgrade_migrate_while_the_api_and_worker_are_stopped():
         assert stop < migrate < start, name
 
 
+def test_upgrade_waits_for_every_container_so_an_unhealthy_start_is_reported():
+    script = (ROOT / "deploy" / "upgrade.sh")
+    if not script.exists():
+        pytest.skip("upgrade.sh is not in this checkout")
+    last = [li for li in script.read_text(encoding="utf-8").splitlines() if li.startswith("$compose up -d")][-1]
+    assert "--wait" in last and "||" in last
+    services = _load(PROD)["services"]              # without a health check, "up --wait" takes a crashing worker for a good one
+    assert "inspect ping" in " ".join(services["worker"].get("healthcheck", {}).get("test", []))
+
+
+# ------------------------------------------------------------------ stopping a busy worker
+
+def test_a_stopped_worker_gets_the_time_to_finish_its_longest_task():
+    """Docker kills a container 10 s after the stop by default. That fails the running run, and leaves
+    a task the worker held (put back for a retry) with the dead worker."""
+    from app.worker import celery_app
+
+    for path in (DEV, PROD):
+        grace = str(_load(path)["services"]["worker"].get("stop_grace_period", "10s"))
+        assert grace.endswith("m"), f"{path.name}: {grace}"
+        assert int(grace[:-1]) * 60 >= celery_app.conf.task_time_limit + 60, path.name
+
+
+def test_a_killed_workers_task_is_delivered_again_before_its_run_is_failed_as_stale():
+    """Later than the longest task, so work in progress is not delivered twice as a matter of course (it
+    would be harmless: only one delivery claims a run). Redis is swept for such tasks every 100 s."""
+    from app.orchestration import fix_runs, migration_runs
+    from app.worker import celery_app
+
+    timeout = celery_app.conf.broker_transport_options.get("visibility_timeout", 3600)      # Redis's default
+    stale = min(migration_runs.STALE_AFTER, fix_runs.STALE_AFTER).total_seconds()
+    assert celery_app.conf.task_time_limit < timeout < stale - 100
+
+
 # ------------------------------------------------------------------ readiness (audit, 15 Dec)
 
 def test_both_stacks_check_the_api_for_readiness_not_just_liveness():

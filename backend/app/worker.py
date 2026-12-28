@@ -46,6 +46,10 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,   # long jobs: take one at a time
     task_time_limit=900,            # hard stop at 15 minutes
     task_soft_time_limit=840,
+    # A killed worker's tasks are delivered again after 16 minutes, not Redis's hour: longer than any
+    # task runs, and sooner than a queued run or fix check is failed (STALE_AFTER). A task delivered
+    # twice is harmless: one delivery claims the row (orchestration/leases.py).
+    broker_transport_options={"visibility_timeout": 960},
     task_track_started=True,
     result_expires=60 * 60 * 24,
     task_serializer="json",

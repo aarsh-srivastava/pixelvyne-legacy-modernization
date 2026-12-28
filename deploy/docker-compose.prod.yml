@@ -63,6 +63,13 @@ services:
   worker:
     <<: *app
     command: ["celery", "-A", "app.worker:celery_app", "worker", "--loglevel=info", "--concurrency=2"]
+    stop_grace_period: 16m      # finish the running task first (at most 15 minutes); Docker kills after 10 s by default
+    healthcheck:
+      test: ["CMD-SHELL", "celery -A app.worker:celery_app inspect ping --timeout 5 -d celery@$$HOSTNAME | grep -q pong"]
+      interval: 30s
+      timeout: 15s
+      retries: 5
+      start_period: 30s
 
   web:
     build:
