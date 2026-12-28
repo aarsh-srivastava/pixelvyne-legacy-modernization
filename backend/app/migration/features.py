@@ -704,7 +704,9 @@ _STATEMENT_START = (r"(?:(?<![\w$#])|(?<=BEGIN)|(?<=THEN)|(?<=ELSE)|(?<=LOOP)|(?
                     r"|(?<=OR)|(?<=NOT)|(?<=IF))")
 _NAME = r'(?:[\w$#]+|"(?:[^"]|"")+")'
 _CURSOR_REF = re.compile(rf"\s*{_NAME}(?:\s*\.\s*{_NAME})*\s*", re.I)
-_OPEN = re.compile(rf"{_STATEMENT_START}OPEN(?=[\s\w$#\"])(\s*+)([^;]{{0,600}})", re.I)
+# Look ahead, never consume: an earlier word starting with OPEN (IF open_mode = 1 THEN OPEN rc FOR v_sql)
+# must not hide the real OPEN (28 Dec).
+_OPEN = re.compile(rf"{_STATEMENT_START}OPEN(?=[\s\w$#\"])(\s*+)(?=([^;]{{0,1200}}))", re.I)
 _STATIC_QUERY = re.compile(r"\s*+(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#])", re.I)
 _NOT_AN_EXPRESSION = re.compile(r"\s*(?::=|=>|=|\.|,|;|$)")
 _FOR = re.compile(r"FOR", re.I)
@@ -720,9 +722,10 @@ def _opens_for_text(masked: str) -> bool:
     FOR (opened_for) do not count; each would need two removed comments. Linear: each OPEN looks only
     _LOOKAHEAD characters ahead (28 Dec)."""
     for opening in _OPEN.finditer(masked):
-        open_glued, rest = not opening.group(1), opening.group(2)
+        open_glued = not opening.group(1)
+        rest = re.sub(r"\s+", " ", opening.group(2))      # a long comment kept as line breaks counts as one space
         standalone, glued = [], []
-        for word in _FOR.finditer(rest, 0, _LOOKAHEAD):
+        for word in _FOR.finditer(rest, 0, min(len(rest), _LOOKAHEAD + 200)):
             i, j = word.start(), word.end()
             before_glued = i > 0 and (rest[i - 1].isalnum() or rest[i - 1] in "_$#")
             after_glued = j < len(rest) and (rest[j].isalnum() or rest[j] in "_$#")
@@ -740,12 +743,13 @@ def _opens_for_text(masked: str) -> bool:
 
 #: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
 #: (PL/SQL Web Toolkit), CTX_ (Oracle Text), HTMLDB_ and WWV_ (older APEX); also SYS. and quoted, with the
-#: member called. Many run SQL text (DBMS_SQL, DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC,
-#: OWA_UTIL.CELLSPRINT, DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted
+#: member called; a letter may be glued in front, which a removed comment leaves after a keyword
+#: (SELECT/*c*/DBMS_XMLGEN..., WHILE/*c*/DBMS_SQL..., DEFAULT/*c*/DBMS_SQL...). Many run SQL text (DBMS_SQL,
+#: DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC, OWA_UTIL.CELLSPRINT,
+#: DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted
 #: case-sensitive names every such call counts as able to run SQL text, except what SQL_SAFE_PACKAGES lists.
 _SQL_TEXT_PACKAGE = re.compile(
-    r"(?:(?<![\w$#.\"])|(?<=BEGIN)|(?<=THEN)|(?<=ELSE)|(?<=LOOP)|(?<=RETURN)|(?<=WHEN)|(?<=AND)|(?<=OR)|(?<=NOT)"
-    r"|(?<=IF))(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL|OWA|CTX|HTMLDB|WWV)_[A-Za-z0-9_$#]*)\"?\s*\.\s*"
+    r"(?<![0-9_$#.\"])(?:\"?SYS\"?\s*\.\s*)?\"?((?:DBMS|APEX|UTL|OWA|CTX|HTMLDB|WWV)_[A-Za-z0-9_$#]*)\"?\s*\.\s*"
     r"\"?([A-Za-z_][\w$#]*)?", re.I)
 
 #: Oracle packages examined and found unable to run SQL text (24 Dec). None = every member; a set = only

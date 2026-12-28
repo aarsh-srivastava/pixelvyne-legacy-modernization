@@ -1330,3 +1330,39 @@ def test_the_cursor_check_stays_linear_on_one_huge_statement():
     assert runs_sql_text(big) is None                                   # static: nothing to count
     assert runs_sql_text(many) is None
     assert time.perf_counter() - started < 3
+
+
+@pytest.mark.parametrize("statement, declare", [
+    ("IF open_mode = 1 THEN OPEN rc FOR v_sql; CLOSE rc; END IF", "open_mode NUMBER; rc SYS_REFCURSOR;"),
+    ("IF opened THEN OPEN rc FOR v_sql; CLOSE rc; END IF", "opened BOOLEAN; rc SYS_REFCURSOR;"),
+    ("CASE open_mode WHEN 1 THEN OPEN rc FOR v_sql; CLOSE rc; END CASE", "open_mode NUMBER; rc SYS_REFCURSOR;"),
+    ("IF open_ok(1) THEN OPEN rc FOR v_sql; CLOSE rc; END IF", "rc SYS_REFCURSOR;"),
+    ("SELECT/*c*/DBMS_XMLGEN.GETXML(v_sql) INTO v_x FROM dual", "v_x CLOB;"),
+    ("WHILE/*c*/DBMS_SQL.FETCH_ROWS(c) > 0 LOOP NULL; END LOOP", "c INTEGER;"),
+    ("NULL", "c INTEGER DEFAULT/*c*/DBMS_SQL.OPEN_CURSOR;"),
+    ("OPEN rc" + "\n" * 420 + "FOR v_sql; CLOSE rc", "rc SYS_REFCURSOR;"),           # a long comment before FOR
+])
+def test_sql_text_counts_after_an_open_word_or_glued_select_while_default(statement, declare):
+    # 28 Dec, recheck of 5b2ae51: an earlier "open..." word hid the real OPEN; fixes were verified
+    from app.orchestration.human_fix import _quoted_reach
+
+    objects = _with_routine(statement, declare=f"v_sql VARCHAR2(400); {declare}")
+    assert _quoted_reach(objects)["function:legacy.f_x"].startswith("has dynamic SQL (")
+
+
+def test_sql_text_in_a_package_member_or_trigger_with_an_open_word_counts():
+    from app.orchestration.human_fix import _quoted_reach
+
+    pkg = ("CREATE OR REPLACE PACKAGE rpt2 AS\n  PROCEDURE run(p_sql VARCHAR2);\nEND rpt2;\n/\n"
+           "CREATE OR REPLACE PACKAGE BODY rpt2 AS\n  PROCEDURE run(p_sql VARCHAR2) IS\n    rc SYS_REFCURSOR;\n"
+           "    open_flag NUMBER := 1;\n  BEGIN\n    IF open_flag = 1 THEN OPEN rc FOR p_sql; CLOSE rc; END IF;\n"
+           "  END run;\nEND rpt2;\n/\n")
+    trg = ("CREATE OR REPLACE TRIGGER trg_p BEFORE INSERT ON plain FOR EACH ROW\nDECLARE rc SYS_REFCURSOR; "
+           "v_sql VARCHAR2(100) := UPPER('select 1 from dual');\nBEGIN IF :NEW.id > 0 THEN/*c*/OPEN rc FOR v_sql; "
+           "CLOSE rc; END IF; END;\n/\n")
+    with schema_map_in_use({"legacy": "public"}):
+        objects = parse_sources_detailed({**FK_TO_QUOTED, "p.sql": pkg, "trg.sql": trg}).objects
+    reach = _quoted_reach(objects)
+    assert [i for i in reach if "rpt2" in i] and all(reach[i].startswith(("has dynamic SQL (", "uses "))
+                                                     for i in reach if "rpt2" in i)
+    assert reach["trigger:legacy.trg_p"].startswith("has dynamic SQL (")

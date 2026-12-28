@@ -184,12 +184,13 @@ detail:
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
   `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including one comment with
   no space around it, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE` or `BEGIN/*c*/OPEN`; two comments inside
-  one word, such as `OPEN/*c*/rc/*c*/FOR/*c*/v_sql`, are not recognised. An explicit cursor whose name ends in
-  `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
+  one word, such as `OPEN/*c*/rc/*c*/FOR/*c*/v_sql`, are not recognised. `FOR` is looked for up to about 600
+  characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor whose name
+  ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
-  qualified by another owner is **not** recognised (`CTXSYS.CTX_QUERY`, `XDB.DBMS_XMLSCHEMA`,
-  `FLOWS_030000.WWV_FLOW_...`), nor are synonyms of these packages or packages without one of the prefixes
+  qualified by another owner is **not** recognised (`XDB.DBMS_XMLSCHEMA`, `FLOWS_030000.WWV_FLOW_...`; an owner
+  whose name ends in `SYS`, such as `CTXSYS.CTX_QUERY`, happens to be), nor are synonyms of these packages or packages without one of the prefixes
   (`SDO_`, `SEM_APIS`...): a known gap, covered only when a string in the routine names the object (below).
   Examined and not counted:
   all of `DBMS_OUTPUT`, `DBMS_LOB`, `DBMS_RANDOM`, `DBMS_LOCK`, `DBMS_APPLICATION_INFO`, `DBMS_CRYPTO`,
@@ -200,7 +201,8 @@ detail:
   `SIMPLE_SQL_NAME`, `QUALIFIED_SQL_NAME`). Any other package or member, such as
   `DBMS_UTILITY.EXEC_DDL_STATEMENT` or `ANALYZE_SCHEMA`, counts until it is examined. A static
   `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks, also for a cursor named like
-  `rc_for`) does not count.
+  `rc_for`) does not count; only a comment glued between such a name and `SELECT` (`OPEN rc_for FOR/*c*/SELECT`)
+  makes it count, a cautious refusal.
 * a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or
   bare (`'Emp'`) for human fixes, because code inside or outside the upload could run it
   (`util_pkg.exec_sql('DELETE FROM "Emp"')`). The one exception is a string passed straight to a message
