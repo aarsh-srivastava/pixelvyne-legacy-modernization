@@ -75,26 +75,108 @@ TYPE_MAP = {
 # 2. Comment handling
 # ---------------------------------------------------------------------------
 
+_Q_CLOSE = {"[": "]", "{": "}", "(": ")", "<": ">"}
+
+
+def _word_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_$#"
+
+
+def _quoted_end(sql: str, i: int, never_closed: set[str]) -> int | None:
+    """Where the string or quoted identifier starting at ``i`` ends (the index after it), or None when
+    nothing is quoted there. Strings: '...' with '' inside, and q-quoting (q'[...]', Q'{...}', nq'<...>',
+    q'!...!'), recognised as features.mask_oracle recognises them. An unterminated quote ends where the
+    old pattern ended it (at its last doubled quote, or nowhere), so malformed text reads as before.
+    ``never_closed`` remembers the closing marks already searched to the end in vain (linear time)."""
+
+    def find(mark: str, at: int) -> int:
+        if mark in never_closed:
+            return -1
+        found = sql.find(mark, at)
+        if found == -1:
+            never_closed.add(mark)
+        return found
+
+    ch = sql[i]
+    if ch in "qQ":
+        if sql[i + 1:i + 2] == "'" and i + 2 < len(sql) and (
+                i == 0 or not _word_char(sql[i - 1])
+                or (sql[i - 1] in "nN" and (i == 1 or not _word_char(sql[i - 2])))):
+            end = find(_Q_CLOSE.get(sql[i + 2], sql[i + 2]) + "'", i + 3)
+            if end != -1:
+                return end + 2
+        return None              # not q-quoting (or never closed): the quote after it is read on its own
+    j, last_pair = i + 1, None
+    while True:                  # '...' or "...", a doubled mark inside
+        j = find(ch, j)
+        if j == -1:
+            return None if last_pair is None else last_pair + 1
+        if sql[j + 1:j + 2] == ch:
+            last_pair, j = j, j + 2
+            continue
+        return j + 1
+
+
+_COMMENT_OR_QUOTE = re.compile(r"['\"qQ]|--|/\*")
+
+
 def remove_comments(sql: str) -> str:
-    """Remove SQL line and block comments without removing quoted text."""
+    """Remove SQL line and block comments without removing quoted text.
 
-    pattern = re.compile(
-        r"""
-        ('(?:''|[^'])*')       # single-quoted string
-        |("(?:\"\"|[^"])*")    # double-quoted identifier/string
-        |(--[^\n]*)            # line comment
-        |(/\*.*?\*/)           # block comment
-        """,
-        re.DOTALL | re.VERBOSE,
-    )
+    Oracle reads a comment as a separator, so a block comment that touches code on both sides becomes
+    one space (``FROM/*x*/emp`` is ``FROM emp``, not ``FROMemp``). A block comment over several lines
+    becomes its line breaks, and a line comment ends at its line break, which stays, so every line keeps
+    its number. Nothing is added where whitespace, or the start or end of the text, already separates
+    the tokens, so such text comes out exactly as before. Strings (also q-quoted) and quoted names are
+    kept as written, and ``--`` or ``/*`` inside them is not a comment. An unterminated block comment is
+    left as it is, and the text after it is read on, as before.
+    """
 
-    def replace(match: re.Match) -> str:
-        if match.group(1) or match.group(2):
-            return match.group(0)
-        # Keep a block comment's line breaks, so line numbers after it stay right.
-        return "\n" * match.group(0).count("\n")
+    out: list[str] = []
+    start = i = 0
+    n = len(sql)
+    glued = False                # whether the text kept so far ends in something other than whitespace
+    never_closed: set[str] = set()
 
-    return pattern.sub(replace, sql)
+    def keep(piece: str) -> None:
+        nonlocal glued
+        if piece:
+            out.append(piece)
+            glued = not piece[-1].isspace()
+
+    while i < n:
+        found = _COMMENT_OR_QUOTE.search(sql, i)
+        if found is None:
+            break
+        i = found.start()
+        ch = sql[i]
+        if ch in "'\"qQ":
+            end = _quoted_end(sql, i, never_closed)
+            i = end if end is not None else i + 1
+            continue
+        two = sql[i:i + 2]
+        if two == "--":
+            end = sql.find("\n", i)
+            end = n if end == -1 else end
+            keep(sql[start:i])
+            start = i = end
+            continue
+        if two == "/*":
+            end = -1 if "*/" in never_closed else sql.find("*/", i + 2)
+            if end == -1:
+                never_closed.add("*/")
+                i += 1
+                continue
+            end += 2
+            keep(sql[start:i])
+            breaks = sql.count("\n", i, end)
+            if breaks:
+                keep("\n" * breaks)
+            elif glued and end < n and not sql[end].isspace() and sql[end:end + 2] not in ("--", "/*"):
+                keep(" ")        # code on both sides: keep them apart (a comment next decides for itself)
+            start = i = end
+    keep(sql[start:])
+    return "".join(out)
 
 
 # ---------------------------------------------------------------------------
