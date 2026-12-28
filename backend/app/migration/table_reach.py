@@ -13,7 +13,12 @@ INTO. That is not all it relies on. ``with_unseen_uses`` adds, for deciding what
 * a package's own declarations and initialisation, on which every member relies.
 
 A FROM clause is not parsed form by form: every name in it that is an uploaded table counts, except where
-Oracle allows an alias only. So a form nobody listed blocks a routine too much, never too little.
+Oracle allows an alias or a column only: after a table's name, in a join's ON or USING, and in a subquery
+outside its own FROM. So a form nobody listed blocks a routine too much, never too little.
+
+The parser removes comments without leaving a space, so ``d/*c*/ual`` reaches this module as ``dual``. Code that
+holds such a word (``joined_words``) is read wider: a keyword or a table's name inside a word counts, and so
+does a column named like a table. All other code is read as it is written: ``dual`` is not a table d.
 
 The graph it returns serves blocking only: conversion order, impact analysis and tickets keep the parser's
 graph, and DEPENDS_ON is unchanged. When a statement cannot be told for sure the use is assumed: at worst a
@@ -69,9 +74,10 @@ class ForeignKey:
     on_delete: str                  # "cascade" | "set_null" | "no_action"
 
 
-def _masked(source: str, names: frozenset[str] = frozenset()) -> str:
+def _masked(source: str, names: frozenset[str] = frozenset(), joined: bool = True) -> str:
     """``source`` without strings and comments, made safe to read: quoted names hold only name characters,
-    and, given ``names``, a keyword joined to another or to one of them is set apart again."""
+    and, given ``names``, a keyword joined to another or to one of them is set apart again. Unless words were
+    ``joined`` by a removed comment, only a number can touch the keyword after it (1FROM)."""
     from app.parsers.oracle_parser import _blank_strings
 
     code = re.sub(r'"([^"]+)"', lambda m: '"' + re.sub(r"[^\w$#]", "_", m.group(1)) + '"',
@@ -82,7 +88,7 @@ def _masked(source: str, names: frozenset[str] = frozenset()) -> str:
 
     def apart(match: re.Match) -> str:
         word = match.group(0)
-        if word[0] == '"':
+        if word[0] == '"' or not (joined or word[0].isdigit()):
             return word
         if word not in seen:
             seen[word] = " ".join(_set_apart(word, names) or [word])
@@ -198,9 +204,10 @@ def _set_columns(clause: str) -> frozenset[str] | None:
     return None if not columns or "row" in columns else columns
 
 
-def _changes(code: str, find) -> list[_Change]:
+def _changes(code: str, find, joined: bool = True) -> list[_Change]:
     """What the statements of ``code`` (masked) change. ``find`` turns a name as written into the ids it may
-    be. DELETE (SELECT ...) and UPDATE (SELECT ...) change one of the tables they name: any may be it."""
+    be. DELETE (SELECT ...) and UPDATE (SELECT ...) change one of the tables they name: any may be it. With
+    words ``joined`` by a removed comment, any name in the statement may be."""
     found = []
     for match in _DML.finditer(code):
         delete, update, insert, merge, name = match.groups()
@@ -208,7 +215,11 @@ def _changes(code: str, find) -> list[_Change]:
         end = code.find(";", match.end())
         rest = code[match.end():end if end >= 0 else len(code)]
         if name == "(":
-            targets = {i for token in _TOKEN.finditer(rest) if token.group(1) for i in find(token.group(1))}
+            if joined or not re.match(r"[\s(]*(?:SELECT|WITH)\b", rest, re.I):
+                named = [token.group(1) for token in _TOKEN.finditer(rest) if token.group(1)]
+            else:
+                named = [written for written, _ in _named_in_from(rest, joined)]
+            targets = {i for written in named for i in find(written)}
         else:
             targets = find(name)
         assigns = re.search(r"\bSET\b(.*)", rest, re.I | re.S)
@@ -222,16 +233,18 @@ def _changes(code: str, find) -> list[_Change]:
     return found
 
 
-def _named_in_from(code: str) -> list[tuple[str, bool]]:
+def _named_in_from(code: str, joined: bool = True) -> list[tuple[str, bool]]:
     """(name, first) for each name in a FROM clause of ``code`` (masked), or between MERGE INTO and ON, that
     is not plainly an alias or a column. The clause runs to its WHERE, GROUP BY, ... or closing bracket;
-    what is inside brackets belongs to it. ``first``: a table must stand there."""
+    what is inside brackets belongs to it. ``first``: a table must stand there. With words ``joined`` by a
+    removed comment a column counts too: the FROM or JOIN that says which is which may be hidden in a word."""
     names = []
     starts = [(m.end(), "FROM") for m in _FROM.finditer(code)]
     merges = {m.end() for m in re.finditer(r"\bMERGE\s+INTO\b", code, re.I)}
     starts += [(end, "INTO") for end in merges]
     for start, before in starts:
         depth, listed = 0, [True]                      # listed: is this bracket part of the list of tables?
+        columns = [""]                                 # why this bracket now holds columns only, if it does
         for token in _TOKEN.finditer(code, start):
             name, mark, _ = token.groups()
             if before == "ON" and depth == 0 and start in merges:
@@ -240,18 +253,29 @@ def _named_in_from(code: str) -> list[tuple[str, bool]]:
                 break
             if mark == "(":
                 depth += 1
+                columns.append("outer" if columns[-1] or (before == "USING" and start not in merges) else "")
                 listed.append(listed[-1] and before != "USING" and before in _BEFORE_A_TABLE | {",", "("})
             elif mark == ")":
                 depth -= 1
                 listed.pop()
+                columns.pop()
             elif name:
                 word = name.upper()
                 if word in ("SELECT", "WITH"):
                     listed[-1] = False                 # a subquery: its own FROM lists its tables
+                    columns[-1] = "subquery"
+                elif word == "ON" and listed[-1] and not columns[-1]:
+                    columns[-1] = "on"                 # to the next comma or join
+                elif word in ("JOIN", "APPLY") and columns[-1] == "on":
+                    columns[-1] = ""
+                elif columns[-1] and not joined:
+                    pass
                 elif before in _KEYWORDS | {",", "(", "="}:       # anything else before it: an alias
                     names.append((name, listed[-1] and before in _BEFORE_A_TABLE | {",", "("}))
                 before = word if word in _KEYWORDS else "a name"
                 continue
+            elif mark == "," and columns[-1] == "on":
+                columns[-1] = ""
             before = mark or "="
     return names
 
@@ -264,16 +288,18 @@ def _new_values(code: str) -> frozenset[str]:
     return frozenset(_fold(n) for n in names)
 
 
-def _package_code(package: IRObject, members: list[IRObject], names: frozenset[str]) -> str:
+def _package_code(package: IRObject, members: list[IRObject], names: frozenset[str], joined: bool) -> str:
     """A package's masked code outside its members: declarations, types, cursors and initialisation."""
     code = package.source_code
     for member in members:
         code = code.replace(member.source_code.strip(), " ")
-    return _MEMBER_HEADING.sub(" ", _masked(code, names))
+    return _MEMBER_HEADING.sub(" ", _masked(code, names, joined))
 
 
-def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> DependencyGraph:
-    """``graph`` with a link for each use described in the module docstring."""
+def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
+                     joined_words: frozenset[str] | None = None) -> DependencyGraph:
+    """``graph`` with a link for each use described in the module docstring. ``joined_words``: the parser's
+    list of words that removing a comment made; None (not known) reads all code as if it held one."""
     from app.parsers.dependency_analyzer import _place
     from app.parsers.oracle_parser import _raw_table_references
 
@@ -337,16 +363,21 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> Dep
                     queue.append(_Change(child, "update", frozenset(key.columns) or None))
         return result
 
-    def uses(obj: IRObject, code: str) -> tuple[set[str], set[str]]:
+    def has_joined(obj: IRObject) -> bool:
+        return joined_words is None or any(w.lower() in joined_words for w in re.findall(r"[\w$#]+", obj.source_code))
+
+    def uses(obj: IRObject, code: str, joined: bool) -> tuple[set[str], set[str]]:
         """(ids relied on, relations written) by ``code``, which ``obj`` runs."""
         place, found = placer(obj), set()
         queries = {_fold(name) for name in _CTE.findall(code)}
 
         def find(name: str) -> set[str]:
-            """What a name standing for a table may be. One the upload does not have counts as each table it
-            starts with: ``empe`` is what FROM lone, emp/*c*/e leaves."""
+            """What a name standing for a table may be. With words joined, one the upload does not have counts
+            as each table it starts with: ``empe`` is what FROM lone, emp/*c*/e leaves."""
             if exact := place(name):
                 return {exact}
+            if not joined:
+                return set()
             *schema, last = re.findall(_ID, name)
             if last.upper() in _KEYWORDS or last.startswith('"') or (not schema and _fold(last) in queries):
                 return set()
@@ -358,9 +389,9 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> Dep
                 parts = parts[:-1]                     # the column; nothing left: a variable's type
             if 1 <= len(parts) <= 2 and (target := place(".".join(parts))):
                 found.add(target)
-        for name, first in _named_in_from(code):
+        for name, first in _named_in_from(code, joined):
             found |= find(name) if first else {i for i in [place(name)] if i}
-        changes = _changes(code, find)
+        changes = _changes(code, find, joined)
         changes += [_Change(i, "insert") for statement in _INSERT_ALL.findall(code)
                     for name in re.findall(rf"\bINTO\s*({_QUALIFIED})", statement, re.I) for i in find(name)]
         if obj.trigger is not None and "update" in obj.trigger.events and (columns := _new_values(code)):
@@ -379,12 +410,13 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> Dep
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
             continue
-        found, written = uses(obj, _masked(obj.source_code, names))
+        joined = has_joined(obj)
+        found, written = uses(obj, _masked(obj.source_code, names, joined), joined)
         links |= {Link(obj.object_id, i, "references") for i in found if i != obj.object_id}
         links |= {Link(obj.object_id, i, "writes") for i in written}
         if obj.type is ObjectType.PACKAGE and members[obj.object_id]:
-            code = _package_code(obj, members[obj.object_id], names)
-            found, written = uses(obj, code)
+            code = _package_code(obj, members[obj.object_id], names, joined)
+            found, written = uses(obj, code, joined)
             found |= {i for name in _raw_table_references(code) if (i := placer(obj)(name))}
             for member in members[obj.object_id]:
                 links |= {Link(member.object_id, i, "references") for i in found}

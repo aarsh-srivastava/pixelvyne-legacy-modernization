@@ -149,6 +149,18 @@ def split_statements_with_lines(sql: str) -> list[tuple[str, int]]:
     return statements
 
 
+def joined_words(sql: str) -> frozenset[str]:
+    """Every word (lower case) that removing a comment makes out of two: ``d/*c*/ual`` leaves ``dual``.
+
+    Oracle reads two words there, and once the comment is gone nothing tells them from one. A word that is
+    not listed stands in the upload as it is. Comments are found as remove_comments finds them; one that
+    leaves a line break joins nothing."""
+    marked = re.sub(
+        r"""('(?:''|[^'])*'|"(?:""|[^"])*")|--[^\n]*|/\*.*?\*/""",
+        lambda m: m.group(1) or ("\n" if "\n" in m.group(0) else "\0"), sql, flags=re.DOTALL)
+    return frozenset(word.replace("\0", "").lower() for word in re.findall(r"[\w$#]+(?:\0+[\w$#]+)+", marked))
+
+
 # ---------------------------------------------------------------------------
 # 4. General extraction helpers
 # ---------------------------------------------------------------------------
@@ -459,6 +471,21 @@ def extract_dependencies(
     return sorted(dependencies)
 
 
+_TRIGGER_ID = r'(?:"[^"]+"|[\w$#]+)'
+_TRIGGER_EVENT = rf"(?:INSERT|DELETE|UPDATE(?:\s*OF\s*{_TRIGGER_ID}(?:\s*,\s*{_TRIGGER_ID})*)?)"
+#: A DML trigger's header, word by word: name, timing, events, ON, table. Read this way ON needs no space
+#: around it (ON"LONE", or ONlone where a comment was removed) and a column onhand is not ON hand. Of two
+#: readings the longer name wins, so a word that stands alone is never cut.
+_TRIGGER_HEADER = re.compile(
+    rf"\A[^';]*?\bTRIGGER\s*{_TRIGGER_ID}(?:\s*\.\s*{_TRIGGER_ID})?\s*(?P<timing>BEFORE|AFTER|INSTEAD\s*OF)"
+    rf"\s*(?P<events>{_TRIGGER_EVENT}(?:\s*OR\s*{_TRIGGER_EVENT})*)"
+    rf"\s*ON\s*(?P<table>{_TRIGGER_ID})(?:\s*\.\s*(?P<second>{_TRIGGER_ID}))?",
+    re.IGNORECASE,
+)
+#: One event of that header, up to the next one or the end.
+_ONE_TRIGGER_EVENT = re.compile(rf"({_TRIGGER_EVENT})\s*(?:OR\s*(?={_TRIGGER_EVENT})|$)", re.IGNORECASE)
+
+
 def extract_trigger_metadata(source: str) -> dict | None:
     """Extract the firing conditions from an Oracle CREATE TRIGGER statement.
 
@@ -466,12 +493,13 @@ def extract_trigger_metadata(source: str) -> dict | None:
     and row-level setting. Canonical table resolution happens separately.
     """
 
-    trigger_match = re.search(
-        r"\b(BEFORE|AFTER|INSTEAD\s+OF)\b"
+    trigger_match = _TRIGGER_HEADER.search(source) or re.search(
+        # any other header (a compound, DDL or system trigger, or an option in front)
+        r"\b(?P<timing>BEFORE|AFTER|INSTEAD\s+OF)\b"
         r"(?P<events>.*?)"
-        r"\bON\s+"
+        r'\bON(?:\s+|(?="))'
         r'(?P<table>"[^"]+"|[\w$#]+)'
-        r'(?:\s*\.\s*("[^"]+"|[\w$#]+))?',
+        r'(?:\s*\.\s*(?P<second>"[^"]+"|[\w$#]+))?',
         source,
         re.IGNORECASE | re.DOTALL,
     )
@@ -479,16 +507,15 @@ def extract_trigger_metadata(source: str) -> dict | None:
     if not trigger_match:
         return None
 
-    timing_text = re.sub(
-        r"\s+", " ", trigger_match.group(1).strip().lower()
-    )
-
-    timing = timing_text.replace(" ", "_")
+    timing = re.sub(r"\s+", "", trigger_match.group("timing").lower()).replace("insteadof", "instead_of")
 
     if timing not in {"before", "after", "instead_of"}:
         return None
 
     event_clause = trigger_match.group("events")
+    if trigger_match.re is _TRIGGER_HEADER:              # spaced as written, whatever the source left out
+        event_clause = " OR ".join(re.sub(r"^UPDATE\s*OF\s*", "UPDATE OF ", event, flags=re.IGNORECASE)
+                                   for event in _ONE_TRIGGER_EVENT.findall(event_clause))
 
     events = list(
         dict.fromkeys(
@@ -526,9 +553,9 @@ def extract_trigger_metadata(source: str) -> dict | None:
     )
 
     # Include the optional schema qualification.
-    if trigger_match.group(4):
+    if trigger_match.group("second"):
         table_reference += "." + re.sub(
-            r"\s+", "", trigger_match.group(4)
+            r"\s+", "", trigger_match.group("second")
         )
 
 
@@ -1269,6 +1296,8 @@ class ParseResult:
     #: is both), "synonym" (a CREATE SYNONYM of the upload, not followed; detail empty, written = its target),
     #: or "other_spelling" (emp where the upload declares "Emp"; detail = the declared spelling).
     reference_notes: dict[str, dict[str, tuple[str, str, str]]] = field(default_factory=dict)
+    #: joined_words of every file: the words that are two words in the upload.
+    joined_words: frozenset[str] = frozenset()
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
@@ -1505,6 +1534,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         declared_names=declared_names,
         declared_schemas=declared_schemas,
         reference_notes=reference_notes,
+        joined_words=frozenset().union(*map(joined_words, sources.values())),
     )
 
 
