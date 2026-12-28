@@ -1,7 +1,8 @@
 -- id: cu-021
 -- category: cursors
--- title: Cursor expression CURSOR(SELECT ...)
--- why: A CURSOR(...) expression in a query is a REF cursor: no rule.
+-- title: Cursor expression CURSOR(SELECT ...) in an explicit cursor
+-- why: A CURSOR(...) expression in the select list returns a nested REF cursor, fetched into a SYS_REFCURSOR.
+-- why: Explicit and REF cursors have no rule (Gemini route); with Gemini off it is not converted.
 -- expect function:legacy.nested_cursor_count: stop
 -- expect table:legacy.emp: pass
 -- expect table:legacy.dept: pass
@@ -22,12 +23,20 @@ CREATE TABLE dept (
 );
 -- file: 02_code.sql
 CREATE OR REPLACE FUNCTION nested_cursor_count(p_dummy IN NUMBER) RETURN NUMBER IS
-  v NUMBER := 0;
-  rc SYS_REFCURSOR;
+  CURSOR c IS
+    SELECT d.dept_id, CURSOR(SELECT e.ename FROM emp e WHERE e.dept_id = d.dept_id) FROM dept d;
+  v_dept dept.dept_id%TYPE;
+  rc     SYS_REFCURSOR;
+  v      NUMBER := 0;
 BEGIN
-  FOR r IN (SELECT d.dept_id, CURSOR(SELECT e.ename FROM emp e WHERE e.dept_id = d.dept_id) AS staff FROM dept d) LOOP
+  OPEN c;
+  LOOP
+    FETCH c INTO v_dept, rc;
+    EXIT WHEN c%NOTFOUND;
     v := v + 1;
+    CLOSE rc;
   END LOOP;
+  CLOSE c;
   RETURN v;
 END nested_cursor_count;
 /

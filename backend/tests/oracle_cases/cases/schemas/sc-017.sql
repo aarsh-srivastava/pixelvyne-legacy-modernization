@@ -1,14 +1,15 @@
 -- id: sc-017
 -- category: schemas
 -- title: Sequence of another mapped schema
--- why: hr.staff_seq is mapped; a legacy procedure inserts with hr.staff_seq.NEXTVAL (sequence rule). No fixed
--- why: answer: the value depends on the sequence.
+-- why: hr.staff_seq is mapped; a legacy procedure inserts with hr.staff_seq.NEXTVAL (sequence rule). The first
+-- why: value of the new sequence is 100.
 -- schema_map: {"legacy": "public", "hr": "hr_target"}
 -- expect table:hr.staff: pass
 -- expect sequence:hr.staff_seq: pass
--- expect procedure:legacy.hire_staff: convert
+-- expect procedure:legacy.hire_staff: pass
 -- dep: procedure:legacy.hire_staff -> sequence:hr.staff_seq
 -- dep: procedure:legacy.hire_staff -> table:hr.staff
+-- test: {"id": "sc-017-a", "object": "procedure:legacy.hire_staff", "inputs": {"p_name": "Zoe"}, "oracle": {"table_diffs": [{"table": "hr.staff", "inserted": [{"staff_id": 100, "name": "Zoe", "dept_id": null}]}]}}
 -- file: 01_tables.sql
 CREATE TABLE hr.staff (
   staff_id NUMBER(6)    PRIMARY KEY,

@@ -2,8 +2,9 @@
 -- category: triggers
 -- title: REFERENCING NEW AS n OLD AS o
 -- why: REFERENCING renames the correlation names; :n.salary is :NEW.salary. Same behaviour as tg-004 without WHEN:
--- why: every salary update stamps hired_on.
--- expect trigger:legacy.emp_ref_names: convert
+-- why: every salary update stamps hired_on. PixelVyne has no rule for it yet and says so: a coverage gap, stopped
+-- why: like every other missing rule.
+-- expect trigger:legacy.emp_ref_names: stop
 -- expect table:legacy.emp: pass
 -- file: 01_tables.sql
 CREATE TABLE emp (

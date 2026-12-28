@@ -5,10 +5,11 @@
 -- why: independent and must still be converted.
 -- expect function:legacy.bonus_rate2: stop
 -- expect function:legacy.uses_rate: stop
--- expect function:legacy.flat_bonus: convert
+-- expect function:legacy.flat_bonus: pass
 -- dep: function:legacy.uses_rate -> function:legacy.bonus_rate2
 -- blocked: function:legacy.bonus_rate2
 -- blocked: function:legacy.uses_rate
+-- test: {"id": "rt-016-a", "object": "function:legacy.flat_bonus", "inputs": {"p_amount": 100}, "oracle": {"return": 600}}
 CREATE OR REPLACE FUNCTION bonus_rate2(p_grade IN VARCHAR2) RETURN NUMBER IS
   v NUMBER;
 BEGIN

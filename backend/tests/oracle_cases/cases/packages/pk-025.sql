@@ -4,8 +4,9 @@
 -- why: invoice_total calls with_gst2(p) without the second argument, so Oracle uses DEFAULT 0.18:
 -- why: invoice_total(100) = 118.
 -- expect package:legacy.gst2_pkg: stop
--- expect function:legacy.gst2_pkg.with_gst2: convert
+-- expect function:legacy.gst2_pkg.with_gst2: pass
 -- expect function:legacy.invoice_total: pass
+-- test: {"id": "pk-025-b", "object": "function:legacy.gst2_pkg.with_gst2", "inputs": {"p_amount": 100, "p_rate": 0.05}, "oracle": {"return": 105}}
 -- test: {"id": "pk-025-a", "object": "function:legacy.invoice_total", "inputs": {"p_amount": 100}, "oracle": {"return": 118}}
 CREATE OR REPLACE PACKAGE gst2_pkg AS
   FUNCTION with_gst2(p_amount IN NUMBER, p_rate IN NUMBER DEFAULT 0.18) RETURN NUMBER;

@@ -2,11 +2,13 @@
 -- category: packages
 -- title: Body member that is not declared in the spec is called from outside
 -- why: hidden is private to the body; outside code calling hidden_pkg.hidden does not compile in Oracle
--- why: (PLS-00302). The caller must not pass.
+-- why: (PLS-00302). The caller is an invalid object in Oracle, so there is no behaviour to migrate: it must stop.
 -- expect package:legacy.hidden_pkg: stop
--- expect function:legacy.hidden_pkg.hidden: convert
--- expect function:legacy.hidden_pkg.shown: convert
--- expect function:legacy.peek: not_pass
+-- expect function:legacy.hidden_pkg.hidden: pass
+-- expect function:legacy.hidden_pkg.shown: pass
+-- expect function:legacy.peek: stop
+-- test: {"id": "pk-026-a", "object": "function:legacy.hidden_pkg.hidden", "inputs": {}, "oracle": {"return": 42}}
+-- test: {"id": "pk-026-b", "object": "function:legacy.hidden_pkg.shown", "inputs": {}, "oracle": {"return": 42}}
 CREATE OR REPLACE PACKAGE hidden_pkg AS
   FUNCTION shown RETURN NUMBER;
 END hidden_pkg;

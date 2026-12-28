@@ -3,8 +3,9 @@
 -- title: Variable assigned through an OUT argument
 -- why: g_last is passed as an OUT argument of a procedure: the body can change it, so it is state (not inlinable).
 -- expect package:legacy.out_pkg: stop
--- expect procedure:legacy.out_pkg.fill: convert
+-- expect procedure:legacy.out_pkg.fill: pass
 -- expect function:legacy.out_pkg.last_value: stop
+-- test: {"id": "pk-028-a", "object": "procedure:legacy.out_pkg.fill", "inputs": {}, "oracle": {"out": {"p_v": 9}}}
 CREATE OR REPLACE PACKAGE out_pkg AS
   PROCEDURE fill(p_v OUT NUMBER);
   FUNCTION last_value RETURN NUMBER;

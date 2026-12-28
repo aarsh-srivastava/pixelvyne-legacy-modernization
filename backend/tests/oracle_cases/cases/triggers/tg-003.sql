@@ -1,14 +1,15 @@
 -- id: tg-003
 -- category: triggers
 -- title: AFTER UPDATE OF salary writes a history row
--- why: Each salary change of a row writes one history row with the old and new salary (hist_id from a sequence,
--- why: changed_on SYSDATE: neither can be fixed in a test).
--- expect trigger:legacy.emp_salary_hist: convert
+-- why: Each salary change of a row writes one history row with the old and new salary (hist_id is the new
+-- why: sequence's first value, 1; changed_on holds the clock and is left out of the comparison).
+-- expect trigger:legacy.emp_salary_hist: pass
 -- expect table:legacy.emp: pass
 -- expect table:legacy.salary_hist: pass
 -- expect sequence:legacy.salary_hist_seq: pass
 -- dep: trigger:legacy.emp_salary_hist -> table:legacy.salary_hist
 -- dep: trigger:legacy.emp_salary_hist -> sequence:legacy.salary_hist_seq
+-- test: {"id": "tg-003-a", "object": "trigger:legacy.emp_salary_hist", "inputs": {}, "oracle": {"table_diffs": [{"table": "emp", "updated": [{"key": {"emp_id": 3}, "before": {"emp_id": 3, "ename": "Meena", "dept_id": 20, "mgr_id": 1, "salary": 3900, "hired_on": null}, "after": {"emp_id": 3, "ename": "Meena", "dept_id": 20, "mgr_id": 1, "salary": 4000, "hired_on": null}}]}, {"table": "salary_hist", "inserted": [{"hist_id": 1, "emp_id": 3, "old_salary": 3900, "new_salary": 4000, "changed_on": null}]}]}, "fixture_rows": {"emp": [{"emp_id": 1, "ename": "Asha", "dept_id": 10, "mgr_id": null, "salary": 5000, "hired_on": null}, {"emp_id": 2, "ename": "Ravi", "dept_id": 10, "mgr_id": 1, "salary": 4200.5, "hired_on": null}, {"emp_id": 3, "ename": "Meena", "dept_id": 20, "mgr_id": 1, "salary": 3900, "hired_on": null}]}, "action": "UPDATE emp SET salary = 4000 WHERE emp_id = 3", "masked": {"salary_hist": ["changed_on"]}}
 -- file: 01_tables.sql
 CREATE TABLE emp (
   emp_id    NUMBER(6)     PRIMARY KEY,

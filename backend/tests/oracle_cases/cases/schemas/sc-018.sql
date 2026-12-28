@@ -5,7 +5,8 @@
 -- schema_map: {"legacy": "public", "hr": "hr_target"}
 -- expect table:finance.ledger2: stop
 -- expect function:legacy.ledger2_rows: stop
--- expect function:legacy.plain_seven: convert
+-- expect function:legacy.plain_seven: pass
+-- test: {"id": "sc-018-a", "object": "function:legacy.plain_seven", "inputs": {"p_dummy": 0}, "oracle": {"return": 7}}
 -- file: 01_tables.sql
 CREATE TABLE finance.ledger2 (
   entry_id NUMBER(8) PRIMARY KEY

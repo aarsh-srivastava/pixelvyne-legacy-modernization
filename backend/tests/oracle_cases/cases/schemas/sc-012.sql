@@ -5,9 +5,10 @@
 -- schema_map: {"legacy": "public", "hr": "hr_target"}
 -- expect table:hr.staff: pass
 -- expect table:legacy.dept: pass
--- expect view:legacy.staff_depts: convert
+-- expect view:legacy.staff_depts: pass
 -- dep: view:legacy.staff_depts -> table:hr.staff
 -- dep: view:legacy.staff_depts -> table:legacy.dept
+-- test: {"id": "sc-012-a", "object": "view:legacy.staff_depts", "inputs": {}, "oracle": {"rows": [{"staff_id": 1, "name": "A", "dname": "Ops"}]}, "fixture_rows": {"hr.staff": [{"staff_id": 1, "name": "A", "dept_id": 20}, {"staff_id": 2, "name": "B", "dept_id": null}], "dept": [{"dept_id": 20, "dname": "Ops", "loc": null}]}}
 -- file: 01_tables.sql
 CREATE TABLE hr.staff (
   staff_id NUMBER(6)    PRIMARY KEY,

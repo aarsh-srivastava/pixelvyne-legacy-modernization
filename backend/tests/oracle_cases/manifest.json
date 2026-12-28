@@ -3,7 +3,7 @@
  "categories": {
   "packages": {
    "description": "Packages: spec and body, overloads, package state, constants",
-   "cases": 29
+   "cases": 34
   },
   "cursors": {
    "description": "Explicit, implicit and REF cursors, cursor FOR loops, cursor attributes",
@@ -11,11 +11,11 @@
   },
   "exceptions": {
    "description": "Named exceptions, PRAGMA EXCEPTION_INIT, RAISE_APPLICATION_ERROR, WHEN OTHERS",
-   "cases": 26
+   "cases": 27
   },
   "triggers": {
    "description": "Row and statement triggers, BEFORE / AFTER, :NEW / :OLD, WHEN, compound triggers",
-   "cases": 28
+   "cases": 29
   },
   "dynamic_sql": {
    "description": "EXECUTE IMMEDIATE, OPEN FOR a string, DBMS_SQL",
@@ -31,7 +31,7 @@
   },
   "dates_numbers": {
    "description": "DATE arithmetic, TRUNC / ROUND, ADD_MONTHS, MONTHS_BETWEEN, NUMBER precision, implicit conversion, NVL / DECODE, '' as NULL",
-   "cases": 70
+   "cases": 78
   },
   "quoted_names": {
    "description": "Quoted mixed-case names and reserved words",
@@ -51,10 +51,10 @@
   },
   "routines": {
    "description": "Plain functions and procedures: parameters, SELECT INTO, DML, control flow",
-   "cases": 36
+   "cases": 37
   }
  },
- "total": 369,
+ "total": 385,
  "cases": [
   {
    "id": "co-001",
@@ -431,14 +431,14 @@
    "file": "cases/cursors/cu-020.sql",
    "title": "Cursor FOR loop over a view",
    "objects": 3,
-   "tests": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
    "id": "cu-021",
    "category": "cursors",
    "file": "cases/cursors/cu-021.sql",
-   "title": "Cursor expression CURSOR(SELECT ...)",
+   "title": "Cursor expression CURSOR(SELECT ...) in an explicit cursor",
    "objects": 3,
    "tests": 0,
    "uncertain": false
@@ -825,10 +825,10 @@
    "id": "dn-038",
    "category": "dates_numbers",
    "file": "cases/dates_numbers/dn-038.sql",
-   "title": "NUMBER without precision: 1/3 * 3",
+   "title": "NUMBER division keeps at least 38 significant digits",
    "objects": 1,
-   "tests": 0,
-   "uncertain": true
+   "tests": 1,
+   "uncertain": false
   },
   {
    "id": "dn-039",
@@ -836,7 +836,7 @@
    "file": "cases/dates_numbers/dn-039.sql",
    "title": "GREATEST with a NULL argument",
    "objects": 1,
-   "tests": 0,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -1032,9 +1032,9 @@
    "id": "dn-061",
    "category": "dates_numbers",
    "file": "cases/dates_numbers/dn-061.sql",
-   "title": "SYSDATE minus a hire date, in whole days",
+   "title": "SYSDATE minus a hire date, in whole days, against a threshold",
    "objects": 1,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -1114,6 +1114,78 @@
    "category": "dates_numbers",
    "file": "cases/dates_numbers/dn-070.sql",
    "title": "Rounding money with ROUND(x, 2) on a product of decimals",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-071",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-071.sql",
+   "title": "Difference of two truncated dates",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-072",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-072.sql",
+   "title": "TRUNC(d) - d is minus the time of day",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-073",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-073.sql",
+   "title": "ADD_MONTHS(d, 1) - d is the length of the billing period",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-074",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-074.sql",
+   "title": "Text from a NUMBER(10,2) variable has no trailing zeros",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-075",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-075.sql",
+   "title": "Text from a NUMBER(10,2) column has no trailing zeros",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-076",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-076.sql",
+   "title": "INTEGER variable rounds on assignment",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-077",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-077.sql",
+   "title": "BINARY_INTEGER variable rounds on assignment",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-078",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-078.sql",
+   "title": "A PLS_INTEGER return type rounds the returned value",
    "objects": 1,
    "tests": 1,
    "uncertain": false
@@ -1484,7 +1556,7 @@
    "file": "cases/dynamic_sql/dy-009.sql",
    "title": "The words EXECUTE IMMEDIATE only in a comment",
    "objects": 2,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -1754,7 +1826,7 @@
    "file": "cases/exceptions/ex-021.sql",
    "title": "WHEN OTHERS THEN NULL around an UPDATE",
    "objects": 2,
-   "tests": 0,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -1798,6 +1870,15 @@
    "category": "exceptions",
    "file": "cases/exceptions/ex-026.sql",
    "title": "Named exception for an INVALID_NUMBER in SQL",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-027",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-027.sql",
+   "title": "A caught failure keeps the block's earlier changes",
    "objects": 2,
    "tests": 1,
    "uncertain": false
@@ -2024,7 +2105,7 @@
    "file": "cases/packages/pk-007.sql",
    "title": "Standalone function calls a package member",
    "objects": 3,
-   "tests": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2042,7 +2123,7 @@
    "file": "cases/packages/pk-009.sql",
    "title": "Private helper in the body, not in the spec",
    "objects": 3,
-   "tests": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2105,7 +2186,7 @@
    "file": "cases/packages/pk-016.sql",
    "title": "Package member using a sequence",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2186,7 +2267,7 @@
    "file": "cases/packages/pk-025.sql",
    "title": "Caller relies on a DEFAULT parameter value",
    "objects": 3,
-   "tests": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2195,7 +2276,7 @@
    "file": "cases/packages/pk-026.sql",
    "title": "Body member that is not declared in the spec is called from outside",
    "objects": 4,
-   "tests": 0,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2213,7 +2294,7 @@
    "file": "cases/packages/pk-028.sql",
    "title": "Variable assigned through an OUT argument",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2222,6 +2303,51 @@
    "file": "cases/packages/pk-029.sql",
    "title": "Variable assigned through an OUT argument, with a test",
    "objects": 3,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "pk-030",
+   "category": "packages",
+   "file": "cases/packages/pk-030.sql",
+   "title": "Package member closed with an unnamed END",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-031",
+   "category": "packages",
+   "file": "cases/packages/pk-031.sql",
+   "title": "Package member written on one line",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-032",
+   "category": "packages",
+   "file": "cases/packages/pk-032.sql",
+   "title": "END of a package member on the last statement's line",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-033",
+   "category": "packages",
+   "file": "cases/packages/pk-033.sql",
+   "title": "A member calls a sibling closed with an unnamed END",
+   "objects": 3,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "pk-034",
+   "category": "packages",
+   "file": "cases/packages/pk-034.sql",
+   "title": "Package state changed through an OUT argument in one member and read in another",
+   "objects": 4,
    "tests": 1,
    "uncertain": false
   },
@@ -2285,7 +2411,7 @@
    "file": "cases/quoted_names/qn-007.sql",
    "title": "Quoted mixed-case column in an unquoted table",
    "objects": 2,
-   "tests": 0,
+   "tests": 1,
    "uncertain": true
   },
   {
@@ -2303,7 +2429,7 @@
    "file": "cases/quoted_names/qn-009.sql",
    "title": "A column named with an Oracle reserved word, quoted",
    "objects": 2,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2420,7 +2546,7 @@
    "file": "cases/quoted_names/qn-022.sql",
    "title": "Quoted column alias in a view",
    "objects": 2,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2564,7 +2690,7 @@
    "file": "cases/routines/rt-016.sql",
    "title": "A blocked object stops its callers, not the independent ones",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2582,7 +2708,7 @@
    "file": "cases/routines/rt-018.sql",
    "title": "INSERT with a sequence NEXTVAL",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2618,7 +2744,7 @@
    "file": "cases/routines/rt-022.sql",
    "title": "Two procedures that call each other",
    "objects": 2,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2690,7 +2816,7 @@
    "file": "cases/routines/rt-030.sql",
    "title": "Named-notation call between uploaded functions",
    "objects": 2,
-   "tests": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2708,7 +2834,7 @@
    "file": "cases/routines/rt-032.sql",
    "title": "Procedure without parameters that deletes rows",
    "objects": 2,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2735,7 +2861,7 @@
    "file": "cases/routines/rt-035.sql",
    "title": "A function with no parameters and no parentheses in the call",
    "objects": 2,
-   "tests": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2745,6 +2871,15 @@
    "title": "VARCHAR (not VARCHAR2) variable",
    "objects": 1,
    "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-037",
+   "category": "routines",
+   "file": "cases/routines/rt-037.sql",
+   "title": "Text built from the NUMBER 5.00",
+   "objects": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2852,7 +2987,7 @@
    "file": "cases/schemas/sc-012.sql",
    "title": "A view joining two schemas",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2897,7 +3032,7 @@
    "file": "cases/schemas/sc-017.sql",
    "title": "Sequence of another mapped schema",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2906,7 +3041,7 @@
    "file": "cases/schemas/sc-018.sql",
    "title": "Unmapped table blocks only its users",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -2960,7 +3095,7 @@
    "file": "cases/triggers/tg-002.sql",
    "title": "BEFORE INSERT trigger stamps SYSDATE",
    "objects": 2,
-   "tests": 0,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -2969,7 +3104,7 @@
    "file": "cases/triggers/tg-003.sql",
    "title": "AFTER UPDATE OF salary writes a history row",
    "objects": 4,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -3014,7 +3149,7 @@
    "file": "cases/triggers/tg-008.sql",
    "title": "INSTEAD OF trigger on a view",
    "objects": 4,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -3041,7 +3176,7 @@
    "file": "cases/triggers/tg-011.sql",
    "title": "Trigger calling an uploaded procedure",
    "objects": 4,
-   "tests": 1,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -3086,7 +3221,7 @@
    "file": "cases/triggers/tg-016.sql",
    "title": "Primary key from a sequence in a BEFORE INSERT trigger",
    "objects": 3,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -3104,7 +3239,7 @@
    "file": "cases/triggers/tg-018.sql",
    "title": "Trigger altered to DISABLE in a separate statement",
    "objects": 2,
-   "tests": 0,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -3149,7 +3284,7 @@
    "file": "cases/triggers/tg-023.sql",
    "title": "Trigger with the same name as its table",
    "objects": 2,
-   "tests": 0,
+   "tests": 2,
    "uncertain": false
   },
   {
@@ -3195,6 +3330,15 @@
    "title": "Trigger with a WHEN clause on INSERT using a constant",
    "objects": 2,
    "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "tg-029",
+   "category": "triggers",
+   "file": "cases/triggers/tg-029.sql",
+   "title": "ALTER TABLE ... DISABLE ALL TRIGGERS",
+   "objects": 2,
+   "tests": 1,
    "uncertain": false
   },
   {
@@ -3275,7 +3419,7 @@
    "file": "cases/views/vw-009.sql",
    "title": "View over a view",
    "objects": 3,
-   "tests": 0,
+   "tests": 2,
    "uncertain": false
   },
   {

@@ -1,12 +1,13 @@
 -- id: pk-016
 -- category: packages
 -- title: Package member using a sequence
--- why: next_id returns order_seq.NEXTVAL; the sequence rule applies. The value depends on the sequence state, so no
--- why: fixed test.
+-- why: next_id returns order_seq.NEXTVAL; the sequence rule applies. The first NEXTVAL of a new sequence is its
+-- why: START WITH value: 1000.
 -- expect package:legacy.ids_pkg: stop
--- expect function:legacy.ids_pkg.next_id: convert
+-- expect function:legacy.ids_pkg.next_id: pass
 -- expect sequence:legacy.order_seq: pass
 -- dep: function:legacy.ids_pkg.next_id -> sequence:legacy.order_seq
+-- test: {"id": "pk-016-a", "object": "function:legacy.ids_pkg.next_id", "inputs": {}, "oracle": {"return": 1000}}
 -- file: 01_tables.sql
 CREATE SEQUENCE order_seq START WITH 1000 INCREMENT BY 10;
 -- file: 02_code.sql
