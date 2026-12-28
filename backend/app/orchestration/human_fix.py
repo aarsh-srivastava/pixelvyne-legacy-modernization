@@ -10,7 +10,8 @@
    tests, once: a human's code gets no automatic repair.
 3. **Connected objects re-tested.** Everything that depends on the object, as G5 reaches it
    (uses links backwards, and the writers that fire a trigger), in the run's plan order:
-   * an object that passed in the run is tested again against the fixed object;
+   * an object that passed in the run is tested again against the fixed object; so is one whose
+     pass the run withdrew only because this object failed after it (a dependency cycle);
    * an object the failure blocked is now converted, deployed and tested by the engine's
      own converter, as the run would have done;
    * anything else (its own needs_human, error or readiness stop) is listed, not touched.
@@ -111,7 +112,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
 
     ``engine``: the PipelineEngine the run came from (its dialect, stages and tests). Gemini
     is never used here. Raises FixRefused when the fix cannot be checked at all."""
-    from app.orchestration.pipeline import analyse, failure_paths, plan_order
+    from app.orchestration.pipeline import analyse, failure_paths, plan_order, status_before_withdrawal
 
     options = options or run.options.model_copy(update={"gemini": False, "gemini_request_budget": 0})
     ticket = next((t for t in run.tickets if t.ticket_id == ticket_id), None)
@@ -142,8 +143,12 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     reach = analysis.reach                             # as the run blocks: also what fires a trigger indirectly
     connected = failure_paths(reach, obj.object_id)
     plan = [o for o in plan_order(objects, reach, lambda i: tests[i]) if o.object_id in connected]
-    unsound = [o.object_id for o in run.objects if o.status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR)
-               and o.object_id != obj.object_id and obj.object_id in failure_paths(reach, o.object_id)]
+    # Passes the run withdrew because something in the same cycle failed later: these objects failed nothing.
+    withdrawn = {o.object_id: status for o in run.objects if (status := status_before_withdrawal(o)) is not None}
+    causes = {o.object_id: failure_paths(reach, o.object_id) for o in run.objects
+              if o.status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR)
+              and o.object_id not in withdrawn and o.object_id != obj.object_id}
+    unsound = sorted(i for i, paths in causes.items() if obj.object_id in paths)
 
     retested: list[Retest] = []
     with engine.stages(env, objects, options, None) as stages:
@@ -167,13 +172,22 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                                            f"not re-tested: it {unsafe[other.object_id]}, a quoted, case-sensitive "
                                            "name PixelVyne cannot test safely"))
                     continue
-                if was_status in _WORKED:
+                if other.object_id in withdrawn and (
+                        remaining := sorted(i for i, paths in causes.items() if other.object_id in paths)):
+                    retested.append(Retest(other.object_id, was_status.value, None,
+                                           f"not re-tested: it passed before {', '.join(remaining)} failed, which this "
+                                           "fix does not change"))
+                    continue
+                had = withdrawn.get(other.object_id, was_status)
+                if had in _WORKED:
                     version = (was.repair.last_deployed_version or 1) if was and was.repair else 1
                     validation = stages.validate(other, tests[other.object_id], version)
-                    now = (ObjectStatus.PASSED if validation.status.value == "passed" and was_status is ObjectStatus.PASSED
+                    now = (ObjectStatus.PASSED if validation.status.value == "passed" and had is ObjectStatus.PASSED
                            else ObjectStatus.PASSED_NEEDS_REVIEW if validation.status.value == "passed"
                            else ObjectStatus.NEEDS_HUMAN)
-                    retested.append(Retest(other.object_id, was_status.value, now.value, "tested again"))
+                    how = (f"tested again: the run withdrew its pass because {obj.object_id} failed"
+                           if other.object_id in withdrawn else "tested again")
+                    retested.append(Retest(other.object_id, was_status.value, now.value, how))
                 elif was is not None and was_status is ObjectStatus.NOT_CONVERTED and obj.object_id in was.blocked_by \
                         and sorted(set(was.blocked_by) - {obj.object_id}):
                     others = sorted(set(was.blocked_by) - {obj.object_id})

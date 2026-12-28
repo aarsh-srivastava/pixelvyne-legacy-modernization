@@ -41,6 +41,7 @@ from app.contracts import (
     MigrationInputError,
     MigrationOptions,
     MigrationRun,
+    ObjectOutcome,
     ObjectStatus,
     ObjectType,
     ProgressSink,
@@ -231,9 +232,23 @@ def _not_kept(repair: RepairRun, roots: list[str], failed: dict[str, tuple[Objec
     work, so a person decides: needs_human, not not_converted (the contract: that one never reached the
     converter)."""
     names = ", ".join(f"{root} ({failed[root][0].value})" for root in roots)
+    ran = repair.final_validation is not None and repair.final_validation.tests
     return repair.model_copy(update={"outcome": RepairOutcome.NEEDS_HUMAN, "reason": (
-        f"Its tests passed, but it depends on {names}, which failed after it was tested: test it again once "
-        "that is fixed.")})
+        f"{'Its tests passed, but' if ran else 'No test ran for it, and'} it depends on {names}, which failed after "
+        "it was tested: test it again once that is fixed.")})
+
+
+def status_before_withdrawal(outcome: ObjectOutcome) -> ObjectStatus | None:
+    """What the object had ended before ``_not_kept`` withdrew its pass; None if nothing was withdrawn. The
+    repair loop gives every failure of its own a category, so a needs_human without one failed nothing."""
+    repair = outcome.repair
+    if outcome.status is not ObjectStatus.NEEDS_HUMAN or repair is None or repair.category is not None:
+        return None
+    tested, conversion = repair.final_validation, repair.final_conversion
+    if tested is None or tested.failed or conversion is None or not conversion.compiled_ok:
+        return None
+    return (ObjectStatus.PASSED if tested.tests and not conversion.needs_review
+            else ObjectStatus.PASSED_NEEDS_REVIEW)
 
 
 def blocked_reason(object_id: str, roots: list[str], failed: dict[str, tuple[ObjectStatus, dict]]) -> str:

@@ -16,10 +16,13 @@ import random
 import pytest
 
 from app.contracts import ObjectStatus, RunStatus, SourceFile
+from app.contracts.readiness import TicketStatus
+from app.migration.postgres_deployer import DeployResult, DeployTarget
+from app.orchestration.human_fix import verify_fix
 from app.orchestration.pipeline import analyse, failure_paths, plan_order
 from app.schema.active import schema_map_in_use
 from tests.test_foreign_key_isolation import MAP, blocked, count, files, on_postgres, passed, routine
-from tests.test_pipeline_engine import FakeStages, one_test, run, statuses
+from tests.test_pipeline_engine import ENV, FakeStages, engine, one_test, run, statuses
 
 TRG, F = "trigger:legacy.trg", "function:legacy.f"
 TABLES = """CREATE TABLE lone (id NUMBER(4) PRIMARY KEY, n NUMBER(4));
@@ -324,3 +327,74 @@ def test_db_a_key_cycle_is_converted_and_a_failed_trigger_on_it_blocks_the_casca
         assert got["table:legacy.emp"] == got["table:legacy.dept"] == "passed"
         assert got[F] == expected and result.outcome(F).blocked_by == ([] if expected == "passed" else [TRG])
         assert got[TRG] == ("needs_human" if body is broken else "passed_needs_review")   # it has no test of its own
+
+
+# ------------------------------------------------------------------ a person's fix inside a cycle (review of PR 64)
+
+class FixStages(FakeStages):
+    """FakeStages whose converter can also deploy a person's fix."""
+
+    class deployer:
+        @staticmethod
+        def deploy(code, target):
+            return DeployResult(ok=True)
+
+    def target_for(self, obj):
+        on = {"trigger_table": "lone", "trigger_function": "trg_fn"} if obj.trigger else {}
+        return DeployTarget(obj.type.value, obj.name, **on), None
+
+
+CALLS = routine("a", "v := b();", "v NUMBER;") + routine("b", "v := a();", "v NUMBER;")
+RECALC = trigger("AFTER INSERT ON lone", "recalc;") + (
+    "CREATE OR REPLACE PROCEDURE recalc AS BEGIN\n  UPDATE lone SET n = 1;\nEND;\n/\n")
+IN_A_CYCLE = pytest.mark.parametrize("code, cause, first", [
+    (CALLS, "function:legacy.b", "function:legacy.a"), (RECALC, TRG, "procedure:legacy.recalc")], ids=["calls", "trigger"])
+
+
+def fixed(code: str, failing: set[str], object_id: str, breaks: set[str] = frozenset(), tests_for=one_test):
+    """The run in which ``failing`` failed, and the check of a fix for ``object_id`` that breaks ``breaks``."""
+    given = files(TABLES, code)
+    with schema_map_in_use(MAP):
+        result = run(given, stages=FakeStages(fail=failing), tests_for=tests_for)
+        check = verify_fix(result, f"{result.run_id}/{object_id}", "CREATE ...", env=ENV,
+                           sources=[SourceFile.of(n, t) for n, t in given.items()],
+                           engine=engine(FixStages(fail=breaks), tests_for=tests_for))
+    return result, check, {r.object_id: r for r in check.retested}
+
+
+@IN_A_CYCLE
+def test_fixing_the_only_cause_tests_the_withdrawn_pass_again(code, cause, first):
+    result, check, retested = fixed(code, {cause}, cause)
+    assert result.outcome(first).status is ObjectStatus.NEEDS_HUMAN            # its pass was withdrawn
+    assert (retested[first].before, retested[first].after) == ("needs_human", "passed")
+    assert "tested again" in retested[first].how and cause in retested[first].how
+    assert check.status is TicketStatus.VERIFIED, check.reason
+
+
+@IN_A_CYCLE
+def test_a_fix_that_breaks_the_withdrawn_object_still_needs_intervention(code, cause, first):
+    _, check, retested = fixed(code, {cause}, cause, breaks={first})
+    assert retested[first].after == "needs_human"
+    assert check.status is TicketStatus.STILL_NEEDS_INTERVENTION and first in check.reason
+
+
+def test_a_withdrawn_pass_is_not_tested_again_while_its_cause_still_fails():
+    """a, b and c call each other in a ring; c failed last. The fix is for b, whose own pass was withdrawn."""
+    code = "".join(routine(n, f"v := {m}();", "v NUMBER;") for n, m in (("a", "b"), ("b", "c"), ("c", "a")))
+    a, b, c = (f"function:legacy.{n}" for n in "abc")
+    result, check, retested = fixed(code, {c}, b)
+    assert {result.outcome(i).status for i in (a, b, c)} == {ObjectStatus.NEEDS_HUMAN}
+    assert retested[c].after is None and "for its own reasons" in retested[c].how
+    assert retested[a].after is None
+    assert retested[a].how == f"not re-tested: it passed before {c} failed, which this fix does not change"
+    assert check.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE
+    assert f"it relies on {c}, which failed in the run" in check.reason and f"it relies on {a}" not in check.reason
+
+
+def test_a_withdrawn_pass_without_tests_claims_none():
+    def tests_for(object_id, edge=False):
+        return one_test(object_id) if object_id == "function:legacy.b" else []
+
+    result, check, retested = fixed(CALLS, {"function:legacy.b"}, "function:legacy.b", tests_for=tests_for)
+    assert result.outcome("function:legacy.a").reason.startswith("No test ran for it, and it depends on function:legacy.b")
+    assert retested["function:legacy.a"].after == "passed_needs_review" and check.status is TicketStatus.VERIFIED

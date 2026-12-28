@@ -121,7 +121,8 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   analysis keeps the parser's.
 * **Cycles**: tables whose foreign keys reference each other (`dept` and `emp`) and everything that uses them
   are checked and converted like any other. Routines or triggers that need each other cannot all come after what
-  they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence.
+  they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence. Once that
+  member is fixed, the fix check tests it again and counts the result.
 * These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
   yet, so it is neither checked nor reported. A run checks foreign keys in a prepared target; it creates none.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
