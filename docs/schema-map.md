@@ -181,9 +181,14 @@ detail:
   `record_generic.py` does not record the routines that use it directly (it prints which, and why);
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
-  it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable, or a call into a package with one of
+  it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
+  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
-  (also written `SYS.` or quoted; a local package with such a name counts too). Examined and not counted:
+  (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
+  qualified by another owner is **not** recognised (`CTXSYS.CTX_QUERY`, `XDB.DBMS_XMLSCHEMA`,
+  `FLOWS_030000.WWV_FLOW_...`), nor are synonyms of these packages or packages without one of the prefixes
+  (`SDO_`, `SEM_APIS`...): a known gap, covered only when a string in the routine names the object (below).
+  Examined and not counted:
   all of `DBMS_OUTPUT`, `DBMS_LOB`, `DBMS_RANDOM`, `DBMS_LOCK`, `DBMS_APPLICATION_INFO`, `DBMS_CRYPTO`,
   `UTL_RAW`, `UTL_ENCODE`, `UTL_I18N`, `UTL_FILE`, `UTL_SMTP`, `UTL_MAIL`; and only these members of
   `DBMS_UTILITY` (`FORMAT_ERROR_BACKTRACE`, `FORMAT_ERROR_STACK`, `FORMAT_CALL_STACK`, `GET_TIME`,

@@ -1221,3 +1221,42 @@ def test_a_string_naming_a_quoted_table_still_refuses_a_fix_outside_messages(bod
 
     assert _quoted_reach(_with_routine(body))["function:legacy.f_x"].startswith(
         "has a string naming table:legacy.emp")
+
+
+# ================================================================== 28 Dec: OPEN ... FOR with no space
+
+@pytest.mark.parametrize("cursor", [
+    "OPEN rc FOR(v_sql)",                    # no space: missed at 754cce6
+    "OPEN rc FOR'SELECT COUNT(*) FROM plain'",
+    "OPEN rc FOR\"V_SQL\"",
+    "OPEN rc FOR\n(v_sql)",
+    "OPEN rc FOR\t(v_sql)",
+    "OPEN rc FOR/* dynamic */(v_sql)",
+    "OPEN rc FOR -- dynamic\n v_sql",
+    "OPEN rc FOR v_sql",
+])
+def test_a_cursor_opened_for_sql_text_counts_however_it_is_spaced(cursor):
+    from app.migration.features import runs_sql_text
+    from app.orchestration.human_fix import _quoted_reach
+    from app.orchestration.run_result import routes_for
+
+    body = f"v_sql := UPPER('select 1 from dual'); {cursor}; CLOSE rc"
+    assert runs_sql_text(f"BEGIN {body}; END;") == "OPEN ... FOR a string or variable"
+    objects = _with_routine(body)
+    assert _quoted_reach(objects)["function:legacy.f_x"].startswith("has dynamic SQL (OPEN ... FOR")
+    with schema_map_in_use({"legacy": "public"}):
+        assert routes_for(objects)["function:legacy.f_x"].value == "review"
+
+
+@pytest.mark.parametrize("cursor", [
+    "OPEN rc FOR(SELECT id FROM plain)",
+    "OPEN rc FOR((SELECT id FROM plain))",
+    "OPEN rc FOR/* rows */SELECT id FROM plain",
+    "OPEN rc FOR\n\tWITH w AS (SELECT id FROM plain) SELECT id FROM w",
+])
+def test_a_static_cursor_with_no_space_after_for_never_counts(cursor):
+    from app.migration.features import runs_sql_text
+    from app.orchestration.human_fix import _quoted_reach
+
+    assert runs_sql_text(f"BEGIN {cursor}; CLOSE rc; END;") is None
+    assert "function:legacy.f_x" not in _quoted_reach(_with_routine(f"{cursor}; CLOSE rc"))

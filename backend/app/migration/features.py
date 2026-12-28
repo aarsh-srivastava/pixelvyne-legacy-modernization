@@ -693,12 +693,13 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
 
 
 #: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
-#: cursor FOR a string or a variable. A static OPEN ... FOR SELECT / WITH is not counted, with any brackets,
-#: comments or line breaks (the whitespace and bracket matches are possessive). Packages: _SQL_TEXT_PACKAGE.
+#: cursor FOR a string or a variable, with or without space after FOR (FOR(v_sql), FOR'...'). A static
+#: OPEN ... FOR SELECT / WITH is not counted, with any brackets, comments or line breaks (the whitespace and
+#: bracket matches are possessive). Packages: _SQL_TEXT_PACKAGE.
 _DYNAMIC_SQL = re.compile(
     r"\bEXECUTE\s+IMMEDIATE\b"
-    r"|\bOPEN\s+(?:[\w$#]+|\"(?:[^\"]|\"\")+\")(?:\s*\.\s*(?:[\w$#]+|\"(?:[^\"]|\"\")+\"))*\s+FOR\s++"
-    r"(?!(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#]))",
+    r"|\bOPEN\s+(?:[\w$#]+|\"(?:[^\"]|\"\")+\")(?:\s*\.\s*(?:[\w$#]+|\"(?:[^\"]|\"\")+\"))*\s+FOR"
+    r"(?=[\s('\"])\s*+(?!(?:\(\s*+)*+(?:SELECT|WITH)(?![\w$#]))",      # FOR(v_sql), FOR'...' too (28 Dec)
     re.I)
 
 #: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
