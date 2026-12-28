@@ -1251,7 +1251,7 @@
    "title": "BINARY_DOUBLE and FLOAT columns",
    "objects": 1,
    "tests": 0,
-   "uncertain": true
+   "uncertain": false
   },
   {
    "id": "dd-016",
