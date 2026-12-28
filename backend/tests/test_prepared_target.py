@@ -377,15 +377,15 @@ def test_db_a_foreign_key_to_another_schema_keeps_that_schema(target):
             "is missing") in employees.reason
 
 
-def test_db_an_oracle_foreign_key_to_another_schema_is_a_mismatch(target):
+def test_db_a_table_whose_foreign_key_leads_out_of_the_upload_is_never_present(target):
     sources = [SourceFile.of(s.name, s.text.replace("REFERENCES departments (dept_id)",
                                                     "REFERENCES hr.departments (dept_id)"))
                for s in SOURCES]
     result = PreparedTargetSchema().migrate(sources, environment(target), expected_tables=TABLES,
                                             expected_sequences=SEQUENCES)
     employees = by_id(result)["table:legacy.employees"]
-    assert employees.status is SchemaObjectStatus.MISMATCH
-    assert "foreign key (dept_id) references hr.departments, which is not a table of the upload" in employees.reason
+    assert employees.status is SchemaObjectStatus.MISSING
+    assert "it references hr.departments, which PixelVyne cannot match to an object in the upload" in employees.reason
 
 
 def test_db_a_used_sequence_is_still_present(target):

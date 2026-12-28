@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.migration.features import quoted_case_names  # noqa: E402
+from app.migration.table_support import tables_that_cannot_migrate  # noqa: E402
 from app.orchestration.stages import _tables as watched_tables  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
 from app.schema.active import schema_map_in_use  # noqa: E402
@@ -171,6 +172,13 @@ def _record(args) -> int:
         for object_id, table in sorted(skipped.items()):
             print(f"  Not recorded: {object_id} uses {table}, declared as {quoted[table]} (quoted, case-sensitive "
                   "names are not supported yet).")
+        # The same for a routine using any other table that cannot be migrated (28 Dec): it is not watched.
+        unusable = {i: why for i, why in tables_that_cannot_migrate(objects).items() if i not in quoted}
+        for obj in objects:
+            table = next((d for d in obj.depends_on if d in unusable), None)
+            if table and obj.object_id not in skipped and obj.object_id not in unusable:
+                skipped[obj.object_id] = table
+                print(f"  Not recorded: {obj.object_id} uses {table}, which cannot be migrated: {unusable[table]}.")
         generated = generic.generate([o for o in objects if o.object_id not in skipped], columns, data,
                                      seed=args.seed, per_object=args.per_object)
         cases = generic.all_cases(generated)

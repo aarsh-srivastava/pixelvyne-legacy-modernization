@@ -286,7 +286,7 @@ def _record(monkeypatch, tmp_path, schema_map: dict | None, folder: Path = MULTI
     seen = {}
 
     def stop(objects, columns, data, **_kw):          # after sampling: what was read, and from where
-        seen["data"] = data
+        seen["data"], seen["objects"] = data, {o.object_id for o in objects}
         seen["watched"] = m.watched_tables(objects)
         raise _Stop
 
@@ -322,8 +322,23 @@ def test_record_generic_reads_the_scenarios_hr_tables_from_hr(monkeypatch, tmp_p
 
 
 def test_record_generic_without_a_map_keeps_the_single_schema_default(monkeypatch, tmp_path):
+    folder = tmp_path / "twins"
+    folder.mkdir()
+    for name, text in TWIN_TABLES.items():
+        (folder / name).write_text(text, encoding="utf-8")
+    _, seen = _record(monkeypatch, tmp_path, None, folder)
+    assert seen["watched"] == ["employees"]                   # only the upload schema is mapped by default
+
+
+def test_record_generic_skips_routines_using_a_table_that_cannot_be_migrated(monkeypatch, tmp_path, capsys):
+    """Without a map, legacy.employees references HR, which is unmapped: it is not watched, so an answer
+    recorded for a routine using it would silently miss its row changes (28 Dec)."""
     _, seen = _record(monkeypatch, tmp_path, None)
-    assert seen["watched"] == ["employees", "payroll"]        # only the upload schema is mapped by default
+    assert seen["watched"] == []
+    assert "function:legacy.local_count" not in seen["objects"]
+    out = capsys.readouterr().out
+    assert "Not recorded: function:legacy.local_count uses table:legacy.employees" in out
+    assert "hr.employees, in Oracle schema hr, which is not in the project's schema map" in out
 
 
 def test_record_generic_refuses_a_bad_map_before_connecting(monkeypatch, tmp_path, capsys):
@@ -810,7 +825,7 @@ def test_tables_whose_foreign_keys_lead_to_a_quoted_table_are_found_directly_or_
 
 def test_a_table_referencing_a_quoted_table_is_missing_with_the_reason_and_never_stops_the_run():
     from app.contracts.schema_defs import ColumnDef, SchemaMigrationResult, SchemaObjectOutcome, TableDef
-    from app.orchestration.pipeline import _not_supported_names
+    from app.orchestration.pipeline import _cannot_migrate
     from app.orchestration.stages import _tables
 
     objects = _fk_objects()
@@ -820,7 +835,7 @@ def test_a_table_referencing_a_quoted_table_is_missing_with_the_reason_and_never
             object_id=i, target_name=i.rsplit(".", 1)[1],
             columns=[ColumnDef(name="id", oracle_type="NUMBER", pg_type="numeric")])) for i in ids])
     with schema_map_in_use({"legacy": "public"}):
-        result, affected = _not_supported_names(present, objects)
+        result, affected = _cannot_migrate(present, objects)
         assert _tables(objects) == ["plain"]          # neither "Emp" nor its referrers are watched
     got = {o.object_id: o for o in result.objects}
     assert affected == {"table:legacy.emp", "table:legacy.ok_t", "table:legacy.ok_t2"}
