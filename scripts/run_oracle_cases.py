@@ -10,7 +10,7 @@ From the repo root:
         python scripts/run_oracle_cases.py --pipeline -o oracle-cases.json
     python scripts/run_oracle_cases.py --only dn-001,dn-002 --pipeline
     python scripts/run_oracle_cases.py --pipeline --no-hand-tests   # as an ordinary upload: no object has tests
-    python scripts/run_oracle_cases.py --markdown          # the per-case table for the findings document
+    python scripts/run_oracle_cases.py --pipeline --markdown   # the per-case table for the findings document
     python scripts/run_oracle_cases.py --manifest          # rewrite backend/tests/oracle_cases/manifest.json
 
 The output is deterministic: the same code and cases give the same JSON (no times, no random names).
@@ -62,7 +62,7 @@ def run(cases, *, pipeline: bool, admin_url: str | None, hand_tests: bool = True
             observed = _scrub(runner.observe_pipeline(case, admin_url, hand_tests=hand_tests))
             entry["pipeline"] = observed
             entry["pipeline_verdicts"] = [list(v) for v in runner.judge_pipeline(case, observed)]
-        verdicts = [tuple(v) for v in entry["analysis_verdicts"] + entry.get("pipeline_verdicts", [])]
+        verdicts = [runner.Verdict(*v) for v in entry["analysis_verdicts"] + entry.get("pipeline_verdicts", [])]
         entry["worst"] = runner.worst(verdicts)
         results[case.id] = entry
     return results
@@ -70,15 +70,20 @@ def run(cases, *, pipeline: bool, admin_url: str | None, hand_tests: bool = True
 
 def summary(results: dict) -> dict:
     by_category = {k: Counter() for k in CATEGORIES}
-    statuses = Counter()
-    for entry in results.values():
+    statuses, no_rule, unproven = Counter(), [], []
+    for case_id, entry in results.items():
         by_category[entry["category"]]["cases"] += 1
         by_category[entry["category"]][entry["worst"] or "as_expected"] += 1
-        for outcome in (entry.get("pipeline") or {}).get("objects", {}).values():
+        for object_id, outcome in (entry.get("pipeline") or {}).get("objects", {}).items():
             statuses[outcome["status"]] += 1
+            if runner.no_rule_refusal(outcome):
+                no_rule.append(f"{case_id} {object_id}")
+            if outcome["status"] == "passed_needs_review":
+                unproven.append(f"{case_id} {object_id}")
     return {"cases": len(results), "by_category": {k: dict(sorted(v.items())) for k, v in by_category.items()},
             "verdicts": dict(sorted(Counter(e["worst"] or "as_expected" for e in results.values()).items())),
-            "object_statuses": dict(sorted(statuses.items()))}
+            "object_statuses": dict(sorted(statuses.items())),
+            "stopped_for_a_missing_rule": len(no_rule), "ended_passed_needs_review": unproven}
 
 
 def markdown(results: dict) -> str:

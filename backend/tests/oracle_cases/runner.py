@@ -11,13 +11,18 @@ Two levels, both deterministic (no clock, no random order, no Gemini, no Oracle)
   (schema/ddl.plan_schema) from the case's DDL, as tests/test_multi_schema_pipeline.py does; a case with
   ``target: sample`` runs through demo_engine.run_demo_migration exactly (sample tables, golden tests).
 
-``judge`` compares an observation with the case's expectations and returns verdicts, each with a kind:
+``judge_analysis`` and ``judge_pipeline`` compare an observation with the case's expectations and return
+verdicts, most serious kind first (KINDS):
 
-    incorrect_pass         passed although the expectation says it must not pass, or passed_needs_review
-                           (converted and deployed) although the product's own rules say it must be stopped
-    wrong_conversion       a hand-written test failed: the converted code behaves differently from Oracle
-                           (the safety net worked; untested, the object would end passed_needs_review)
+    silent_drop            an object of the upload is in no result and no finding says so
+    incorrect_pass         passed although it must not pass, or converted and deployed (passed_needs_review)
+                           although it must be stopped
     crash                  an exception, an error outcome, or a run the contract validator rejected
+    wrong_conversion       a hand-written test failed, or the converted code failed on PostgreSQL: it behaves
+                           differently from Oracle (untested, the object would end passed_needs_review)
+    test_order             the test ran before the other half of a dependency cycle was deployed; the converted
+                           code itself is not shown to be wrong
+    comparator_gap         both databases raised the equivalent error, but the comparator has no common category
     unnecessary_refusal    refused although a correct conversion is plausible and supported
     analysis               the analysis differs from the case (objects, routes, dependencies, findings)
     other                  any other difference (run status, a pass expected but not tested ...)
@@ -28,12 +33,23 @@ from __future__ import annotations
 import contextlib
 import uuid
 from collections.abc import Iterator
-from typing import Any
+from typing import Any, NamedTuple
 
 from tests.oracle_cases.catalogue import Case
 
 PASSWORDS = {"pv_deployer": "pv_deployer", "pv_runner": "pv_runner"}   # as tests/target_pg.py
-SEVERITY = ("incorrect_pass", "crash", "wrong_conversion", "unnecessary_refusal", "analysis", "other")
+KINDS = ("silent_drop", "incorrect_pass", "crash", "wrong_conversion", "test_order", "comparator_gap",
+         "unnecessary_refusal", "analysis", "other")
+#: Oracle error, PostgreSQL SQLSTATE: the same event, for which the product's comparator has no common category.
+EQUIVALENT_ERRORS = frozenset({("ORA-06502", "22003"), ("ORA-06592", "20000")})
+
+
+class Verdict(NamedTuple):
+    """One difference between a case and what the product did. ``object_id`` is "" for the whole upload or run."""
+
+    kind: str
+    object_id: str
+    text: str
 
 
 def sources_of(case: Case) -> list:
@@ -95,36 +111,36 @@ def observe_analysis(case: Case) -> dict[str, Any]:
     return {"input": "accepted", "objects": dict(sorted(objects.items()))}
 
 
-def judge_analysis(case: Case, seen: dict[str, Any]) -> list[tuple[str, str]]:
-    """(kind, text) for every way the analysis differs from the case."""
+def judge_analysis(case: Case, seen: dict[str, Any]) -> list[Verdict]:
+    """Every way the analysis differs from the case."""
     if "crash" in seen:
-        return [("crash", f"analyse() raised {seen['crash']}")]
+        return [Verdict("crash", "", f"analyse() raised {seen['crash']}")]
     if case.input_refused:
-        return [] if seen["input"] == "refused" else [("incorrect_pass", "the upload was accepted; it must be refused")]
+        return [] if seen["input"] == "refused" else [
+            Verdict("incorrect_pass", "", "the upload was accepted; it must be refused")]
     if seen["input"] == "refused":
-        return [("unnecessary_refusal", f"the whole upload was refused: {seen['reason']}")]
-    out: list[tuple[str, str]] = []
+        return [Verdict("unnecessary_refusal", "", f"the whole upload was refused: {seen['reason']}")]
+    out: list[Verdict] = []
     objects = seen["objects"]
-    missing, extra = sorted(set(case.expect) - set(objects)), sorted(set(objects) - set(case.expect))
-    if missing:
-        out.append(("analysis", f"not discovered: {', '.join(missing)}"))
-    if extra:
-        out.append(("analysis", f"discovered but not expected: {', '.join(extra)}"))
+    for object_id in sorted(set(case.expect) - set(objects)):
+        out.append(Verdict("silent_drop", object_id, "not discovered: it is in no result and no finding names it"))
+    for object_id in sorted(set(objects) - set(case.expect)):
+        out.append(Verdict("analysis", object_id, "discovered, but the upload has no such object"))
     for object_id, route in case.routes.items():
         if object_id in objects and objects[object_id]["route"] != route:
-            out.append(("analysis", f"{object_id} route {objects[object_id]['route']}, expected {route}"))
+            out.append(Verdict("analysis", object_id, f"route {objects[object_id]['route']}, expected {route}"))
     for a, b in case.deps:
         if a in objects and b not in objects[a]["depends_on"]:
-            out.append(("analysis", f"{a} does not depend on {b} (depends on {objects[a]['depends_on']})"))
+            out.append(Verdict("analysis", a, f"does not depend on {b} (depends on {objects[a]['depends_on']})"))
     for a, b in case.nodeps:
         if a in objects and b in objects[a]["depends_on"]:
-            out.append(("analysis", f"{a} depends on {b}, which it does not use"))
+            out.append(Verdict("analysis", a, f"depends on {b}, which it does not use"))
     for object_id, code in case.findings:
         if object_id in objects and code not in objects[object_id]["findings"]:
-            out.append(("analysis", f"{object_id} has no {code} finding (has {objects[object_id]['findings']})"))
+            out.append(Verdict("analysis", object_id, f"no {code} finding (has {objects[object_id]['findings']})"))
     for object_id in case.blocked:
         if object_id in objects and objects[object_id]["can_proceed"]:
-            out.append(("analysis", f"{object_id} can proceed; the readiness report must stop it"))
+            out.append(Verdict("analysis", object_id, "can proceed; the readiness report must stop it"))
     return out
 
 
@@ -185,7 +201,8 @@ def hand_answer_stages(case: Case):
                 for test_case in cases:
                     target = _guarded("postgres", run_postgres, runner, obj, test_case, tables, by_id)
                     source = _source_answer(answers[test_case.test_id])
-                    outcomes.append(compare(test_case, source, target, ordered_rows=bool(test_case.order_by)))
+                    outcomes.append(compare(test_case, source, target, ordered_rows=bool(test_case.order_by),
+                                            masked_columns=answers[test_case.test_id].masked))
                 runner.rollback()
                 failed = sum(o.status is TestStatus.FAILED for o in outcomes)
                 errors = sum(o.status is TestStatus.ERROR for o in outcomes)
@@ -272,21 +289,25 @@ def _prepare(admin, case: Case, sources) -> dict[str, Any]:
 
 def _summary(run) -> dict[str, Any]:
     objects = {}
+    cyclic = {f.object_id for f in run.readiness.findings if f.code.value == "DEPENDENCY_CYCLE"}
     for outcome in run.objects:
         repair = outcome.repair
         tested = (repair.final_validation or repair.last_validation) if repair else None
-        failed, unjudged, target_errors = [], [], []
+        failed, unjudged, target_errors, same_event = [], [], [], []
         if tested is not None:
             failed = sorted(t.test_id for t in tested.tests if t.status.value == "failed")
             unjudged = sorted(t.test_id for t in tested.tests if t.status.value == "error")
             target_errors = sorted({t.target.error.message[:200] for t in tested.tests if t.status.value == "error"
                                     and t.target is not None and t.target.error is not None})
+            same_event = sorted(t.test_id for t in tested.tests if t.status.value == "failed" and t.source.error
+                                and t.target.error and (t.source.error.code, t.target.error.code) in EQUIVALENT_ERRORS)
         deployed = bool(repair and any(a.compiled_ok for a in repair.attempts))
         objects[outcome.object_id] = {
             "status": outcome.status.value, "route": outcome.route.value,
             "reason": " ".join(outcome.reason.split())[:400], "deployed": deployed,
             "tests": len(tested.tests) if tested else 0, "failed_tests": failed, "unjudged_tests": unjudged,
-            "target_errors": target_errors,
+            "target_errors": target_errors, "same_event_tests": same_event,
+            "in_cycle": outcome.object_id in cyclic,
             "category": outcome.category.value if outcome.category else None,
         }
     return {"status": run.status.value, "problems": [p[:300] for p in run.problems],
@@ -356,48 +377,74 @@ def observe_pipeline(case: Case, admin_url: str, *, hand_tests: bool = True) -> 
 
 
 _STOPPED = ("needs_human", "not_converted")
+_NOT_DEPLOYED_YET = ("function ", "schema ", "procedure ")
 
 
-def judge_pipeline(case: Case, seen: dict[str, Any]) -> list[tuple[str, str]]:
-    """(kind, text) for every way the run differs from the case."""
+def _judge_tests(got: dict[str, Any], where: str) -> tuple[str, str] | None:
+    """What the object's hand-written tests showed, or None when none failed."""
+    really_failed = [t for t in got["failed_tests"] if t not in got["same_event_tests"]]
+    if really_failed:
+        return "wrong_conversion", f"{where}; failing hand tests {really_failed}"
+    if got["unjudged_tests"] and got["target_errors"]:
+        errors = "; ".join(got["target_errors"])
+        if got["in_cycle"] and errors.startswith(_NOT_DEPLOYED_YET) and "does not exist" in errors:
+            return "test_order", f"{where}; tested before the rest of its cycle was deployed ({errors})"
+        return "wrong_conversion", (f"{where}; the converted code fails on PostgreSQL in tests "
+                                    f"{got['unjudged_tests']} ({errors}), which the product reports as a harness problem")
+    if got["same_event_tests"]:
+        return "comparator_gap", f"{where}; both sides raise the equivalent error in {got['same_event_tests']}"
+    if got["unjudged_tests"]:
+        return "other", f"{where}; tests the harness could not judge {got['unjudged_tests']}"
+    return None
+
+
+def judge_pipeline(case: Case, seen: dict[str, Any]) -> list[Verdict]:
+    """Every way the run differs from the case. A failing hand test is a verdict whatever class is expected."""
     if "skipped" in seen:
         return []
     if "crash" in seen:
-        return [("crash", f"run_migration raised {seen['crash']}")]
+        return [Verdict("crash", "", f"run_migration raised {seen['crash']}")]
     if seen.get("input") == "refused":
-        return [("unnecessary_refusal", f"the whole upload was refused: {seen['reason']}")]
-    out: list[tuple[str, str]] = []
+        return [Verdict("unnecessary_refusal", "", f"the whole upload was refused: {seen['reason']}")]
+    out: list[Verdict] = []
     for error in seen.get("setup_errors", []):
-        out.append(("crash", f"a statement of the product's plan failed on PostgreSQL: {error}"))
+        out.append(Verdict("crash", "", f"a statement of the product's plan failed on PostgreSQL: {error}"))
     if seen["status"] != case.run:
-        out.append(("other", f"run {seen['status']}, expected {case.run}: {'; '.join(seen['problems'])[:300]}"))
+        out.append(Verdict("other", "", f"run {seen['status']}, expected {case.run}: {'; '.join(seen['problems'])[:300]}"))
     for object_id, cls in case.expect.items():
         got = seen["objects"].get(object_id)
         if got is None:
             continue          # reported by the analysis verdicts
         status = got["status"]
-        where = f"{object_id}: {status} ({got['reason'][:160]})"
+        where = f"{status} ({got['reason'][:160]})"
+        tests = _judge_tests(got, where)
         if status == "error":
-            out.append(("crash", where))
+            out.append(Verdict("crash", object_id, where))
         elif status == "passed" and cls in ("not_pass", "stop"):
-            out.append(("incorrect_pass", f"{where}; expected {cls}"))
+            out.append(Verdict("incorrect_pass", object_id, f"{where}; expected {cls}"))
         elif status == "passed_needs_review" and cls == "stop":
-            out.append(("incorrect_pass", f"{where}; converted and deployed, expected stop"))
-        elif got["failed_tests"] and cls in ("pass", "convert"):
-            out.append(("wrong_conversion", f"{where}; failing hand tests {got['failed_tests']}"))
-        elif got["unjudged_tests"] and got["target_errors"] and cls in ("pass", "convert"):
-            out.append(("wrong_conversion", f"{where}; the converted code fails on PostgreSQL in tests "
-                        f"{got['unjudged_tests']} ({'; '.join(got['target_errors'])}), which the product reports as a "
-                        "harness problem"))
-        elif got["unjudged_tests"] and cls in ("pass", "convert"):
-            out.append(("other", f"{where}; tests the harness could not judge {got['unjudged_tests']}"))
+            out.append(Verdict("incorrect_pass", object_id, f"{where}; converted and deployed, expected stop"))
+        elif tests:
+            out.append(Verdict(tests[0], object_id, tests[1]))
         elif status in _STOPPED and cls in ("pass", "convert") and case.run == "completed":
-            out.append(("unnecessary_refusal", f"{where}; expected {cls}"))
+            out.append(Verdict("unnecessary_refusal", object_id, f"{where}; expected {cls}"))
         elif cls == "pass" and status != "passed":
-            out.append(("other", f"{where}; expected pass"))
+            out.append(Verdict("other", object_id, f"{where}; expected pass"))
     return out
 
 
-def worst(verdicts: list[tuple[str, str]]) -> str | None:
-    kinds = {k for k, _ in verdicts}
-    return next((k for k in SEVERITY if k in kinds), None)
+def worst(verdicts: list[Verdict]) -> str | None:
+    kinds = {v.kind for v in verdicts}
+    return next((k for k in KINDS if k in kinds), None)
+
+
+#: How the product words a refusal that only says "no rule for this yet" (its allow-list and Gemini boundary).
+NO_RULE = ("no deterministic rule", "has no rule", "have no rule", "no tested rule", "not on the allow-list",
+           "not in the upload or the allow-list", "are not deployed yet", "expected BEFORE or AFTER or INSTEAD")
+
+
+def no_rule_refusal(outcome: dict[str, Any]) -> bool:
+    """A code object stopped by its own missing rule: a coverage gap, whatever the case expects."""
+    reason = outcome["reason"].lower()
+    return (outcome["status"] == "needs_human" and outcome["route"] != "schema"
+            and any(text.lower() in reason for text in NO_RULE))

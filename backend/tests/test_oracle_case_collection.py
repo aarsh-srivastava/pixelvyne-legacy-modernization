@@ -4,7 +4,8 @@ Each case is a hand-written Oracle upload with the outcome PixelVyne should reac
 and the product's own rules. These tests run the real analysis on every case (no database), and the real pipeline
 on PostgreSQL: a representative subset by default, every case with PV_ORACLE_CASES=all. A case whose expectation
 the product does not meet yet is a strict expected failure naming its finding (oracle_cases/known.py): the
-collection documents defects, it does not fix them.
+collection documents defects, it does not fix them. Only the documented verdicts count as the expected failure; a
+fixed defect, a changed one and a broken runner all fail.
 
     PV_ORACLE_CASES=all PV_TEST_ADMIN_URL=... python -m pytest -q tests/test_oracle_case_collection.py
 """
@@ -13,11 +14,15 @@ from __future__ import annotations
 
 import json
 import os
+import subprocess
+import sys
+from pathlib import Path
 
 import pytest
 
 from tests.oracle_cases import catalogue, runner
-from tests.oracle_cases.known import FINDINGS, KNOWN, known
+from tests.oracle_cases.known import FINDINGS, KNOWN, KnownFinding, check
+from tests.oracle_cases.targets import TARGETS, observe_target
 
 CASES = catalogue.load_cases()
 BY_ID = {c.id: c for c in CASES}
@@ -27,13 +32,13 @@ DEFAULT_PIPELINE = (
     "dn-001", "dn-002", "dn-007", "dn-015", "dn-022", "dn-027", "dn-050", "rt-001", "rt-005", "rt-016",
     "ex-001", "ex-005", "ex-013", "cu-001", "cu-003", "cu-015", "pk-001", "pk-028", "pk-029", "tg-001", "tg-005",
     "tg-024", "dy-001", "dy-009", "co-001", "hi-001", "hi-011", "qn-001", "qn-018", "sc-001", "sc-002", "dd-001",
-    "dd-002", "dd-009", "vw-001", "vw-003",
+    "dd-002", "dd-009", "vw-001", "vw-003", "ex-027", "pk-033", "pk-034", "tg-018",
 )
 
 
 def _param(case, level: str):
-    finding = known(case.id, level)
-    marks = [pytest.mark.xfail(strict=True, reason=f"{finding}: {FINDINGS[finding]}")] if finding else []
+    finding, _ = KNOWN.get(case.id, {}).get(level, (None, ()))
+    marks = [pytest.mark.xfail(strict=True, raises=KnownFinding, reason=f"{finding}: {FINDINGS[finding]}")] if finding else []
     return pytest.param(case, id=case.id, marks=marks)
 
 
@@ -52,11 +57,48 @@ def test_the_manifest_lists_exactly_the_case_files():
 
 
 def test_every_known_finding_names_a_case_a_level_and_a_described_finding():
+    used = set()
     for case_id, levels in KNOWN.items():
         assert case_id in BY_ID, case_id
-        assert set(levels) <= {"analysis", "pipeline"}, case_id
-        assert all(f in FINDINGS for f in levels.values()), case_id
-    assert {f for levels in KNOWN.values() for f in levels.values()} <= set(FINDINGS)
+        assert levels and set(levels) <= {"analysis", "pipeline"}, case_id
+        for finding, verdicts in levels.values():
+            used.add(finding)
+            assert verdicts and all(kind in runner.KINDS for kind, _, _ in verdicts), case_id
+    assert used == set(FINDINGS)
+
+
+V = runner.Verdict
+ONE = {"x": {"analysis": ("OC-21", (("crash", "", "ValueError"),))}}
+
+
+def test_only_the_documented_verdicts_count_as_a_known_finding():
+    with pytest.raises(KnownFinding):
+        check("x", "analysis", [V("crash", "", "analyse() raised ValueError")], ONE)
+    check("x", "analysis", [], ONE)                          # fixed: nothing raised, the strict xfail then fails
+    for changed in ([V("crash", "", "analyse() raised RuntimeError")], [V("incorrect_pass", "", "ValueError")],
+                    [V("crash", "table:legacy.t", "ValueError")],
+                    [V("crash", "", "ValueError"), V("other", "", "")]):
+        with pytest.raises(AssertionError):
+            check("x", "analysis", changed, ONE)
+    with pytest.raises(AssertionError):
+        check("y", "analysis", [V("crash", "", "ValueError")], ONE)
+
+
+@pytest.mark.parametrize("breakage, seen", [
+    ("raise RuntimeError('infrastructure broken')", "RuntimeError"),
+    ("return {'input': 'refused', 'reason': 'another reason'}", "AssertionError"),
+])
+def test_a_broken_runner_or_a_changed_verdict_is_not_an_expected_failure(tmp_path, breakage, seen):
+    # A whole pytest run of one known case (pk-021, OC-31) with the analysis step sabotaged by a plugin.
+    (tmp_path / "sabotage_oracle_cases.py").write_text(
+        f"from tests.oracle_cases import runner\n\n\ndef broken(case):\n    {breakage}\n\n\nrunner.observe_analysis = broken\n")
+    backend = Path(__file__).resolve().parents[1]
+    env = {**os.environ, "PYTHONPATH": os.pathsep.join([str(tmp_path), str(backend)])}
+    done = subprocess.run(
+        [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider", "-p", "sabotage_oracle_cases",
+         "tests/test_oracle_case_collection.py::test_analysis[pk-021]"],
+        cwd=backend, env=env, capture_output=True, text=True, timeout=300, check=False)
+    assert done.returncode == 1 and "1 failed" in done.stdout and seen in done.stdout, done.stdout + done.stderr
 
 
 def test_hand_written_answers_never_come_from_postgresql():
@@ -76,7 +118,7 @@ def test_the_default_pipeline_subset_names_real_cases():
 @pytest.mark.parametrize("case", [_param(c, "analysis") for c in CASES])
 def test_analysis(case):
     seen = runner.observe_analysis(case)
-    assert runner.judge_analysis(case, seen) == []
+    check(case.id, "analysis", runner.judge_analysis(case, seen))
 
 
 # --- pipeline: on PostgreSQL ---------------------------------------------------------------------------
@@ -103,4 +145,14 @@ def admin_url():
 @pytest.mark.parametrize("case", [_param(c, "pipeline") for c in _pipeline_cases()])
 def test_db_pipeline(case, admin_url):
     seen = runner.observe_pipeline(case, admin_url)
-    assert runner.judge_pipeline(case, seen) == []
+    check(case.id, "pipeline", runner.judge_pipeline(case, seen))
+
+
+# --- targets prepared by a person ----------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("row", TARGETS, ids=lambda row: row.id)
+def test_db_what_the_target_check_accepts_today(row, admin_url):
+    # Records today's behaviour (see targets.py): a changed answer must change the table and the document too.
+    run, table = observe_target(row, admin_url)
+    assert (run, table) == (("completed", "passed") if row.accepted else ("not_run", "needs_human"))

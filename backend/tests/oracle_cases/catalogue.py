@@ -20,7 +20,8 @@ one file named ``<id>.sql``, or several, each introduced by ``-- file: <name>``.
     schema_map: {json}            the schema map in force (default: the upload schema to public)
     test: {json}                  a hand-written test: id, object, inputs, optional fixture_rows, and
                                   oracle (return / out / rows / table_diffs / error), and for a trigger the
-                                  action that fires it; Oracle's answer is justified in ``why``
+                                  action that fires it, and optionally ``masked`` ({table: [columns]}:
+                                  columns that hold the clock, left out of the comparison); Oracle's answer is justified in ``why``
     uncertain: <text>             the right outcome is not certain; the class is then never "pass"
 
 Outcome classes (what the pipeline's final ObjectStatus may be):
@@ -29,7 +30,8 @@ Outcome classes (what the pipeline's final ObjectStatus may be):
                (a table or sequence: the target the product's planner creates matches the Oracle DDL)
     convert    passed or passed_needs_review: the product supports it; refusing it is unnecessary
     not_pass   anything but passed: PixelVyne cannot establish the behaviour ("must not pass silently")
-    stop       needs_human or not_converted: the product's own rules say it must not be converted
+    stop       needs_human or not_converted: today's product rules say it must not be converted (a missing rule
+               is a coverage gap: when a rule arrives, the case's class changes with it)
 
 Values in JSON: an integer is an int, any other number a Decimal, {"$ts": "2024-02-29T13:45:00"} a
 datetime (Oracle DATE), {"$dec": "1.50"} a Decimal.
@@ -84,6 +86,7 @@ class HandTest:
     order_by: tuple[str, ...] = ()
     description: str = ""
     action: str | None = None
+    masked: dict[str, set[str]] = field(default_factory=dict)
 
 
 @dataclass
@@ -202,13 +205,14 @@ def parse_case(path: Path) -> Case:
         elif key == "test" and arg is None:
             raw = _json(value, where)
             unknown = set(raw) - {"id", "object", "inputs", "oracle", "fixture_rows", "order_by", "description",
-                                 "action"}
+                                 "action", "masked"}
             if unknown or not {"id", "object", "oracle"} <= set(raw):
                 raise ValueError(f"{where}: a test needs id, object and oracle (unknown keys: {sorted(unknown)})")
             case.tests.append(HandTest(test_id=raw["id"], object_id=raw["object"], inputs=raw.get("inputs", {}),
                                        oracle=raw["oracle"], fixture_rows=raw.get("fixture_rows", {}),
                                        order_by=tuple(raw.get("order_by", ())),
-                                       description=raw.get("description", ""), action=raw.get("action")))
+                                       description=raw.get("description", ""), action=raw.get("action"),
+                                       masked={k: set(v) for k, v in raw.get("masked", {}).items()}))
         else:
             raise ValueError(f"{where}: unknown header key {key!r}")
     _check(case)
