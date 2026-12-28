@@ -21,7 +21,8 @@ one file named ``<id>.sql``, or several, each introduced by ``-- file: <name>``.
     test: {json}                  a hand-written test: id, object, inputs, optional fixture_rows, and
                                   oracle (return / out / rows / table_diffs / error), and for a trigger the
                                   action that fires it, and optionally ``masked`` ({table: [columns]}:
-                                  columns that hold the clock, left out of the comparison); Oracle's answer is justified in ``why``
+                                  columns that hold the clock; the answer says {"$clock": true} where Oracle
+                                  stores the current time, and NULL or any other value still fails); Oracle's answer is justified in ``why``
     uncertain: <text>             the right outcome is not certain; the class is then never "pass"
 
 Outcome classes (what the pipeline's final ObjectStatus may be):
@@ -34,7 +35,7 @@ Outcome classes (what the pipeline's final ObjectStatus may be):
                is a coverage gap: when a rule arrives, the case's class changes with it)
 
 Values in JSON: an integer is an int, any other number a Decimal, {"$ts": "2024-02-29T13:45:00"} a
-datetime (Oracle DATE), {"$dec": "1.50"} a Decimal.
+datetime (Oracle DATE), {"$dec": "1.50"} a Decimal, {"$clock": true} the current time in a masked column.
 """
 
 from __future__ import annotations
@@ -50,6 +51,9 @@ from typing import Any
 HERE = Path(__file__).resolve().parent
 CASES_DIR = HERE / "cases"
 MANIFEST = HERE / "manifest.json"
+
+#: Stands for "the time of the run" in a masked column, in the case's answer and in what PostgreSQL stored.
+CLOCK = "<clock>"
 
 CLASSES = ("pass", "convert", "not_pass", "stop")
 ROUTES = ("rules", "gemini", "review", "schema", "none")
@@ -116,6 +120,8 @@ def decode(value: Any) -> Any:
     if isinstance(value, dict):
         if set(value) == {"$ts"}:
             return dt.datetime.fromisoformat(value["$ts"])
+        if set(value) == {"$clock"}:
+            return CLOCK
         if set(value) == {"$dec"}:
             return Decimal(value["$dec"])
         return {k: decode(v) for k, v in value.items()}

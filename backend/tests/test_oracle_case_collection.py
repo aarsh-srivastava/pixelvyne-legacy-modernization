@@ -12,6 +12,7 @@ fixed defect, a changed one and a broken runner all fail.
 
 from __future__ import annotations
 
+import dataclasses
 import json
 import os
 import subprocess
@@ -63,7 +64,7 @@ def test_every_known_finding_names_a_case_a_level_and_a_described_finding():
         assert levels and set(levels) <= {"analysis", "pipeline"}, case_id
         for finding, verdicts in levels.values():
             used.add(finding)
-            assert verdicts and all(kind in runner.KINDS for kind, _, _ in verdicts), case_id
+            assert verdicts and all(kind in runner.KINDS and fragment for kind, _, fragment in verdicts), case_id
     assert used == set(FINDINGS)
 
 
@@ -146,6 +147,25 @@ def admin_url():
 def test_db_pipeline(case, admin_url):
     seen = runner.observe_pipeline(case, admin_url)
     check(case.id, "pipeline", runner.judge_pipeline(case, seen))
+
+
+@pytest.mark.parametrize("case_id, object_id, test_id, before, after", [
+    ("tg-002", "trigger:legacy.emp_hire_stamp", "tg-002-a", ":NEW.hired_on := SYSDATE;", "NULL;"),
+    ("tg-002", "trigger:legacy.emp_hire_stamp", "tg-002-a", ":= SYSDATE;", ":= DATE '2020-01-01';"),
+    ("tg-003", "trigger:legacy.emp_salary_hist", "tg-003-a", "SYSDATE", "NULL"),
+    ("rt-018", "procedure:legacy.log_event", "rt-018-a", "SYSDATE", "NULL"),
+])
+def test_db_a_clock_column_still_tests_the_stamp(case_id, object_id, test_id, before, after, admin_url):
+    # The value of a masked column cannot be fixed, but code that stores no time, or another time, must fail.
+    case = BY_ID[case_id]
+    assert sum(text.count(before) for text in case.files.values()) == 1
+    mutant = dataclasses.replace(case, files={n: text.replace(before, after) for n, text in case.files.items()})
+    assert runner.observe_pipeline(case, admin_url)["objects"][object_id]["status"] == "passed"
+    assert runner.observe_pipeline(mutant, admin_url)["objects"][object_id]["failed_tests"] == [test_id]
+
+
+def test_every_case_with_a_clock_column_has_a_mutation():
+    assert {c.id for c in CASES if any(t.masked for t in c.tests)} == {"tg-002", "tg-003", "rt-018"}
 
 
 # --- targets prepared by a person ----------------------------------------------------------------------

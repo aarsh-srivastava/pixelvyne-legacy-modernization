@@ -68,22 +68,22 @@ FINDINGS: dict[str, str] = {
 KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     "pk-030": {
         "analysis": ("OC-33", (
-            ("silent_drop", "function:legacy.plain_end.one", ""),
+            ("silent_drop", "function:legacy.plain_end.one", "not discovered"),
         )),
     },
     "pk-031": {
         "analysis": ("OC-33", (
-            ("silent_drop", "function:legacy.one_line.one", ""),
+            ("silent_drop", "function:legacy.one_line.one", "not discovered"),
         )),
     },
     "pk-032": {
         "analysis": ("OC-33", (
-            ("silent_drop", "function:legacy.tail_end.one", ""),
+            ("silent_drop", "function:legacy.tail_end.one", "not discovered"),
         )),
     },
     "pk-033": {
         "analysis": ("OC-33", (
-            ("silent_drop", "function:legacy.sibling_pkg.two", ""),
+            ("silent_drop", "function:legacy.sibling_pkg.two", "not discovered"),
         )),
         "pipeline": ("OC-33", (
             ("wrong_conversion", "function:legacy.sibling_pkg.one", "column \"two\" does not exist"),
@@ -96,13 +96,13 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     },
     "pk-034": {
         "pipeline": ("OC-10", (
-            ("incorrect_pass", "procedure:legacy.state_pkg.upd", ""),
-            ("incorrect_pass", "function:legacy.state_pkg.lv", ""),
+            ("incorrect_pass", "procedure:legacy.state_pkg.upd", "No test ran for this object"),
+            ("incorrect_pass", "function:legacy.state_pkg.lv", "No test ran for this object"),
         )),
     },
     "pk-028": {
         "pipeline": ("OC-10", (
-            ("incorrect_pass", "function:legacy.out_pkg.last_value", ""),
+            ("incorrect_pass", "function:legacy.out_pkg.last_value", "No test ran for this object"),
         )),
     },
     "pk-029": {
@@ -122,78 +122,78 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     },
     "dn-047": {
         "pipeline": ("OC-37", (
-            ("incorrect_pass", "function:legacy.fixed_start", ""),
+            ("incorrect_pass", "function:legacy.fixed_start", "No test ran for this object"),
         )),
     },
     "dn-048": {
         "pipeline": ("OC-37", (
-            ("incorrect_pass", "function:legacy.hired_this_year", ""),
+            ("incorrect_pass", "function:legacy.hired_this_year", "No test ran for this object"),
         )),
     },
     "pk-013": {
         "pipeline": ("OC-36", (
-            ("incorrect_pass", "function:legacy.call_ping", ""),
+            ("incorrect_pass", "function:legacy.call_ping", "No test ran for this object"),
         )),
     },
     "qn-018": {
         "pipeline": ("OC-11", (
-            ("incorrect_pass", "function:legacy.util.one", ""),
-            ("incorrect_pass", "function:legacy.use_util", ""),
+            ("incorrect_pass", "function:legacy.util.one", "No test ran for this object"),
+            ("incorrect_pass", "function:legacy.use_util", "No test ran for this object"),
         )),
     },
     "pk-026": {
         "pipeline": ("OC-40", (
-            ("incorrect_pass", "function:legacy.peek", ""),
+            ("incorrect_pass", "function:legacy.peek", "No test ran for this object"),
         )),
     },
     "dd-002": {
         "pipeline": ("OC-01", (
-            ("incorrect_pass", "table:legacy.priced_item", ""),
+            ("incorrect_pass", "table:legacy.priced_item", "as the Oracle DDL defines it"),
         )),
     },
     "dd-003": {
         "pipeline": ("OC-01", (
-            ("incorrect_pass", "table:legacy.booking", ""),
+            ("incorrect_pass", "table:legacy.booking", "as the Oracle DDL defines it"),
         )),
     },
     "dd-027": {
         "pipeline": ("OC-02", (
-            ("incorrect_pass", "table:legacy.unique_ix_t", ""),
+            ("incorrect_pass", "table:legacy.unique_ix_t", "as the Oracle DDL defines it"),
         )),
     },
     "dd-009": {
         "pipeline": ("OC-03", (
-            ("incorrect_pass", "table:legacy.old_note", ""),
+            ("incorrect_pass", "table:legacy.old_note", "as the Oracle DDL defines it"),
         )),
     },
     "dd-007": {
         "pipeline": ("OC-04", (
-            ("incorrect_pass", "table:legacy.ticket_i", ""),
+            ("incorrect_pass", "table:legacy.ticket_i", "as the Oracle DDL defines it"),
         )),
     },
     "dd-015": {
         "pipeline": ("OC-05", (
-            ("incorrect_pass", "table:legacy.sensor", ""),
+            ("incorrect_pass", "table:legacy.sensor", "as the Oracle DDL defines it"),
         )),
     },
     "dd-010": {
         "pipeline": ("OC-06", (
-            ("incorrect_pass", "table:legacy.token_raw", ""),
+            ("incorrect_pass", "table:legacy.token_raw", "as the Oracle DDL defines it"),
         )),
     },
     "dd-014": {
         "pipeline": ("OC-07", (
-            ("incorrect_pass", "table:legacy.event_ts", ""),
+            ("incorrect_pass", "table:legacy.event_ts", "as the Oracle DDL defines it"),
         )),
     },
     "qn-008": {
         "pipeline": ("OC-08", (
-            ("incorrect_pass", "table:legacy.contact", ""),
+            ("incorrect_pass", "table:legacy.contact", "as the Oracle DDL defines it"),
         )),
     },
     "qn-007": {
         "pipeline": ("OC-09", (
-            ("incorrect_pass", "table:legacy.payment", ""),
+            ("incorrect_pass", "table:legacy.payment", "as the Oracle DDL defines it"),
             ("wrong_conversion", "function:legacy.total_paid", "column \"Amount\" does not exist"),
         )),
     },
@@ -294,12 +294,12 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     },
     "dn-056": {
         "pipeline": ("OC-17", (
-            ("wrong_conversion", "function:legacy.count_code", ""),
+            ("wrong_conversion", "function:legacy.count_code", "operator does not exist: character varying = integer"),
         )),
     },
     "ex-026": {
         "pipeline": ("OC-17", (
-            ("wrong_conversion", "function:legacy.count_five", ""),
+            ("wrong_conversion", "function:legacy.count_five", "operator does not exist: character varying = integer"),
         )),
     },
     "ex-011": {
@@ -377,13 +377,13 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     },
     "dd-019": {
         "pipeline": ("OC-25", (
-            ("other", "", ""),
+            ("other", "", "run not_run"),
             ("unnecessary_refusal", "table:legacy.lookup_iot", "not in schema public"),
         )),
     },
     "dd-020": {
         "pipeline": ("OC-25", (
-            ("other", "", ""),
+            ("other", "", "run not_run"),
             ("unnecessary_refusal", "table:legacy.sales_hist", "not in schema public"),
         )),
     },
@@ -394,7 +394,7 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     },
     "pk-019": {
         "pipeline": ("OC-29", (
-            ("other", "function:legacy.inv_pkg.half", ""),
+            ("other", "function:legacy.inv_pkg.half", "flagged this object for human sign-off"),
         )),
     },
     "pk-021": {
@@ -409,12 +409,12 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     },
     "dd-018": {
         "analysis": ("K-GTT", (
-            ("silent_drop", "table:legacy.gtt_work", ""),
+            ("silent_drop", "table:legacy.gtt_work", "not discovered"),
         )),
     },
     "vw-015": {
         "analysis": ("K-FORCE", (
-            ("silent_drop", "view:legacy.future_v", ""),
+            ("silent_drop", "view:legacy.future_v", "not discovered"),
         )),
     },
 }

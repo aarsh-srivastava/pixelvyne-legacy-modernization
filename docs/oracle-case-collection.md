@@ -410,8 +410,8 @@ the standalone `helper` too. The converted code is right (the test passes); the 
 
 * No live Oracle and no Gemini. Oracle's answers are written by hand; they can be wrong. Each is justified in the
   case's `why`, and none was computed by PostgreSQL.
-* A column that holds the clock is left out of the comparison (`masked` in the test), and the harness folds the column
-  names of both sides, so a view's exact column spelling is not checked (qn-022).
+* A column that holds the clock must hold about the current time (`masked` in the test, within a day), not an exact
+  value. The harness folds the column names of both sides, so a view's exact column spelling is not checked (qn-022).
 * Objects of uploads without tests end at best `passed_needs_review`: the collection's `pass` results for code rest on
   its own 281 tests, not on any recording. A few inputs per object prove those inputs, not the object.
 * Trigger tests run actions that the case files define, trusted for that run only.

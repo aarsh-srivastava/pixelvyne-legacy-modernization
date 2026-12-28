@@ -1,11 +1,10 @@
 -- id: tg-002
 -- category: triggers
 -- title: BEFORE INSERT trigger stamps SYSDATE
--- why: :NEW.hired_on := SYSDATE when not given. A stamped value holds the clock and is left out of the comparison;
--- why: a given date is kept.
+-- why: :NEW.hired_on := SYSDATE when not given. A missing date must become the current time; a given date is kept.
 -- expect trigger:legacy.emp_hire_stamp: pass
 -- expect table:legacy.emp: pass
--- test: {"id": "tg-002-a", "object": "trigger:legacy.emp_hire_stamp", "inputs": {}, "oracle": {"table_diffs": [{"table": "emp", "inserted": [{"emp_id": 6, "ename": "Tara", "dept_id": null, "mgr_id": null, "salary": null, "hired_on": null}]}]}, "action": "INSERT INTO emp (emp_id, ename, hired_on) VALUES (6, 'Tara', NULL)", "masked": {"emp": ["hired_on"]}}
+-- test: {"id": "tg-002-a", "object": "trigger:legacy.emp_hire_stamp", "inputs": {}, "oracle": {"table_diffs": [{"table": "emp", "inserted": [{"emp_id": 6, "ename": "Tara", "dept_id": null, "mgr_id": null, "salary": null, "hired_on": {"$clock": true}}]}]}, "action": "INSERT INTO emp (emp_id, ename, hired_on) VALUES (6, 'Tara', NULL)", "masked": {"emp": ["hired_on"]}}
 -- test: {"id": "tg-002-b", "object": "trigger:legacy.emp_hire_stamp", "inputs": {}, "oracle": {"table_diffs": [{"table": "emp", "inserted": [{"emp_id": 6, "ename": "Tara", "dept_id": null, "mgr_id": null, "salary": null, "hired_on": {"$ts": "2024-01-05T00:00:00"}}]}]}, "action": "INSERT INTO emp (emp_id, ename, hired_on) VALUES (6, 'Tara', DATE '2024-01-05')"}
 -- file: 01_tables.sql
 CREATE TABLE emp (

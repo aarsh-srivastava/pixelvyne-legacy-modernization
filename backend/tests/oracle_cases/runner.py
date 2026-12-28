@@ -31,11 +31,12 @@ verdicts, most serious kind first (KINDS):
 from __future__ import annotations
 
 import contextlib
+import datetime as dt
 import uuid
 from collections.abc import Iterator
 from typing import Any, NamedTuple
 
-from tests.oracle_cases.catalogue import Case
+from tests.oracle_cases.catalogue import CLOCK, Case
 
 PASSWORDS = {"pv_deployer": "pv_deployer", "pv_runner": "pv_runner"}   # as tests/target_pg.py
 KINDS = ("silent_drop", "incorrect_pass", "crash", "wrong_conversion", "test_order", "comparator_gap",
@@ -201,8 +202,8 @@ def hand_answer_stages(case: Case):
                 for test_case in cases:
                     target = _guarded("postgres", run_postgres, runner, obj, test_case, tables, by_id)
                     source = _source_answer(answers[test_case.test_id])
-                    outcomes.append(compare(test_case, source, target, ordered_rows=bool(test_case.order_by),
-                                            masked_columns=answers[test_case.test_id].masked))
+                    target = clock_marked(target, answers[test_case.test_id].masked)
+                    outcomes.append(compare(test_case, source, target, ordered_rows=bool(test_case.order_by)))
                 runner.rollback()
                 failed = sum(o.status is TestStatus.FAILED for o in outcomes)
                 errors = sum(o.status is TestStatus.ERROR for o in outcomes)
@@ -234,6 +235,24 @@ def case_actions_trusted(case: Case) -> Iterator[None]:
     trusted = actions.trusted_actions() | extra
     with mock.patch.object(actions, "trusted_actions", lambda: trusted):
         yield
+
+
+def clock_marked(result, masked: dict[str, set[str]]):
+    """The result with every masked column that holds about the current time replaced by CLOCK. NULL and any other
+    value stay as they are, so a stamp that never happened, or a wrong one, still differs from Oracle's answer."""
+    now = dt.datetime.now()
+
+    def mark(table: str, row: dict[str, Any]) -> dict[str, Any]:
+        def is_clock(column: str, value: Any) -> bool:   # a day's margin: the server's time zone may differ
+            return (column in masked.get(table, ()) and isinstance(value, dt.datetime)
+                    and abs(value.replace(tzinfo=None) - now) < dt.timedelta(days=1))
+        return {c: CLOCK if is_clock(c, v) else v for c, v in row.items()}
+
+    diffs = [d.model_copy(update={
+        "inserted": [mark(d.table, r) for r in d.inserted], "deleted": [mark(d.table, r) for r in d.deleted],
+        "updated": [{**u, "before": mark(d.table, u["before"]), "after": mark(d.table, u["after"])} for u in d.updated],
+    }) for d in result.table_diffs]
+    return result.model_copy(update={"table_diffs": diffs})
 
 
 def _admin(admin_url: str, database: str | None = None):
