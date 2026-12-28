@@ -2,9 +2,9 @@
 
 Each seed gives one valid Oracle upload (backend/tests/randomised/generator.py), maybe with controlled
 faults; the upload runs through the real analysis and pipeline on throwaway databases on the
-PostgreSQL server in PV_TEST_ADMIN_URL (backend/tests/randomised/harness.py), and three properties
-are checked: no object passes with a missing, wrong or unchecked dependency; no run crashes; the
-result is the same twice and in reversed file order. See docs/randomised-testing.md.
+PostgreSQL server in PV_TEST_ADMIN_URL (backend/tests/randomised/harness.py), and four properties
+are checked: no object passes with a missing, wrong or unchecked dependency; no run crashes; every
+uploaded object has one outcome; the result is the same twice and in reversed file order. See docs/randomised-testing.md.
 
 For every failure it prints the seed, the property and a minimised reproduction (the generated upload
 shrunk, deterministically, to the smallest one that still fails the same way). Failures are grouped
@@ -58,7 +58,7 @@ def parse_seeds(text: str) -> list[int]:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--seeds", required=True, help="e.g. 1..200 or 3,9,12")
-    parser.add_argument("--no-determinism", action="store_true", help="one run per seed (skip property 3)")
+    parser.add_argument("--no-determinism", action="store_true", help="one run per seed (skip property 4)")
     parser.add_argument("--no-shrink", action="store_true", help="report failures without minimising them")
     parser.add_argument("--shrink-budget", type=int, default=300, help="most checks spent shrinking one failure")
     parser.add_argument("--show", action="store_true", help="print each generated upload")
@@ -84,6 +84,7 @@ def main(argv: list[str] | None = None) -> int:
     failures, results = [], []
     coverage, by_variant = Counter(), Counter()
     clean_misses: dict[tuple[str, str, str], list[int]] = defaultdict(list)   # not a property: false failures
+    siblings: dict[int, list[str]] = {}         # an observation, not a property (see uncompilable_siblings)
     first_by_cause: dict[tuple[str, str], int] = {}
     for seed in seeds:
         upload = generate(seed)
@@ -99,16 +100,22 @@ def main(argv: list[str] | None = None) -> int:
                 by_variant[(step.variant, facts["statuses"][object_id], reached)] += 1
         for object_id, status in facts["statuses"].items():
             group = "bad" if object_id in bad else "clean"
-            coverage[(group, status)] += 1
+            what = "tables and sequences" if object_id.split(":")[0] in ("table", "sequence") else \
+                "packages" if object_id.startswith("package:") else "code"
+            coverage[(group, what, status)] += 1
             if group == "clean" and status != "passed" and not object_id.startswith("package:"):
                 why = re.sub(r"\b[a-z_]+:[\w.$#]+", "<object>", facts["reasons"].get(object_id, ""))
                 why = re.sub(r"\d+", "N", why)[:150]
                 clean_misses[(object_id.split(":")[0], status, why)].append(seed)
+        passed = [o for o in facts["uncompilable_siblings"] if facts["statuses"].get(o) == "passed"]
+        if passed:
+            siblings[seed] = passed
         results.append({"seed": seed, "failures": [f.__dict__ for f in found], "run_status": facts["run_status"],
                         "crash": facts["crash"], "statuses": facts["statuses"], "must_not_pass": bad,
                         "plan_refused": facts["plan_refused"], "problems": facts["problems"],
                         "order_only": facts.get("order_only", False), "reached": facts.get("reached", {}),
-                        "reasons": facts.get("reasons", {}),
+                        "reasons": facts.get("reasons", {}), "digest": facts.get("digest"),
+                        "uncompilable_siblings_passed": passed,
                         "faults": [[o, st.fault, st.variant] for o, st in upload.faults()]})
         mark = "ok" if not found else f"{len(found)} FAILED"
         print(f"seed {seed}: {mark} ({facts['run_status']}, {len(facts['statuses'])} objects, {len(bad)} must not pass)",
@@ -138,9 +145,12 @@ def main(argv: list[str] | None = None) -> int:
     for (prop, cause), group in sorted(groups.items(), key=lambda item: (item[0][0], -len(item[1]))):
         shown = ", ".join(map(str, group[:15])) + (" ..." if len(group) > 15 else "")
         print(f"  {prop} | {cause}: {len(group)} seeds ({shown})")
-    print("outcomes of objects that must not pass:",
-          dict(sorted((s, n) for (g, s), n in coverage.items() if g == "bad")))
-    print("outcomes of the other objects:", dict(sorted((s, n) for (g, s), n in coverage.items() if g == "clean")))
+    for group, title in (("bad", "objects that must not pass"), ("clean", "the other objects")):
+        print(f"outcomes of {title}:")
+        for what in ("code", "packages", "tables and sequences"):
+            print(f"  {what}: {dict(sorted((s, n) for (g, w, s), n in coverage.items() if (g, w) == (group, what)))}")
+    print(f"passed, but in a package whose body Oracle would refuse because of a sibling (not a property): "
+          f"{sum(map(len, siblings.values()))} in {len(siblings)} seeds ({', '.join(map(str, siblings))})")
     print("objects with a fault of their own, by fault variant:")
     for (variant, status, reached), n in sorted(by_variant.items()):
         print(f"  {variant}: {n} {status}, {reached}")

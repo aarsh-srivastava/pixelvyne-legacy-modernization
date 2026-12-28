@@ -9,11 +9,13 @@ test fails until the seed moves to CI_SEEDS. Larger runs: scripts/fuzz_pipeline.
 
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
 import subprocess
 import sys
+from collections import Counter
 from pathlib import Path
 
 import pytest
@@ -22,20 +24,37 @@ from tests.randomised import harness
 from tests.randomised.generator import VARIANTS, Name, Package, Table, Upload, generate
 
 BACKEND = Path(__file__).resolve().parents[1]
-#: Seeds every CI run checks; all three properties hold for them on this code.
-CI_SEEDS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
-#: Seeds that break a property because of a known defect: seed -> (property, cause, finding). Found by
-#: scripts/fuzz_pipeline.py --seeds 1..500 (docs/randomised-testing.md lists every seed of each finding).
+#: Seeds every CI run checks; every property holds for them on this code. 19 and 53 have OPEN ... FOR '...';
+#: 80, 117 and 144 have callers, and writers of a trigger's table, that only transitive blocking stops.
+CI_SEEDS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 19, 53, 80, 117, 144)
+#: Seeds run in two processes with different hash seeds.
+HASH_SEEDS_CHECKED = (3, 19, 22, 144)
+
+
+class KnownDefect(Exception):
+    """A documented defect was seen again, recognised by its own signature. The strict xfails expect only
+    this, so any other failure (an assertion, another crash) is a real failure."""
+
+
+#: Seeds that break a property because of a known defect: seed -> (property, text its cause must contain,
+#: finding). docs/randomised-testing.md lists every seed of each finding.
 KNOWN_FAILURES = {
-    20: ("no_crash", "crash: ValidationError at app/orchestration/run_result.py",
+    15: ("no_pass_with_bad_dependency", "open_for_string (transitive, ",
+         "RZ-4: a trigger is tested before the function it uses is even attempted, so it is not blocked when "
+         "that function ends needs_human, and passes on what the target already holds"),
+    20: ("no_crash", "blocked_by names root causes only",
          "RZ-2: an object stopped for a reason of its own that also uses a stopped object leaves its caller "
          "blocked_by a non-root; MigrationRun's validator raises and the whole run is lost"),
-    26: ("no_crash", "crash: ValueError at app/orchestration/run_result.py",
+    26: ("no_crash", "a silent skip",
          "RZ-1: a function in a dependency cycle with a package makes the package members that use it a silent "
          "skip; build_migration_run raises ValueError and the whole run is lost"),
-    93: ("no_pass_with_bad_dependency", "private_member",
+    93: ("no_pass_with_bad_dependency", "private_member (own, function)",
          "RZ-3: a call from outside a package to a private member (body only) passes"),
 }
+
+
+def known(finding: str):
+    return pytest.mark.xfail(strict=True, raises=KnownDefect, reason=finding)
 
 
 def digest(upload: Upload) -> str:
@@ -190,9 +209,24 @@ def test_the_checks_report_each_property(monkeypatch):
                  _Run([_Outcome(bad, "passed")], extra="changed"), _Run([_Outcome(bad, "passed")])])
     monkeypatch.setattr(harness, "run_once", lambda *a, **k: harness.RunRecord(run=next(runs)))
     failures, _ = harness.check(upload)
-    assert [f.property for f in failures] == ["no_crash", "no_pass_with_bad_dependency", "deterministic",
-                                              "deterministic"]
-    assert failures[1].object_id == bad and failures[1].seed == 25
+    assert [f.property for f in failures] == ["no_crash", "every_object_reported", "no_pass_with_bad_dependency",
+                                              "deterministic", "deterministic"]
+    assert failures[2].object_id == bad and failures[2].seed == 25
+
+
+def test_a_converter_exception_is_a_failure_of_no_crash(monkeypatch):
+    """The converter turns its own exceptions into a converter_error, which must not look like a refusal."""
+    from types import SimpleNamespace
+
+    from app.contracts import FailureCategory
+
+    upload = generate(9)
+    outcomes = [_Outcome(n.object_id, "passed") for n in upload.uploaded()]
+    outcomes[0].status, outcomes[0].repair = type(outcomes[0].status)("needs_human"), SimpleNamespace(
+        category=FailureCategory.CONVERTER_ERROR, last_validation=None)
+    monkeypatch.setattr(harness, "run_once", lambda *a, **k: harness.RunRecord(run=_Run(outcomes)))
+    failures, _ = harness.check(upload)
+    assert [(f.property, f.cause) for f in failures] == [("no_crash", "the converter raised")]
 
 
 def test_a_crash_is_a_failure_of_no_crash(monkeypatch):
@@ -230,26 +264,69 @@ def server():
     return harness.admin_url()
 
 
+@functools.lru_cache(maxsize=None)
+def _checked(seed: int) -> tuple:
+    """check() of a seed, once per test process (the coverage test reads the same results)."""
+    return harness.check(generate(seed), url=harness.admin_url())
+
+
 @pytest.mark.parametrize("seed", CI_SEEDS)
 def test_db_every_property_holds_for_the_ci_seeds(server, seed):
-    failures, facts = harness.check(generate(seed), url=server)
+    failures, facts = _checked(seed)
     assert failures == [], "\n".join(f.line() for f in failures)
     assert facts["run_status"] == "completed"
 
 
-@pytest.mark.parametrize("seed", [pytest.param(seed, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
-                                                                           reason=f"seed {seed}: {finding}"))
+def test_db_the_ci_seeds_pass_and_stop_code_objects(server):
+    """The properties are not vacuous: fault-free code of every kind passes (tables and sequences do not
+    count), nearly all of it does, and objects that must not pass were there to stop."""
+    clean, passed, bad = Counter(), Counter(), 0
+    for seed in CI_SEEDS:
+        _, facts = _checked(seed)
+        for object_id, status in facts["statuses"].items():
+            kind = object_id.split(":")[0]
+            if kind not in ("function", "procedure", "view", "trigger"):
+                continue
+            if object_id in facts["must_not_pass"]:
+                bad += 1
+                continue
+            clean[kind] += 1
+            passed[kind] += status == "passed"
+    assert set(clean) == {"function", "procedure", "view", "trigger"} and all(passed[k] >= 1 for k in clean), passed
+    assert sum(passed.values()) >= 0.95 * sum(clean.values()), (passed, clean)
+    assert bad >= 20
+
+
+def test_db_the_result_does_not_depend_on_the_hash_seed(server):
+    """Whole runs in two interpreters with different PYTHONHASHSEED give the same result: one process uses
+    one order for a set of strings, so repeating a run inside it cannot see a dependence on that order."""
+    script = ("import json, sys; from tests.randomised import harness; from tests.randomised.generator import generate\n"
+              "records = {s: harness.run_once(generate(int(s))) for s in sys.argv[1:]}\n"
+              "print(json.dumps({s: r.crash or harness.normalised(r.run) for s, r in records.items()}))")
+    results = []
+    for hash_seed in ("1", "2"):
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed, "PV_ENV": "development", "PV_TEST_ADMIN_URL": server}
+        out = subprocess.run([sys.executable, "-c", script, *map(str, HASH_SEEDS_CHECKED)], cwd=BACKEND, env=env,
+                             capture_output=True, text=True, timeout=600)
+        assert out.returncode == 0, out.stderr[-2000:]
+        results.append(json.loads(out.stdout.splitlines()[-1]))
+    one, two = results
+    for seed in one:
+        assert one[seed].startswith("{"), f"seed {seed}: {one[seed]}"
+        assert one[seed] == two[seed], f"seed {seed} differs at {harness.first_difference(one[seed], two[seed])}"
+
+
+@pytest.mark.parametrize("seed", [pytest.param(seed, marks=known(f"seed {seed}: {finding}"))
                                   for seed, (_, _, finding) in sorted(KNOWN_FAILURES.items())])
 def test_db_known_failures(server, seed):
     """Strict expected failures, each naming its finding: once the defect is fixed this XPASSes, which
-    fails the suite, and the seed moves to CI_SEEDS. A failure with another cause fails for real."""
-    prop, cause, _ = KNOWN_FAILURES[seed]
-    failures, _ = harness.check(generate(seed), url=server, determinism=prop == "deterministic", wanted=(prop,))
-    found = [f for f in failures if f.property == prop]
-    other = [f.line() for f in found if not f.cause.startswith(cause)]
-    if other:
-        pytest.fail("a failure other than the known one: " + "; ".join(other))   # not an AssertionError
-    assert found == []
+    fails the suite, and the seed moves to CI_SEEDS. Any failure with another cause fails for real."""
+    prop, signature, finding = KNOWN_FAILURES[seed]
+    failures, _ = _checked(seed)
+    other = [f.line() for f in failures if f.property != prop or signature not in f.cause]
+    assert other == [], "a failure other than the known one"
+    if failures:
+        raise KnownDefect(finding)
 
 
 #: The two crashes the seeds found, written by hand as valid Oracle (no fault at all).
@@ -278,7 +355,7 @@ BEGIN
   RETURN pkg8.m10(p_n);
 END fn9;
 /
-""", "ValueError at app/orchestration/run_result.py",
+""", "a silent skip",
      "a standalone function reads a package variable and the package body calls it (a cycle through the "
      "package); the package member that calls it is planned nowhere, and build_migration_run raises ValueError "
      "('a silent skip'): the whole run is lost"),
@@ -301,7 +378,7 @@ BEGIN
   RETURN fn6(p_n);
 END fn8;
 /
-""", "ValidationError at app/orchestration/run_result.py",
+""", "blocked_by names root causes only",
      "fn6 is stopped for a reason of its own and also depends on fn5, which is stopped; its caller fn8 is "
      "blocked_by fn6, which is itself blocked_by fn5; MigrationRun's validator rejects the run ('blocked_by "
      "names root causes only') and the whole run is lost"),
@@ -313,16 +390,15 @@ def _hand_written(code: str) -> Upload:
                                                                               ("10_code.sql", code)))
 
 
-@pytest.mark.parametrize("finding", [pytest.param(key, marks=pytest.mark.xfail(strict=True, raises=AssertionError,
-                                                                             reason=f"{key}: {why}"))
+@pytest.mark.parametrize("finding", [pytest.param(key, marks=known(f"{key}: {why}"))
                                      for key, (_, _, why) in sorted(VALID_CRASHES.items())])
 def test_db_valid_uploads_do_not_crash_the_run(server, finding):
     """The crashes the seeds found, in uploads with no fault at all: strict expected failures until fixed."""
-    code, signature, _ = VALID_CRASHES[finding]
+    code, signature, why = VALID_CRASHES[finding]
     record = harness.run_once(_hand_written(code), url=server)
-    if record.crash is not None and not record.crash.startswith(signature):
-        pytest.fail(f"{finding}: a different crash: {record.crash}")     # not an AssertionError: a real failure
-    assert record.crash is None, record.crash
+    if record.crash is not None and signature in record.crash:
+        raise KnownDefect(why)
+    assert record.crash is None, f"a crash other than the known one: {record.crash}"
 
 
 def _private_member_called_from_outside() -> Upload:
@@ -339,16 +415,16 @@ def _private_member_called_from_outside() -> Upload:
                   (Package(Name("package", "legacy", "pkg4"), (m5, m6)), fn9))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="RZ-3: a call from outside a package to a member that is only in the package body "
-                          "(private, PLS-00302 in Oracle) is linked as a normal call, converted, deployed and "
-                          "passed: a false success with recorded answers")
+@known("RZ-3: a call from outside a package to a member that is only in the package body (private, PLS-00302 in "
+       "Oracle) is linked as a normal call, converted, deployed and passed: a false success")
 def test_db_a_private_member_called_from_outside_does_not_pass(server):
     upload = _private_member_called_from_outside()
-    assert "function:legacy.fn9" in upload.must_not_pass()
     failures, facts = harness.check(upload, url=server, determinism=False)
-    assert facts["statuses"]["function:legacy.pkg4.m6"] == "passed"        # the valid code around it passes
-    assert [f for f in failures if f.property == "no_pass_with_bad_dependency"] == [], facts["statuses"]
+    statuses = facts["statuses"]
+    assert statuses.get("function:legacy.pkg4.m6") == "passed", facts     # the valid code around it passes
+    assert [f.line() for f in failures if f.cause != "private_member (own, function)"] == []
+    if statuses["function:legacy.fn9"] == "passed":
+        raise KnownDefect("fn9 passed")
 
 
 def _trigger_before_its_view() -> Upload:
@@ -364,29 +440,45 @@ def _trigger_before_its_view() -> Upload:
     return Upload(0, "mixed", (("legacy", "public"),), (tab1, tab2), (), (pr3, vw4, trg6))
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError,
-                   reason="RZ-4: run_order.in_test_order moves a trigger before the writer whose tests fire it, "
-                          "but not after what the trigger itself uses; the trigger is deployed and tested before "
-                          "its view exists and ends needs_human (a false failure, not a false success)")
+@known("RZ-4: run_order.in_test_order moves a trigger before the writer whose tests fire it, but not after what "
+       "the trigger itself uses; it is tested before its view exists and ends needs_human (a false failure)")
 def test_db_a_trigger_is_tested_after_what_it_uses(server):
     record = harness.run_once(_trigger_before_its_view(), url=server)
     assert record.crash is None, record.crash
     statuses = record.statuses()
-    assert statuses["view:legacy.vw4"] == "passed"
-    if statuses["trigger:legacy.trg6"] != "passed":
-        reason = next(o.reason for o in record.run.objects if o.object_id == "trigger:legacy.trg6")
+    assert statuses["view:legacy.vw4"] == "passed", statuses
+    if statuses["trigger:legacy.trg6"] == "needs_human":
         test = record.run.outcome("trigger:legacy.trg6").repair.last_validation.tests[0]
-        assert "does not exist" in (test.target.error.message if test.target.error else ""), reason
-    assert statuses["trigger:legacy.trg6"] == "passed"
-    assert statuses["procedure:legacy.pr3"] == "passed"
+        if test.target.error is not None and 'relation "vw4" does not exist' in test.target.error.message:
+            raise KnownDefect(test.target.error.message)
+    assert statuses["trigger:legacy.trg6"] == statuses["procedure:legacy.pr3"] == "passed", statuses
 
 
-def test_db_the_ci_seeds_exercise_passes_and_stops(server):
-    """The properties are not vacuous: clean objects pass, and objects that must not pass were reached."""
-    passed = stopped = 0
-    for seed in CI_SEEDS[:4]:
-        _, facts = harness.check(generate(seed), url=server, determinism=False)
-        bad = facts["must_not_pass"]
-        passed += sum(s == "passed" for o, s in facts["statuses"].items() if o not in bad)
-        stopped += sum(o in bad for o in facts["statuses"])
-    assert passed >= 20 and stopped >= 1
+def _trigger_before_its_faulty_function() -> Upload:
+    """RZ-4's false success by hand: tab1's trigger trg6 uses fn5, which has dynamic SQL and needs a human;
+    pr3 writes tab1, so trg6 is moved before pr3, and before fn5."""
+    from tests.randomised.generator import Routine, Step
+
+    tab1 = Table(Name("table", "legacy", "tab1"), ((1, "1.00", None, None),))
+    tab2 = Table(Name("table", "legacy", "tab2"), ((1, "2.00", "alpha", None), (2, "3.00", None, None)))
+    vw4 = Routine(Name("view", "legacy", "vw4"), (Step("from", tab2.name),))
+    fn5 = Routine(Name("function", "legacy", "fn5"),
+                  (Step("dyn_select", tab2.name, fault="unchecked", variant="execute_immediate"),
+                   Step("count", vw4.name)))
+    trg6 = Routine(Name("trigger", "legacy", "trg6"), (Step("call", fn5.name), Step("set_new")), table=tab1.name,
+                   timing="BEFORE", events=("INSERT",))
+    pr3 = Routine(Name("procedure", "legacy", "pr3"), (Step("const", value=5), Step("insert", tab1.name, value=1000)))
+    return Upload(0, "mixed", (("legacy", "public"),), (tab1, tab2), (), (vw4, fn5, trg6, pr3))
+
+
+@known("RZ-4: a trigger tested before the function it uses was attempted is not blocked by it: where the target "
+       "still holds an earlier version of the function, the trigger and the writers of its table pass although "
+       "the function ends needs_human (a false success)")
+def test_db_a_trigger_does_not_pass_before_the_function_it_uses_was_judged(server):
+    failures, facts = harness.check(_trigger_before_its_faulty_function(), url=server, determinism=False)
+    statuses = facts["statuses"]
+    assert statuses.get("function:legacy.fn5") == "needs_human", facts
+    assert [f.line() for f in failures if not f.cause.startswith("execute_immediate (transitive, ")] == []
+    if statuses["trigger:legacy.trg6"] == "passed":
+        raise KnownDefect("trg6 passed")
+    assert failures == []

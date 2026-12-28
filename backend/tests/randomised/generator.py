@@ -33,6 +33,15 @@ Controlled faults (``Step.fault``) break exactly one reference each, in one of t
 A fault may name a package created later in the upload (a forward reference): the faulty object is
 invalid in Oracle anyway, and the rest of the upload stays valid.
 
+Three things this model does not hide, but does simplify:
+
+* Oracle compiles a package body as one unit, so a missing or wrong reference in one member makes every
+  member invalid. The siblings are not in ``must_not_pass`` (PixelVyne judges each member on its own);
+  :meth:`Upload.uncompilable_siblings` names them so that their passes are reported;
+* a routine that writes a trigger's table counts as using the trigger whatever the trigger's event is, as
+  PixelVyne itself blocks it, so ``must_not_pass`` is stricter than Oracle for the other events;
+* privileges are not written: code that uses ``hr`` objects would need grants from ``hr`` in Oracle.
+
 An object with a fault, and everything that uses it (calls, reads, or writes the table of a trigger
 that has one), directly or transitively, must never pass: :meth:`Upload.must_not_pass`.
 """
@@ -174,6 +183,21 @@ class Upload:
         return sorted({s.ref for _, s in self.faults() if s.ref is not None and s.ref not in uploaded
                        and s.variant != "database_link"})
 
+    def stand_ins(self) -> list[Name]:
+        """Uploaded views and routines that must not pass. The target is given a working stand-in for each, so
+        that only PixelVyne's own checks, and not a missing object in PostgreSQL, can stop what uses them."""
+        bad = self.must_not_pass()
+        return sorted(r.name for r in self.routines() if r.name.kind != "trigger" and r.name.object_id in bad)
+
+    def uncompilable_siblings(self) -> list[str]:
+        """Members not in must_not_pass whose package body Oracle would refuse as a whole, because another
+        member has a missing or wrong reference (an unchecked one still compiles, so it does not count)."""
+        bad, out = self.must_not_pass(), []
+        for package in (p for p in self.code if isinstance(p, Package)):
+            if any(s.fault in ("missing", "wrong") for m in package.members for s in m.steps):
+                out += [m.name.object_id for m in package.members if m.name.object_id not in bad]
+        return out
+
     def must_not_pass(self) -> dict[str, str]:
         """object_id -> why it must not pass: a fault of its own, or one it reaches through what it uses
         (calls, reads, the triggers of the tables it writes), directly or transitively. A package with
@@ -276,8 +300,10 @@ class Upload:
 
 
 WRITES = ("insert", "update", "audit")
-#: Ids never collide: seed rows 1..6, trigger probes 900, INSERTs p_n + 1000 * k (k unique in the upload),
-#: sequences from 100000 (300000 in hr, 400000 for a missing one in the target), audit rows :NEW.id + 500000.
+#: Each kind of id has its own range: seed rows 1..6, trigger probes 900, INSERTs p_n + 1000 * k (k unique in
+#: the upload), sequences from 100000 (300000 in hr, 400000 for a missing one in the target), audit rows
+#: :NEW.id + 500000. One INSERT without a sequence that is reached twice in one test (a procedure called both
+#: directly and through another, as pr18 of seed 251) does repeat its id: ORA-00001, and the same on PostgreSQL.
 AUDIT_OFFSET = 500000
 
 

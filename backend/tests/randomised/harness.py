@@ -18,6 +18,9 @@ Stood in, as in every database test (no live Oracle is authorised):
 * **The target already holds what a fault names but the upload lacks** ("shadows": a table, view,
   sequence, function, procedure or package member). A prepared target can hold objects the upload
   does not declare; without them PostgreSQL would fail the object by accident and hide the question.
+  For the same reason it holds a working **stand-in for every uploaded view and routine that must not
+  pass**, as an earlier deployment would have left: if PixelVyne stops the object but not its callers,
+  the callers run and pass, and property 1 reports them.
 * **The generated trigger actions are trusted** for the run (``actions.trusted_actions`` is extended
   inside the run only), as the registered rule actions are.
 
@@ -28,15 +31,19 @@ Properties (``check``):
 2. ``no_crash``: the analysis and the run raise nothing; the run completes, or is not_run with its
    reasons; no object ends error because the engine failed outside the repair loop; the schema plan's
    own statements run on PostgreSQL.
-3. ``deterministic``: the same input twice gives the same result, and reversed file order gives the
+   The converter does not hide an exception either (a ``converter_error``).
+3. ``every_object_reported``: the run has exactly one outcome for each uploaded object, and no other.
+4. ``deterministic``: the same input twice gives the same result, and reversed file order gives the
    same result, after removing timestamps and durations (the run id is fixed).
 """
 
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
+import re
 import traceback
 import uuid
 from collections.abc import Callable, Iterator
@@ -47,7 +54,7 @@ from tests.randomised.generator import Name, Package, Upload, UPLOAD_SCHEMA
 ADMIN_URL_DEFAULT = "postgresql://sandbox:sandbox@localhost:5433/postgres"
 PASSWORDS = {"pv_deployer": "pv_deployer", "pv_runner": "pv_runner"}     # as tests/target_pg.py
 LABEL = "PipelineEngine (randomised uploads; Gemini off; permissive Oracle mirror)"
-PROPERTIES = ("no_pass_with_bad_dependency", "no_crash", "deterministic")
+PROPERTIES = ("no_pass_with_bad_dependency", "no_crash", "every_object_reported", "deterministic")
 #: Keys whose values change from run to run by design.
 VOLATILE = frozenset({"started_at", "finished_at", "produced_at", "duration_ms", "elapsed_ms",
                       "run_id", "database"})   # ids and the throwaway database's name
@@ -73,7 +80,7 @@ class Failure:
 @dataclass
 class RunRecord:
     run: object | None = None               # the MigrationRun
-    crash: str | None = None                # what raised, if anything
+    crash: str | None = None                # what raised, if anything: type, place and message (ids left out)
     plan_refused: dict = field(default_factory=dict)
 
     def statuses(self) -> dict[str, str]:
@@ -90,13 +97,14 @@ def _with_database(url: str, database: str, user: str | None = None) -> str:
 
 
 def _shadow_statements(upload: Upload) -> tuple[list[str], list[str], set[str]]:
-    """SQL that gives the target what the faults name but the upload lacks: (before the roles are set up,
+    """SQL that gives the target what the faults name but the upload lacks, and a stand-in for each uploaded
+    view and routine that must not pass (the deployer replaces it if it does deploy the object): (before the roles are set up,
     after them, the schemas made). Views, routines and package schemas are handed to pv_deployer, as if an
     earlier deployment had left them: the prepared-target check refuses a target with code it cannot
     replace."""
     statements, owned, schemas = [], [], set()
     targets = upload.map
-    for name in upload.shadows():
+    for name in [*upload.shadows(), *upload.stand_ins()]:
         schema = targets.get(name.schema)
         if schema is None:
             continue                        # an unmapped schema has no PostgreSQL schema to hold it
@@ -283,8 +291,15 @@ def run_once(upload: Upload, *, order: list[int] | None = None, url: str | None 
         app_frames = [f for f in frames if "/app/" in f.filename.replace("\\", "/")] or frames
         last = app_frames[-1]
         where = f"{last.filename.replace(chr(92), '/').split('/backend/')[-1]}:{last.lineno} in {last.name}"
-        record.crash = f"{type(exc).__name__} at {where}"
+        record.crash = f"{type(exc).__name__} at {where}: {_message(exc)}"
     return record
+
+
+def _message(exc: Exception) -> str:
+    """The exception's message on one line, without object ids or pydantic's dump of the input, to group by."""
+    lines = [line.strip() for line in str(exc).splitlines() if line.strip()]
+    line = next((x for x in lines if x.startswith("Value error,")), lines[0] if lines else "")
+    return re.sub(r"\b[a-z]+:[\w.$#]+", "<object>", line.split(" [type=")[0])[:200]
 
 
 def normalised(run, *, canonical_lists: bool = False) -> str:
@@ -336,7 +351,8 @@ def check(upload: Upload, *, url: str | None = None, determinism: bool = True,
     facts = {"statuses": first.statuses(), "must_not_pass": upload.must_not_pass(), "crash": first.crash,
              "run_status": first.run.status.value if first.run is not None else None,
              "plan_refused": first.plan_refused,
-             "problems": list(first.run.problems) if first.run is not None else []}
+             "problems": list(first.run.problems) if first.run is not None else [],
+             "uncompilable_siblings": upload.uncompilable_siblings()}
     if first.crash:
         failures.append(Failure(seed, "no_crash", first.crash, cause=f"crash: {first.crash}"))
         return failures, facts
@@ -353,6 +369,17 @@ def check(upload: Upload, *, url: str | None = None, determinism: bool = True,
             if outcome.status.value == "error" and "outside the repair loop" in outcome.reason:
                 failures.append(Failure(seed, "no_crash", outcome.reason, outcome.object_id,
                                         cause=f"engine error: {outcome.reason}"))
+            if outcome.repair is not None and outcome.repair.category is not None \
+                    and outcome.repair.category.value == "converter_error":     # convert() turns exceptions into this
+                failures.append(Failure(seed, "no_crash", outcome.reason[:300], outcome.object_id,
+                                        cause="the converter raised"))
+    if "every_object_reported" in wanted and not upload.raw:
+        expected, found = sorted(n.object_id for n in upload.uploaded()), sorted(o.object_id for o in run.objects)
+        if found != expected:
+            lost, extra = sorted(set(expected) - set(found)), sorted(set(found) - set(expected))
+            failures.append(Failure(seed, "every_object_reported", f"lost {lost}, not uploaded {extra}, "
+                                    f"{len(found)} outcomes for {len(expected)} objects",
+                                    cause="objects lost" if lost else "objects added or repeated"))
     if "no_pass_with_bad_dependency" in wanted:
         bad = upload.must_not_pass()
         for outcome in run.objects:
@@ -360,6 +387,7 @@ def check(upload: Upload, *, url: str | None = None, determinism: bool = True,
                 failures.append(Failure(seed, "no_pass_with_bad_dependency",
                                         f"{outcome.status.value}, but {bad[outcome.object_id]}",
                                         outcome.object_id, cause=_cause(upload, outcome.object_id, bad)))
+    facts["digest"] = hashlib.sha256(normalised(run).encode()).hexdigest()     # to compare two processes' runs
     if determinism and "deterministic" in wanted:
         again = run_once(upload, url=url)
         if again.crash or normalised(again.run) != normalised(run):
@@ -382,8 +410,6 @@ def check(upload: Upload, *, url: str | None = None, determinism: bool = True,
 
 def _path_shape(where: str) -> str:
     """A difference's path without list positions or values, to group by."""
-    import re
-
     return re.sub(r"\[\d+\]", "[]", where.split(":")[0])
 
 
