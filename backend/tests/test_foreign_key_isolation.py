@@ -446,6 +446,134 @@ def test_random_uploads_block_exactly_what_reaches_a_set_aside_table():
             assert (statuses(result)[object_id] == "not_converted") is (object_id in stopped), (object_id, ddl + code)
 
 
+# ------------------------------------------------------------------ every way a statement can name a table
+
+#: emp is set aside and lone is its parent. READS name emp; CHANGES delete from lone or change its key.
+READS = [
+    "SELECT COUNT(*) INTO v FROM emp;",
+    "SELECT COUNT(*) INTO v FROM legacy . emp e;",
+    "SELECT COUNT(*) INTO v FROM lone l , emp e WHERE l.id = e.id;",
+    "SELECT COUNT(*) INTO v FROM ( emp );",
+    "SELECT COUNT(*) INTO v FROM ( ( lone l JOIN emp e ON l.id = e.l ) );",
+    "SELECT COUNT(*) INTO v FROM ( emp e JOIN lone l ON e.l = l.id );",
+    "SELECT COUNT(*) INTO v FROM lone x , ( lone l LEFT OUTER JOIN emp e ON l.id = e.l );",
+    "SELECT COUNT(*) INTO v FROM lone JOIN ( emp e JOIN lone l ON e.l = l.id ) ON 1 = 1;",
+    "SELECT COUNT(*) INTO v FROM lone l INNER JOIN emp e ON l.id = e.l;",
+    "SELECT COUNT(*) INTO v FROM lone l FULL OUTER JOIN emp e ON l.id = e.l;",
+    "SELECT COUNT(*) INTO v FROM lone CROSS JOIN emp;",
+    "SELECT COUNT(*) INTO v FROM lone NATURAL JOIN emp;",
+    "SELECT COUNT(*) INTO v FROM lone l JOIN lone m USING ( id ) , emp e;",
+    "SELECT COUNT(*) INTO v FROM lone a , lone b JOIN lone c ON a.id = c.id , emp e;",
+    "SELECT COUNT(*) INTO v FROM lone l CROSS APPLY ( SELECT id FROM emp );",
+    "SELECT COUNT(*) INTO v FROM lone l , LATERAL ( SELECT id FROM lone , emp ) e;",
+    "SELECT COUNT(*) INTO v FROM ONLY ( emp );",
+    "SELECT COUNT(*) INTO v FROM TABLE ( pick ( 1 ) ) t , emp;",
+    "SELECT COUNT(*) INTO v FROM lone PARTITION ( p1 ) , emp PARTITION ( p2 ) e;",
+    "SELECT COUNT(*) INTO v FROM lone PARTITION FOR ( 1 ) l , emp e;",
+    "SELECT COUNT(*) INTO v FROM lone SAMPLE ( 10 ) l , emp e;",
+    "SELECT COUNT(*) INTO v FROM lone AS OF TIMESTAMP SYSDATE l , emp e;",
+    "SELECT COUNT(*) INTO v FROM lone VERSIONS BETWEEN SCN 1 AND 2 l , emp e;",
+    "SELECT COUNT(*) INTO v FROM lone PIVOT ( COUNT(*) FOR id IN ( 1 ) ) , emp e;",
+    "SELECT COUNT(*) INTO v FROM ( SELECT id FROM lone UNION SELECT id FROM lone , emp );",
+    "SELECT COUNT(*) INTO v FROM lone WHERE id IN ( SELECT l FROM lone , emp );",
+    "SELECT ( SELECT MAX ( e.id ) FROM lone , emp e ) INTO v FROM dual;",
+    "SELECT COUNT(*) INTO v FROM lone GROUP BY id HAVING id = ( SELECT 1 FROM ( emp ) );",
+    "WITH q AS ( SELECT 1 a FROM lone , emp ) SELECT COUNT(*) INTO v FROM q;",
+    "FOR r IN ( SELECT e.id FROM lone , emp e ) LOOP NULL; END LOOP;",
+    "INSERT INTO lone ( id ) SELECT e.id FROM ( emp e JOIN lone l ON e.l = l.id );",
+    "INSERT INTO emp ( id ) VALUES ( 1 );",
+    "INSERT INTO ( SELECT id FROM emp ) VALUES ( 1 );",
+    "INSERT ALL INTO lone ( id ) VALUES ( 1 ) INTO emp ( id ) VALUES ( 1 ) SELECT 1 FROM dual;",
+    "INSERT FIRST WHEN 1 = 1 THEN INTO lone ( id ) VALUES ( 1 ) ELSE INTO emp ( id ) VALUES ( 1 ) SELECT 1 FROM dual;",
+    "UPDATE emp SET sal = 1;",
+    "UPDATE ( SELECT e.sal FROM ( emp e JOIN lone l ON e.l = l.id ) ) SET sal = 1;",
+    "UPDATE lone SET note = ( SELECT 'x' FROM lone , emp );",
+    "DELETE FROM emp;",
+    "DELETE emp e WHERE e.id = 1;",
+    "DELETE FROM ONLY ( emp );",
+    "DELETE FROM ( emp );",
+    "MERGE INTO lone l USING emp e ON ( l.id = e.l ) WHEN NOT MATCHED THEN INSERT ( id ) VALUES ( 1 );",
+    "MERGE INTO lone l USING ( SELECT e.l FROM lone , emp e ) s ON ( l.id = s.l ) WHEN NOT MATCHED THEN INSERT ( id ) "
+    "VALUES ( 1 );",
+    "MERGE INTO emp e USING lone l ON ( l.id = e.l ) WHEN MATCHED THEN UPDATE SET e.sal = 1;",
+]
+CHANGES = [
+    "DELETE FROM lone;",
+    "DELETE lone l WHERE l.id = 1;",
+    "DELETE FROM legacy . lone;",
+    "DELETE FROM ONLY ( lone );",
+    "DELETE FROM lone PARTITION ( p1 ) WHERE id = 1;",
+    "DELETE FROM ( SELECT id FROM ( lone ) );",
+    "DELETE ( SELECT m.id FROM dual , lone m );",
+    "UPDATE lone SET id = 2;",
+    "UPDATE lone l SET l.note = 'x' , l.id = 2 WHERE l.id = 1;",
+    "UPDATE lone PARTITION FOR ( 1 ) SET ( note , id ) = ( SELECT 'x' , 2 FROM dual );",
+    "UPDATE ONLY ( lone ) SET id = 2;",
+    "UPDATE ( SELECT id FROM dual , lone ) SET id = 2;",
+    "MERGE INTO lone l USING dual ON ( l.note = 'x' ) WHEN MATCHED THEN UPDATE SET l.id = 3;",
+    "MERGE INTO lone USING dual ON ( note = 'x' ) WHEN MATCHED THEN UPDATE SET note = 'y' DELETE WHERE id = 1;",
+]
+
+
+def spellings(statement: str) -> list[str]:
+    """``statement`` with a comment for each of its spaces in turn (the parser removes it and joins the two
+    words), with one for all of them, and with its names quoted and no space around them."""
+    import re
+
+    gaps = [i for i, ch in enumerate(statement) if ch == " "]
+    found = [statement] + [f"{statement[:i]}/*c*/{statement[i + 1:]}" for i in gaps]
+    quoted = re.sub(r"(?<![\w.])(emp|lone)\b(?!\.)", lambda m: f'"{m.group(1).upper()}"', statement)
+    return [*found, quoted, re.sub(r'\s*("[^"]+")\s*', r"\1", quoted), statement.replace(" ", "\n--c\n")]
+
+
+@pytest.mark.parametrize("statement", READS + CHANGES)
+def test_every_way_to_name_a_table_blocks(statement):
+    """Whatever the form and the spacing, the routine is never free to pass: it is linked to emp, or it has
+    an unresolved reference of its own, which readiness stops."""
+    from app.migration.table_reach import with_unseen_uses
+    from app.orchestration.pipeline import analyse, failure_paths
+
+    ddl = PARENT + aside("unsupported-type", CASCADE)
+    result = offline(ddl, routine("f", statement, "v NUMBER;"))
+    assert result.outcome("function:legacy.f").status is ObjectStatus.NOT_CONVERTED, statement
+    for written in spellings(statement):
+        with schema_map_in_use(MAP):
+            parsed = analyse([SourceFile.of(n, t) for n, t in files(ddl, routine("f", written, "v NUMBER;")).items()])
+            stopped = {i for ids in parsed.graph.blocked.values() for i in ids}
+            stopped |= set(failure_paths(with_unseen_uses(parsed.objects, parsed.graph), EMP))
+        assert "function:legacy.f" in stopped, written
+
+
+@pytest.mark.parametrize("statement", [
+    "SELECT COUNT(*) INTO v FROM lone emp;", "SELECT COUNT(*) INTO v FROM (lone emp JOIN lone l ON emp.id = l.id);",
+    "SELECT COUNT(*) INTO v FROM lone l JOIN lone m USING (id), lone WHERE emp = 1;",
+    "SELECT COUNT(*) INTO v FROM lone l WHERE l.emp = 1 ORDER BY id, emp;",
+    "WITH emp_x AS (SELECT 1 a FROM dual) SELECT COUNT(*) INTO v FROM lone, emp_x;",
+    "INSERT INTO lone (id, note) VALUES (1, 'emp');", "UPDATE lone SET note = 'DELETE FROM lone', code = emp;",
+    "UPDATE lone PARTITION (p1) SET note = 'x' WHERE id = 1;", "v := deleted_emp + emp;",
+    "MERGE INTO lone l USING lone m ON (l.id = m.id) WHEN MATCHED THEN UPDATE SET l.note = 'x';",
+])
+def test_a_word_that_is_plainly_no_table_blocks_nothing(statement):
+    code = routine("f", statement, "v NUMBER; emp NUMBER; deleted_emp NUMBER;")
+    passed(offline(PARENT + aside("unsupported-type", CASCADE), code), "function:legacy.f")
+
+
+def test_a_key_column_that_looks_like_two_keywords_is_still_the_key():
+    """asset is not AS SET, nor isin IS IN: only a joined word that is no name of the upload is set apart."""
+    ddl = LONE.replace("(id ", "(asset ") + aside("unsupported-type", " REFERENCES legacy.lone (asset)")
+    blocked(offline(ddl, routine("f", "UPDATE lone SET asset = 2;")), "f")
+
+
+def test_a_new_value_under_another_name_and_a_key_without_a_space_count():
+    changes = ("CREATE OR REPLACE TRIGGER trg BEFORE UPDATE ON lone REFERENCING NEW AS n FOR EACH ROW BEGIN\n"
+               "  :n.id := 9;\nEND;\n/\n")
+    result = offline(PARENT + aside("unsupported-type", CASCADE), changes + routine("f", "UPDATE lone SET note = 'x';"))
+    blocked(result, "trigger:legacy.trg", "f")
+    glued = offline(LONE + aside("unsupported-type", ' REFERENCES"LONE"(id) ON DELETE CASCADE'),
+                    routine("f", "DELETE FROM lone;"))
+    blocked(glued, "f")
+
+
 # ------------------------------------------------------------------ findings 1 and 5: a trigger stops itself, not its table
 
 @pytest.mark.parametrize("why", ["unsupported-type", "quoted", "unmapped-schema"])
@@ -472,6 +600,31 @@ def test_a_table_is_not_stopped_by_its_trigger_only():
     assert result.outcome("function:legacy.adds").blocked_by == ["trigger:legacy.trg"]
     (finding,) = [f for f in result.readiness.findings if f.code.value == "UNRESOLVED_REFERENCE"]
     assert "table:legacy.lone" not in finding.blocks
+
+
+@pytest.mark.parametrize("when, code, users", [
+    ("DELETE ON child", routine("f", "DELETE FROM lone;"), ["f"]),
+    ("UPDATE OF s ON child", routine("f", "DELETE FROM lone;"), ["f"]),
+    ("DELETE ON child", "CREATE OR REPLACE VIEW vc AS SELECT id FROM child;\n/\n" + routine("f", "DELETE FROM vc;"), ["f"]),
+    ("DELETE ON child", routine("f", "DELETE FROM (SELECT c.id FROM (lone l JOIN child c ON c.l = l.id));"), ["f"]),
+    ("DELETE ON child", routine("f", "DELETE FROM lone;") + routine("g", "v := f();", "v NUMBER;"), ["f", "g"]),
+    ("DELETE ON child", trigger("t2", "INSERT ON other", "DELETE FROM lone;")
+     + routine("f", "INSERT INTO other (id) VALUES (1);"), ["trigger:legacy.t2", "f"]),
+], ids=["cascade", "set-null", "view", "brackets", "caller", "other-trigger"])
+def test_nothing_fires_a_stopped_trigger_indirectly_and_passes(when, code, users):
+    """The condition the trigger rule was approved with: its missing table is a finding on the trigger, which
+    names what it stops, and no indirect way to fire it passes. The tables themselves still pass."""
+    ddl = LONE + LONE.replace("lone", "other") + (
+        "CREATE TABLE child (id NUMBER(4) PRIMARY KEY, l NUMBER(4) REFERENCES lone (id) ON DELETE CASCADE, "
+        "s NUMBER(4) REFERENCES lone (id) ON DELETE SET NULL);\n")
+    result = offline(ddl, trigger("trg", when, "INSERT INTO audit_log (id) VALUES (:OLD.id);") + code
+                     + count("reads", "child"))
+    blocked(result, "trigger:legacy.trg", *users)
+    passed(result, "table:legacy.child", "table:legacy.lone", "table:legacy.other", "function:legacy.reads")
+    (finding,) = result.readiness.findings_for("trigger:legacy.trg")
+    assert finding.code.value == "UNRESOLVED_REFERENCE" and "legacy.audit_log" in finding.detail
+    assert set(finding.blocks) == {"trigger:legacy.trg",
+                                   *(u if ":" in u else f"function:legacy.{u}" for u in users)}
 
 
 # ------------------------------------------------------------------ finding 4: names like Oracle's own, and views
@@ -587,6 +740,16 @@ def test_db_what_reaches_a_set_aside_table_never_passes(why, target):
     assert result.status is RunStatus.COMPLETED and result.problems == []
     blocked(result, "col", "wide", "purge")
     passed(result, CNT_LONE, "table:legacy.lone")
+
+
+@pytest.mark.parametrize("statement", ["SELECT COUNT(*) INTO v FROM (emp e JOIN lone l ON e.l = l.id);",
+                                       'DELETE FROM"LONE" WHERE id = 1;'], ids=["brackets", "no-space"])
+def test_db_an_unusual_spelling_does_not_pass_against_a_wrong_table(statement):
+    """Both ended passed at 668097e (re-check of PR 58)."""
+    result = on_postgres(LONE + aside("unsupported-type", CASCADE), PG_LONE + "CREATE TABLE public.emp (id bigint, "
+                         "l integer, zzz text); ", routine("f", statement, "v NUMBER;") + count("cnt_lone", "lone"))
+    blocked(result, "f")
+    passed(result, CNT_LONE)
 
 
 @pytest.mark.parametrize("reference", ["user_errors (id)", "v_lone (id)"], ids=["system-like-name", "view"])

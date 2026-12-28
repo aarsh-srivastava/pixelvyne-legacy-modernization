@@ -8,8 +8,12 @@ INTO. That is not all it relies on. ``with_unseen_uses`` adds, for deciding what
   references: Oracle then deletes, clears or refuses because of the referencing rows, through any number of
   ON DELETE CASCADE tables, and may fire their triggers;
 * the same through a view, and ``DELETE emp`` without FROM;
-* the second and later tables of ``FROM a, emp`` and of ``INSERT ALL INTO a ... INTO emp``;
+* a table named anywhere in a FROM clause (after a comma, in brackets, in ONLY or TABLE, in any join), in
+  MERGE and in INSERT ALL, also where a name touches the word before it: ``FROM"EMP"``, ``FROM/*c*/emp``;
 * a package's own declarations and initialisation, on which every member relies.
+
+A FROM clause is not parsed form by form: every name in it that is an uploaded table counts, except where
+Oracle allows an alias only. So a form nobody listed blocks a routine too much, never too little.
 
 The graph it returns serves blocking only: conversion order, impact analysis and tickets keep the parser's
 graph, and DEPENDS_ON is unchanged. When a statement cannot be told for sure the use is assumed: at worst a
@@ -29,16 +33,28 @@ from app.parsers.dependency_analyzer import DependencyGraph, Link
 
 _ID = r'(?:"[^"]+"|[\w$#]+)'
 _QUALIFIED = rf"{_ID}(?:\s*\.\s*{_ID})?"
-_FOREIGN_KEY = re.compile(rf"\bREFERENCES\s+({_QUALIFIED})\s*(?:\(([^()]*)\))?", re.I)
+_FOREIGN_KEY = re.compile(rf"REFERENCES\s*({_QUALIFIED})\s*(?:\(([^()]*)\))?", re.I)
 _KEY_COLUMNS = re.compile(r"\bFOREIGN\s+KEY\s*\(([^()]*)\)", re.I)
 _PRIMARY_KEY = re.compile(r"\bPRIMARY\s+KEY\b\s*(?:\(([^()]*)\))?", re.I)
-_ANCHOR = re.compile(rf"(?<![\w$#\".])({_ID}(?:\s*\.\s*{_ID}){{0,2}})\s*%\s*(ROW)?TYPE\b", re.I)
+_ANCHOR = re.compile(rf"((?:(?<![\w$#.])[\w$#]+|(?<!\.)\"[^\"]+\")(?:\s*\.\s*{_ID}){{0,2}})\s*%\s*(ROW)?TYPE\b", re.I)
 _DML = re.compile(rf"(?<![\w$#.\"])(?:(DELETE)(?:\s*FROM\b)?|(UPDATE)|(INSERT)\s+INTO|(MERGE)\s+INTO)\s*"
-                  rf"(?:ONLY\s*)?(\(|(?<=[\s(]){_QUALIFIED})", re.I)
+                  rf"(?:(?:ONLY|TABLE|THE|LATERAL)\s*(?=\())?(\(|(?:(?<=[\s(])|(?=\")){_QUALIFIED})", re.I)
 _INSERT_ALL = re.compile(r"\bINSERT\s+(?:ALL|FIRST)\b([^;]*)", re.I)
 _FROM = re.compile(r"\bFROM\b", re.I)
-_FROM_ENDS = re.compile(r"\b(?:WHERE|GROUP|ORDER|HAVING|CONNECT|START|UNION|MINUS|INTERSECT|FOR|RETURNING|SET)\b", re.I)
-_NEW_VALUE = re.compile(rf":\s*NEW\s*\.\s*({_ID})\s*:=", re.I)
+_FROM_ENDS = re.compile(r"\s*(?:(?:WHERE|HAVING|UNION|MINUS|INTERSECT|EXCEPT)\b|(?:GROUP|ORDER|CONNECT)\s+(?:SIBLINGS\s+)?BY\b"
+                        r"|START\s+WITH\b)", re.I)
+#: A dotted name, or one of the characters that decide where a table name can stand.
+_TOKEN = re.compile(rf"({_ID}(?:\s*\.\s*{_ID})*)|([(),;])|([^\s\w$#\"(),;]+)")
+_CTE = re.compile(rf"({_ID})\s*(?:\([^()]*\)\s*)?AS\s*\(", re.I)
+_WORD = re.compile(r'"[^"]*"|[\w$#]+')
+#: Words that can end up joined to a name when the parser removes the comment between them (FROM/*c*/emp).
+_KEYWORDS = frozenset(
+    "FROM JOIN INTO UPDATE USING ONLY DELETE INSERT MERGE TABLE LATERAL APPLY ON WHERE SET VALUES SELECT INNER LEFT "
+    "RIGHT FULL OUTER CROSS NATURAL PARTITION SUBPARTITION SAMPLE UNION MINUS INTERSECT GROUP ORDER CONNECT START WHEN "
+    "THEN BEGIN LOOP ELSE RETURN IS AS IN OUT NOCOPY OF ALL FIRST BY".split())
+#: After one of these a table name can stand; after any other word only an alias can.
+_BEFORE_A_TABLE = frozenset("FROM JOIN APPLY ONLY TABLE LATERAL THE USING INTO".split())
+_NEW_VALUE = re.compile(rf":\s*{_ID}\s*\.\s*({_ID})\s*:=", re.I)     # :NEW, or its REFERENCING alias
 _NEW_INTO = re.compile(r"\bINTO\b([^;]*?)\bFROM\b", re.I)
 _MEMBER_HEADING = re.compile(r"\b(?:FUNCTION|PROCEDURE)\b[^;]*;", re.I)
 
@@ -53,10 +69,49 @@ class ForeignKey:
     on_delete: str                  # "cascade" | "set_null" | "no_action"
 
 
-def _masked(source: str) -> str:
+def _masked(source: str, names: frozenset[str] = frozenset()) -> str:
+    """``source`` without strings and comments, made safe to read: quoted names hold only name characters,
+    and, given ``names``, a keyword joined to another or to one of them is set apart again."""
     from app.parsers.oracle_parser import _blank_strings
 
-    return _blank_strings(source)
+    code = re.sub(r'"([^"]+)"', lambda m: '"' + re.sub(r"[^\w$#]", "_", m.group(1)) + '"',
+                  re.sub(r"'[^']*'", "''", _blank_strings(source)))
+    if not names:
+        return code
+    seen: dict[str, str] = {}
+
+    def apart(match: re.Match) -> str:
+        word = match.group(0)
+        if word[0] == '"':
+            return word
+        if word not in seen:
+            seen[word] = " ".join(_set_apart(word, names) or [word])
+        return seen[word]
+
+    return _WORD.sub(apart, code)
+
+
+def _set_apart(word: str, names: frozenset[str]) -> list[str] | None:
+    """FROMemp -> FROM emp, DELETEFROM -> DELETE FROM, 1FROM -> 1 FROM, eJOINemp -> e JOIN emp; None when
+    ``word`` is no such pair. One of ``names`` is never split (a column asset is not AS SET)."""
+    def split(text: str) -> list[str] | None:
+        if not text:
+            return []
+        if text.lower() in names or text.upper() in _KEYWORDS:
+            return [text]
+        for size in range(2, min(len(text), 13)):
+            if text[:size].upper() in _KEYWORDS and (rest := split(text[size:])) is not None:
+                return [text[:size], *rest]
+            if text[-size:].upper() in _KEYWORDS and text[:-size].lower() in names:
+                return [text[:-size], text[-size:]]
+        return None
+
+    if (parts := split(word)) is not None:
+        return parts
+    found = re.fullmatch(r"(.*[^\W_])(FROM|JOIN)(.*)", word, re.I)
+    if found and (not found.group(3) or found.group(3).lower() in names):
+        return [part for part in found.groups() if part]
+    return None
 
 
 def _fold(name: str) -> str:
@@ -87,9 +142,9 @@ def foreign_keys(table: IRObject) -> list[ForeignKey]:
         matches = list(_FOREIGN_KEY.finditer(item))
         for match, following in zip(matches, [*matches[1:], None]):
             listed = _KEY_COLUMNS.search(item)
-            options = re.sub(r"\s+", " ", item[match.end():following.start() if following else None]).upper()
-            on_delete = ("cascade" if "ON DELETE CASCADE" in options
-                         else "set_null" if "ON DELETE SET NULL" in options else "no_action")
+            options = re.sub(r"\s+", "", item[match.end():following.start() if following else None]).upper()
+            on_delete = ("cascade" if "ONDELETECASCADE" in options
+                         else "set_null" if "ONDELETESETNULL" in options else "no_action")
             found.append(ForeignKey(_columns(listed.group(1)) if listed else _first_name(item),
                                     re.sub(r"\s+", "", match.group(1)), _columns(match.group(2)), on_delete))
     return found
@@ -143,38 +198,61 @@ def _set_columns(clause: str) -> frozenset[str] | None:
     return None if not columns or "row" in columns else columns
 
 
-def _changes(code: str, place, everything: Iterable[str]) -> list[_Change]:
-    """What the statements of ``code`` (masked) change. ``place`` turns a name as written into an id or
-    None. DELETE (SELECT ...) and UPDATE (SELECT ...) change one of the tables the code uses: any may be it."""
+def _changes(code: str, find) -> list[_Change]:
+    """What the statements of ``code`` (masked) change. ``find`` turns a name as written into the ids it may
+    be. DELETE (SELECT ...) and UPDATE (SELECT ...) change one of the tables they name: any may be it."""
     found = []
     for match in _DML.finditer(code):
         delete, update, insert, merge, name = match.groups()
         # as long as the statement: DML ends at its semicolon, and a SELECT never holds another one
-        rest = code[match.end():].split(";", 1)[0]
-        targets = list(everything) if name == "(" else [t] if (t := place(name)) else []
+        end = code.find(";", match.end())
+        rest = code[match.end():end if end >= 0 else len(code)]
+        if name == "(":
+            targets = {i for token in _TOKEN.finditer(rest) if token.group(1) for i in find(token.group(1))}
+        else:
+            targets = find(name)
         assigns = re.search(r"\bSET\b(.*)", rest, re.I | re.S)
-        for target in targets:
+        for target in sorted(targets):
             if delete or (merge and re.search(r"\bDELETE\b", rest, re.I)):
                 found.append(_Change(target, "delete"))
-            if (update or merge) and assigns:
-                found.append(_Change(target, "update", _set_columns(assigns.group(1))))
+            if update or (merge and re.search(r"\bUPDATE\b", rest, re.I)):
+                found.append(_Change(target, "update", _set_columns(assigns.group(1)) if assigns else None))
             if insert or merge:
                 found.append(_Change(target, "insert"))
     return found
 
 
-def _from_list(code: str) -> list[str]:
-    """The names after a comma in each FROM clause of ``code`` (masked): FROM a, emp e gives emp."""
+def _named_in_from(code: str) -> list[tuple[str, bool]]:
+    """(name, first) for each name in a FROM clause of ``code`` (masked), or between MERGE INTO and ON, that
+    is not plainly an alias or a column. The clause runs to its WHERE, GROUP BY, ... or closing bracket;
+    what is inside brackets belongs to it. ``first``: a table must stand there."""
     names = []
-    for match in _FROM.finditer(code):
-        depth, clause = 0, []
-        for ch in code[match.end():].split(";", 1)[0]:
-            depth += (ch == "(") - (ch == ")")
-            if depth < 0:
-                break                                  # the subquery this FROM belongs to ends here
-            clause.append(ch if depth == 0 else " ")
-        text = _FROM_ENDS.split("".join(clause), maxsplit=1)[0]
-        names += [m.group(1) for m in re.finditer(rf",\s*({_QUALIFIED})", text)]
+    starts = [(m.end(), "FROM") for m in _FROM.finditer(code)]
+    merges = {m.end() for m in re.finditer(r"\bMERGE\s+INTO\b", code, re.I)}
+    starts += [(end, "INTO") for end in merges]
+    for start, before in starts:
+        depth, listed = 0, [True]                      # listed: is this bracket part of the list of tables?
+        for token in _TOKEN.finditer(code, start):
+            name, mark, _ = token.groups()
+            if before == "ON" and depth == 0 and start in merges:
+                break
+            if mark == ";" or (mark == ")" and depth == 0) or (depth == 0 and _FROM_ENDS.match(code, token.start())):
+                break
+            if mark == "(":
+                depth += 1
+                listed.append(listed[-1] and before != "USING" and before in _BEFORE_A_TABLE | {",", "("})
+            elif mark == ")":
+                depth -= 1
+                listed.pop()
+            elif name:
+                word = name.upper()
+                if word in ("SELECT", "WITH"):
+                    listed[-1] = False                 # a subquery: its own FROM lists its tables
+                elif before in _KEYWORDS | {",", "(", "="}:       # anything else before it: an alias
+                    names.append((name, listed[-1] and before in _BEFORE_A_TABLE | {",", "("}))
+                before = word if word in _KEYWORDS else "a name"
+                continue
+            before = mark or "="
     return names
 
 
@@ -186,12 +264,12 @@ def _new_values(code: str) -> frozenset[str]:
     return frozenset(_fold(n) for n in names)
 
 
-def _package_code(package: IRObject, members: list[IRObject]) -> str:
+def _package_code(package: IRObject, members: list[IRObject], names: frozenset[str]) -> str:
     """A package's masked code outside its members: declarations, types, cursors and initialisation."""
     code = package.source_code
     for member in members:
         code = code.replace(member.source_code.strip(), " ")
-    return _MEMBER_HEADING.sub(" ", _masked(code))
+    return _MEMBER_HEADING.sub(" ", _masked(code, names))
 
 
 def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> DependencyGraph:
@@ -203,12 +281,23 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> Dep
     by_id = {o.object_id: o for o in objects}
     relations = {(ref.schema, ref.name): i for i, o in by_id.items() if o.type in (ObjectType.TABLE, ObjectType.VIEW)
                  for ref in [parse_object_id(i)]}
+    def placer(obj: IRObject):
+        own = parse_object_id(obj.object_id).schema
+
+        def place(name: str) -> str | None:
+            try:
+                return relations.get(_place(re.sub(r"\s+", "", name), own))
+            except ValueError:                         # a name no id can hold is no uploaded object
+                return None
+        return place
+
     tables = [o for o in objects if o.type is ObjectType.TABLE]
     primary = {t.object_id: _primary_key(t) for t in tables}
     children: dict[str, list[tuple[str, ForeignKey, frozenset[str]]]] = defaultdict(list)
     for table in tables:
         for key in foreign_keys(table):
-            if (parent := key_target(table, key)) in primary:
+            # a key the parser did not read (REFERENCES"LONE") still ties the two tables together here
+            if (parent := key_target(table, key) or placer(table)(key.target)) in primary:
                 children[parent].append((table.object_id, key, frozenset(key.ref_columns or primary[parent])))
     triggers: dict[str, list[IRObject]] = defaultdict(list)
     for obj in objects:
@@ -248,36 +337,40 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> Dep
                     queue.append(_Change(child, "update", frozenset(key.columns) or None))
         return result
 
-    def placer(obj: IRObject):
-        own = parse_object_id(obj.object_id).schema
-
-        def place(name: str) -> str | None:
-            try:
-                return relations.get(_place(re.sub(r"\s+", "", name), own))
-            except ValueError:                         # a name no id can hold is no uploaded object
-                return None
-        return place
-
     def uses(obj: IRObject, code: str) -> tuple[set[str], set[str]]:
         """(ids relied on, relations written) by ``code``, which ``obj`` runs."""
         place, found = placer(obj), set()
+        queries = {_fold(name) for name in _CTE.findall(code)}
+
+        def find(name: str) -> set[str]:
+            """What a name standing for a table may be. One the upload does not have counts as each table it
+            starts with: ``empe`` is what FROM lone, emp/*c*/e leaves."""
+            if exact := place(name):
+                return {exact}
+            *schema, last = re.findall(_ID, name)
+            if last.upper() in _KEYWORDS or last.startswith('"') or (not schema and _fold(last) in queries):
+                return set()
+            return {i for size in range(1, len(last)) if (i := place(".".join([*schema, last[:size]])))}
+
         for name, row in _ANCHOR.findall(code):
             parts = re.findall(_ID, name)
             if not row:
                 parts = parts[:-1]                     # the column; nothing left: a variable's type
             if 1 <= len(parts) <= 2 and (target := place(".".join(parts))):
                 found.add(target)
-        found |= {i for name in _from_list(code) if (i := place(name))}
-        changes = _changes(code, place, [d for d in obj.depends_on if d in by_id and
-                                         by_id[d].type in (ObjectType.TABLE, ObjectType.VIEW)])
+        for name, first in _named_in_from(code):
+            found |= find(name) if first else {i for i in [place(name)] if i}
+        changes = _changes(code, find)
         changes += [_Change(i, "insert") for statement in _INSERT_ALL.findall(code)
-                    for name in re.findall(rf"\bINTO\s+({_QUALIFIED})", statement, re.I) if (i := place(name))]
+                    for name in re.findall(rf"\bINTO\s*({_QUALIFIED})", statement, re.I) for i in find(name)]
         if obj.trigger is not None and "update" in obj.trigger.events and (columns := _new_values(code)):
             changes.append(_Change(obj.trigger.table, "update", columns))
         for change in changes:
             found |= reached(change)
         return found, {c.target for c in changes}
 
+    names = frozenset(part for place in relations for part in place) | {
+        _fold(word) for table in tables for word in _WORD.findall(_masked(table.source_code))}
     links = set(graph.links)
     members: dict[str, list[IRObject]] = defaultdict(list)
     for obj in objects:
@@ -286,11 +379,11 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> Dep
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
             continue
-        found, written = uses(obj, _masked(obj.source_code))
+        found, written = uses(obj, _masked(obj.source_code, names))
         links |= {Link(obj.object_id, i, "references") for i in found if i != obj.object_id}
         links |= {Link(obj.object_id, i, "writes") for i in written}
         if obj.type is ObjectType.PACKAGE and members[obj.object_id]:
-            code = _package_code(obj, members[obj.object_id])
+            code = _package_code(obj, members[obj.object_id], names)
             found, written = uses(obj, code)
             found |= {i for name in _raw_table_references(code) if (i := placer(obj)(name))}
             for member in members[obj.object_id]:
