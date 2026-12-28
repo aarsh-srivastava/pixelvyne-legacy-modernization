@@ -1,0 +1,403 @@
+"""Run the Oracle case collection through PixelVyne's real analysis and pipeline, and judge each object.
+
+Two levels, both deterministic (no clock, no random order, no Gemini, no Oracle):
+
+* ``observe_analysis``: orchestration.pipeline.analyse (parser, dependency graph, routes, readiness), with
+  the case's schema map in force. No database.
+* ``observe_pipeline``: PipelineEngine.run_migration on a throwaway PostgreSQL database, the way the demo
+  engine runs it: the real converter (rules; Gemini off), the restricted deployer, the repair loop and
+  validation as pv_runner, with Oracle's side of each test written by hand in the case (``test:`` lines),
+  never computed by PostgreSQL. The target's tables and sequences are created by the product's own planner
+  (schema/ddl.plan_schema) from the case's DDL, as tests/test_multi_schema_pipeline.py does; a case with
+  ``target: sample`` runs through demo_engine.run_demo_migration exactly (sample tables, golden tests).
+
+``judge`` compares an observation with the case's expectations and returns verdicts, each with a kind:
+
+    incorrect_pass         passed although the expectation says it must not pass, or passed_needs_review
+                           (converted and deployed) although the product's own rules say it must be stopped
+    wrong_conversion       a hand-written test failed: the converted code behaves differently from Oracle
+                           (the safety net worked; untested, the object would end passed_needs_review)
+    crash                  an exception, an error outcome, or a run the contract validator rejected
+    unnecessary_refusal    refused although a correct conversion is plausible and supported
+    analysis               the analysis differs from the case (objects, routes, dependencies, findings)
+    other                  any other difference (run status, a pass expected but not tested ...)
+"""
+
+from __future__ import annotations
+
+import contextlib
+import uuid
+from collections.abc import Iterator
+from typing import Any
+
+from tests.oracle_cases.catalogue import Case
+
+PASSWORDS = {"pv_deployer": "pv_deployer", "pv_runner": "pv_runner"}   # as tests/target_pg.py
+SEVERITY = ("incorrect_pass", "crash", "wrong_conversion", "unnecessary_refusal", "analysis", "other")
+
+
+def sources_of(case: Case) -> list:
+    from app.contracts import SourceFile
+
+    return [SourceFile.of(name, text) for name, text in case.files.items()]
+
+
+@contextlib.contextmanager
+def schema_map_of(case: Case) -> Iterator[None]:
+    if case.schema_map is None:
+        yield
+        return
+    from app.schema.active import schema_map_in_use
+
+    with schema_map_in_use(case.schema_map):
+        yield
+
+
+def _crash(exc: BaseException) -> str:
+    """The exception's type and frames (app.safe_errors, never its message), paths relative to the repository."""
+    from pathlib import Path
+
+    from app.safe_errors import describe
+
+    root = str(Path(__file__).resolve().parents[3])
+    return describe(exc).replace(root + "/", "").replace(root, "")
+
+
+# --- analysis -------------------------------------------------------------------------------------------
+
+
+def observe_analysis(case: Case) -> dict[str, Any]:
+    """What analyse() makes of the case: per object its type, route, dependencies, readiness and findings."""
+    from app.contracts import MigrationInputError
+    from app.orchestration.pipeline import analyse
+    from app.schema.schema_map import SchemaMapError
+
+    try:
+        with schema_map_of(case):
+            analysis = analyse(sources_of(case))
+    except (MigrationInputError, SchemaMapError) as exc:     # refused with a reason: an outcome, not a crash
+        return {"input": "refused", "reason": str(exc)}
+    except Exception as exc:  # noqa: BLE001 - a crash is an observation
+        return {"crash": _crash(exc)}
+    readiness = {e.object_id: e for e in analysis.readiness.objects}
+    findings: dict[str, list[str]] = {}
+    for finding in analysis.readiness.findings:
+        findings.setdefault(finding.object_id, []).append(finding.code.value)
+    objects = {}
+    for obj in analysis.objects:
+        entry = readiness.get(obj.object_id)
+        objects[obj.object_id] = {
+            "route": analysis.routes[obj.object_id].value,
+            "depends_on": sorted(obj.depends_on),
+            "can_proceed": entry.can_proceed if entry else None,
+            "findings": sorted(set(findings.get(obj.object_id, []))),
+        }
+    return {"input": "accepted", "objects": dict(sorted(objects.items()))}
+
+
+def judge_analysis(case: Case, seen: dict[str, Any]) -> list[tuple[str, str]]:
+    """(kind, text) for every way the analysis differs from the case."""
+    if "crash" in seen:
+        return [("crash", f"analyse() raised {seen['crash']}")]
+    if case.input_refused:
+        return [] if seen["input"] == "refused" else [("incorrect_pass", "the upload was accepted; it must be refused")]
+    if seen["input"] == "refused":
+        return [("unnecessary_refusal", f"the whole upload was refused: {seen['reason']}")]
+    out: list[tuple[str, str]] = []
+    objects = seen["objects"]
+    missing, extra = sorted(set(case.expect) - set(objects)), sorted(set(objects) - set(case.expect))
+    if missing:
+        out.append(("analysis", f"not discovered: {', '.join(missing)}"))
+    if extra:
+        out.append(("analysis", f"discovered but not expected: {', '.join(extra)}"))
+    for object_id, route in case.routes.items():
+        if object_id in objects and objects[object_id]["route"] != route:
+            out.append(("analysis", f"{object_id} route {objects[object_id]['route']}, expected {route}"))
+    for a, b in case.deps:
+        if a in objects and b not in objects[a]["depends_on"]:
+            out.append(("analysis", f"{a} does not depend on {b} (depends on {objects[a]['depends_on']})"))
+    for a, b in case.nodeps:
+        if a in objects and b in objects[a]["depends_on"]:
+            out.append(("analysis", f"{a} depends on {b}, which it does not use"))
+    for object_id, code in case.findings:
+        if object_id in objects and code not in objects[object_id]["findings"]:
+            out.append(("analysis", f"{object_id} has no {code} finding (has {objects[object_id]['findings']})"))
+    for object_id in case.blocked:
+        if object_id in objects and objects[object_id]["can_proceed"]:
+            out.append(("analysis", f"{object_id} can proceed; the readiness report must stop it"))
+    return out
+
+
+# --- pipeline -------------------------------------------------------------------------------------------
+
+
+def _source_answer(test) -> Any:
+    from app.contracts.models import ExecutionError, ExecutionResult, TableDiff
+
+    oracle = test.oracle
+    error = oracle.get("error")
+    return ExecutionResult(
+        engine="oracle", test_id=test.test_id, return_value=oracle.get("return"), out_params=oracle.get("out", {}),
+        rows=oracle.get("rows"), table_diffs=[TableDiff(**d) for d in oracle.get("table_diffs", [])],
+        error=ExecutionError(code=error["code"], message=error.get("message", error["code"])) if error else None)
+
+
+def test_cases_for(case: Case):
+    """The engine's tests_for: the case's hand-written tests only (never the sample's golden tests)."""
+    from app.contracts import TestCase
+
+    by_object: dict[str, list] = {}
+    for t in case.tests:
+        by_object.setdefault(t.object_id, []).append(TestCase(
+            test_id=t.test_id, object_id=t.object_id, description=t.description or "hand-written case test",
+            inputs=t.inputs, fixture_rows=t.fixture_rows, order_by=list(t.order_by), action=t.action,
+            origin="golden"))
+
+    def tests_for(object_id: str, with_edge_cases: bool = False) -> list:
+        return list(by_object.get(object_id, []))
+    return tests_for
+
+
+def hand_answer_stages(case: Case):
+    """recorded_stages with Oracle's answers from the case: the real converter and deployer, PostgreSQL as
+    pv_runner, compared by the product's comparator (as tests/test_multi_schema_pipeline.py does)."""
+    answers = {t.test_id: t for t in case.tests}
+
+    @contextlib.contextmanager
+    def stages(env, objects, options, llm):
+        import psycopg
+
+        from app.contracts import TestStatus, ValidationResult, ValidationStatus
+        from app.migration.postgres_deployer import PostgresDeployer
+        from app.orchestration.oracle_dialect import ORACLE
+        from app.orchestration.stages import ObjectStages, _tables
+        from app.validation.comparator import compare
+        from app.validation.harness import _guarded
+        from app.validation.postgres_runner import run_postgres
+
+        by_id, tables = {o.object_id: o for o in objects}, _tables(objects)
+        with psycopg.connect(env.deployer_url.get_secret_value()) as deployer, \
+                psycopg.connect(env.runner_url.get_secret_value()) as runner:
+            converter = ORACLE.translator(PostgresDeployer(deployer, database=env.database_name), objects, llm)
+
+            def validate(obj, cases, version):
+                outcomes = []
+                for test_case in cases:
+                    target = _guarded("postgres", run_postgres, runner, obj, test_case, tables, by_id)
+                    source = _source_answer(answers[test_case.test_id])
+                    outcomes.append(compare(test_case, source, target, ordered_rows=bool(test_case.order_by)))
+                runner.rollback()
+                failed = sum(o.status is TestStatus.FAILED for o in outcomes)
+                errors = sum(o.status is TestStatus.ERROR for o in outcomes)
+                return ValidationResult(
+                    object_id=obj.object_id, conversion_version=version, tests=outcomes,
+                    passed=len(outcomes) - failed - errors, failed=failed,
+                    status=(ValidationStatus.REQUIRES_REPAIR if failed else
+                            ValidationStatus.NEEDS_HUMAN if errors else ValidationStatus.PASSED))
+
+            yield ObjectStages(converter=converter, validate=validate, oracle_answers="recorded", stand_in=True)
+    return stages
+
+
+@contextlib.contextmanager
+def case_actions_trusted(case: Case) -> Iterator[None]:
+    """The case's own trigger actions added to the trusted set (validation/actions.py) for this run only.
+
+    They are statements committed in this repository (the case files), as the golden tests' actions are; every
+    other check (one plain INSERT / UPDATE / DELETE, pv_runner only, rolled back) still applies unchanged.
+    """
+    from unittest import mock
+
+    from app.validation import actions
+
+    extra = frozenset(actions.check_statement(t.action) for t in case.tests if t.action)
+    if not extra:
+        yield
+        return
+    trusted = actions.trusted_actions() | extra
+    with mock.patch.object(actions, "trusted_actions", lambda: trusted):
+        yield
+
+
+def _admin(admin_url: str, database: str | None = None):
+    import psycopg
+    from psycopg.conninfo import make_conninfo
+
+    info = make_conninfo(admin_url, dbname=database) if database else admin_url
+    return psycopg.connect(info, autocommit=True, connect_timeout=10)
+
+
+def _environment(admin_url: str, database: str):
+    from app.contracts import TargetEnvironment
+    from app.orchestration.demo_engine import with_database
+
+    def url(role: str) -> str:
+        return with_database(admin_url, database, user=role, password=PASSWORDS[role])
+    return TargetEnvironment(oracle_dsn="recorded-answers", oracle_user="legacy", oracle_password="not-used",
+                             deployer_url=url("pv_deployer"), runner_url=url("pv_runner"), database_name=database)
+
+
+def _prepare(admin, case: Case, sources) -> dict[str, Any]:
+    """Create the target from the product's plan of the case's DDL; what the plan refused, and setup errors."""
+    from app.migration.target_roles import ensure_roles
+    from app.orchestration.pipeline import analyse
+    from app.schema.ddl import plan_schema
+
+    objects = analyse(sources).objects
+    tables = [o.object_id for o in objects if o.type.value == "table"]
+    sequences = [o.object_id for o in objects if o.type.value == "sequence"]
+    plan = plan_schema([s.text for s in sources], expected_tables=tables, expected_sequences=sequences)
+    setup_errors = []
+    for schema in plan.target_schemas:
+        if schema != "public":
+            admin.execute(f'CREATE SCHEMA IF NOT EXISTS "{schema}"')
+    for statement in plan.statements:
+        try:
+            admin.execute(statement)
+        except Exception as exc:  # noqa: BLE001 - the planner's statement failing is a finding
+            setup_errors.append(f"{type(exc).__name__} on: {statement[:160]}")
+    admin.autocommit = False
+    ensure_roles(admin, deployer_password=PASSWORDS["pv_deployer"], runner_password=PASSWORDS["pv_runner"])
+    for schema in plan.target_schemas:
+        if schema == "public":
+            continue
+        admin.execute(f'GRANT USAGE ON SCHEMA "{schema}" TO pv_deployer, pv_runner')
+        admin.execute(f'GRANT SELECT, REFERENCES, TRIGGER ON ALL TABLES IN SCHEMA "{schema}" TO pv_deployer')
+        admin.execute(f'GRANT SELECT, INSERT, UPDATE, DELETE ON ALL TABLES IN SCHEMA "{schema}" TO pv_runner')
+        admin.execute(f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{schema}" TO pv_runner')
+    admin.commit()
+    admin.autocommit = True
+    return {"refused": dict(sorted(plan.refused.items())), "setup_errors": setup_errors}
+
+
+def _summary(run) -> dict[str, Any]:
+    objects = {}
+    for outcome in run.objects:
+        repair = outcome.repair
+        tested = (repair.final_validation or repair.last_validation) if repair else None
+        failed, unjudged, target_errors = [], [], []
+        if tested is not None:
+            failed = sorted(t.test_id for t in tested.tests if t.status.value == "failed")
+            unjudged = sorted(t.test_id for t in tested.tests if t.status.value == "error")
+            target_errors = sorted({t.target.error.message[:200] for t in tested.tests if t.status.value == "error"
+                                    and t.target is not None and t.target.error is not None})
+        deployed = bool(repair and any(a.compiled_ok for a in repair.attempts))
+        objects[outcome.object_id] = {
+            "status": outcome.status.value, "route": outcome.route.value,
+            "reason": " ".join(outcome.reason.split())[:400], "deployed": deployed,
+            "tests": len(tested.tests) if tested else 0, "failed_tests": failed, "unjudged_tests": unjudged,
+            "target_errors": target_errors,
+            "category": outcome.category.value if outcome.category else None,
+        }
+    return {"status": run.status.value, "problems": [p[:300] for p in run.problems],
+            "objects": dict(sorted(objects.items()))}
+
+
+def observe_pipeline(case: Case, admin_url: str, *, hand_tests: bool = True) -> dict[str, Any]:
+    """The run of the case on a throwaway database on ``admin_url``'s server (dropped afterwards).
+
+    ``hand_tests=False`` runs it as an ordinary upload is run: no object has a test, so nothing can pass and
+    every converted object ends passed_needs_review. It shows what a customer would see for the same code."""
+    if not hand_tests:
+        import dataclasses
+
+        case = dataclasses.replace(case, tests=[])
+    from app.contracts import MigrationInputError, MigrationOptions
+    from app.migration.prepared_target import PreparedTargetSchema
+    from app.orchestration.pipeline import PipelineEngine
+
+    sources = sources_of(case)
+    if case.input_refused:
+        return {"skipped": "the upload is refused before any database is touched"}
+    if case.target == "sample":
+        from app.orchestration.demo_engine import run_demo_migration
+
+        try:
+            with schema_map_of(case):
+                run = run_demo_migration(sources, admin_url=admin_url, pv_env="development", run_id=f"oc-{case.id}")
+        except MigrationInputError as exc:
+            return {"input": "refused", "reason": str(exc)}
+        except Exception as exc:  # noqa: BLE001
+            return {"crash": _crash(exc)}
+        return {"target": "sample", **_summary(run)}
+
+    name = f"pv_oc_{uuid.uuid4().hex[:10]}"
+    server = _admin(admin_url)
+    try:
+        server.execute(f'CREATE DATABASE "{name}"')
+        try:
+            with schema_map_of(case):
+                try:
+                    with _admin(admin_url, name) as admin:
+                        prepared = _prepare(admin, case, sources)
+                except MigrationInputError as exc:
+                    return {"input": "refused", "reason": str(exc)}
+                except Exception as exc:  # noqa: BLE001 - analysis or planning crashed: an observation
+                    return {"crash": _crash(exc)}
+                engine = PipelineEngine(hand_answer_stages(case), oracle_answers="recorded",
+                                        label="oracle case collection (rules; Gemini off; hand-written answers)",
+                                        tests_for=test_cases_for(case), redis_check=lambda url: None,
+                                        gemini_configured=lambda: False)
+                try:
+                    with case_actions_trusted(case):
+                        run = engine.run_migration(sources, MigrationOptions(gemini=False), _environment(admin_url, name),
+                                                   schema=PreparedTargetSchema(), run_id=f"oc-{case.id}")
+                except MigrationInputError as exc:
+                    return {"input": "refused", "reason": str(exc)}
+                except Exception as exc:  # noqa: BLE001
+                    return {"crash": _crash(exc), "target": "planned", **prepared}
+            return {"target": "planned", **prepared, **_summary(run)}
+        finally:
+            server.execute("SELECT pg_terminate_backend(pid) FROM pg_stat_activity "
+                           "WHERE datname = %s AND pid <> pg_backend_pid()", (name,))
+            server.execute(f'DROP DATABASE IF EXISTS "{name}"')
+    finally:
+        server.close()
+
+
+_STOPPED = ("needs_human", "not_converted")
+
+
+def judge_pipeline(case: Case, seen: dict[str, Any]) -> list[tuple[str, str]]:
+    """(kind, text) for every way the run differs from the case."""
+    if "skipped" in seen:
+        return []
+    if "crash" in seen:
+        return [("crash", f"run_migration raised {seen['crash']}")]
+    if seen.get("input") == "refused":
+        return [("unnecessary_refusal", f"the whole upload was refused: {seen['reason']}")]
+    out: list[tuple[str, str]] = []
+    for error in seen.get("setup_errors", []):
+        out.append(("crash", f"a statement of the product's plan failed on PostgreSQL: {error}"))
+    if seen["status"] != case.run:
+        out.append(("other", f"run {seen['status']}, expected {case.run}: {'; '.join(seen['problems'])[:300]}"))
+    for object_id, cls in case.expect.items():
+        got = seen["objects"].get(object_id)
+        if got is None:
+            continue          # reported by the analysis verdicts
+        status = got["status"]
+        where = f"{object_id}: {status} ({got['reason'][:160]})"
+        if status == "error":
+            out.append(("crash", where))
+        elif status == "passed" and cls in ("not_pass", "stop"):
+            out.append(("incorrect_pass", f"{where}; expected {cls}"))
+        elif status == "passed_needs_review" and cls == "stop":
+            out.append(("incorrect_pass", f"{where}; converted and deployed, expected stop"))
+        elif got["failed_tests"] and cls in ("pass", "convert"):
+            out.append(("wrong_conversion", f"{where}; failing hand tests {got['failed_tests']}"))
+        elif got["unjudged_tests"] and got["target_errors"] and cls in ("pass", "convert"):
+            out.append(("wrong_conversion", f"{where}; the converted code fails on PostgreSQL in tests "
+                        f"{got['unjudged_tests']} ({'; '.join(got['target_errors'])}), which the product reports as a "
+                        "harness problem"))
+        elif got["unjudged_tests"] and cls in ("pass", "convert"):
+            out.append(("other", f"{where}; tests the harness could not judge {got['unjudged_tests']}"))
+        elif status in _STOPPED and cls in ("pass", "convert") and case.run == "completed":
+            out.append(("unnecessary_refusal", f"{where}; expected {cls}"))
+        elif cls == "pass" and status != "passed":
+            out.append(("other", f"{where}; expected pass"))
+    return out
+
+
+def worst(verdicts: list[tuple[str, str]]) -> str | None:
+    kinds = {k for k, _ in verdicts}
+    return next((k for k in SEVERITY if k in kinds), None)
