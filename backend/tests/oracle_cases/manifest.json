@@ -1,0 +1,3381 @@
+{
+ "format": 1,
+ "categories": {
+  "packages": {
+   "description": "Packages: spec and body, overloads, package state, constants",
+   "cases": 29
+  },
+  "cursors": {
+   "description": "Explicit, implicit and REF cursors, cursor FOR loops, cursor attributes",
+   "cases": 26
+  },
+  "exceptions": {
+   "description": "Named exceptions, PRAGMA EXCEPTION_INIT, RAISE_APPLICATION_ERROR, WHEN OTHERS",
+   "cases": 26
+  },
+  "triggers": {
+   "description": "Row and statement triggers, BEFORE / AFTER, :NEW / :OLD, WHEN, compound triggers",
+   "cases": 28
+  },
+  "dynamic_sql": {
+   "description": "EXECUTE IMMEDIATE, OPEN FOR a string, DBMS_SQL",
+   "cases": 18
+  },
+  "collections": {
+   "description": "Associative arrays, nested tables, VARRAYs, BULK COLLECT, FORALL",
+   "cases": 22
+  },
+  "hierarchical": {
+   "description": "CONNECT BY, PRIOR, LEVEL, SYS_CONNECT_BY_PATH, START WITH",
+   "cases": 18
+  },
+  "dates_numbers": {
+   "description": "DATE arithmetic, TRUNC / ROUND, ADD_MONTHS, MONTHS_BETWEEN, NUMBER precision, implicit conversion, NVL / DECODE, '' as NULL",
+   "cases": 70
+  },
+  "quoted_names": {
+   "description": "Quoted mixed-case names and reserved words",
+   "cases": 22
+  },
+  "schemas": {
+   "description": "Several schemas: qualified references and schema maps",
+   "cases": 22
+  },
+  "ddl": {
+   "description": "Tables and sequences: types, defaults, keys, CHECK constraints",
+   "cases": 32
+  },
+  "views": {
+   "description": "Views: joins, outer joins, set operators, analytic functions",
+   "cases": 20
+  },
+  "routines": {
+   "description": "Plain functions and procedures: parameters, SELECT INTO, DML, control flow",
+   "cases": 36
+  }
+ },
+ "total": 369,
+ "cases": [
+  {
+   "id": "co-001",
+   "category": "collections",
+   "file": "cases/collections/co-001.sql",
+   "title": "Associative array indexed by PLS_INTEGER",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-002",
+   "category": "collections",
+   "file": "cases/collections/co-002.sql",
+   "title": "Associative array indexed by VARCHAR2",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-003",
+   "category": "collections",
+   "file": "cases/collections/co-003.sql",
+   "title": "Nested table with EXTEND",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-004",
+   "category": "collections",
+   "file": "cases/collections/co-004.sql",
+   "title": "VARRAY with a size limit",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-005",
+   "category": "collections",
+   "file": "cases/collections/co-005.sql",
+   "title": "BULK COLLECT INTO a collection",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-006",
+   "category": "collections",
+   "file": "cases/collections/co-006.sql",
+   "title": "FORALL insert",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-007",
+   "category": "collections",
+   "file": "cases/collections/co-007.sql",
+   "title": "FORALL with SAVE EXCEPTIONS and SQL%BULK_EXCEPTIONS",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-008",
+   "category": "collections",
+   "file": "cases/collections/co-008.sql",
+   "title": "BULK COLLECT with LIMIT in a loop",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-009",
+   "category": "collections",
+   "file": "cases/collections/co-009.sql",
+   "title": "Collection of records",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-010",
+   "category": "collections",
+   "file": "cases/collections/co-010.sql",
+   "title": "Sparse associative array walked with FIRST / NEXT",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-011",
+   "category": "collections",
+   "file": "cases/collections/co-011.sql",
+   "title": "DELETE of an element and EXISTS",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-012",
+   "category": "collections",
+   "file": "cases/collections/co-012.sql",
+   "title": "Schema-level nested table type used in TABLE()",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "co-013",
+   "category": "collections",
+   "file": "cases/collections/co-013.sql",
+   "title": "Collection passed as a parameter between members",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-014",
+   "category": "collections",
+   "file": "cases/collections/co-014.sql",
+   "title": "MULTISET UNION of nested tables",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-015",
+   "category": "collections",
+   "file": "cases/collections/co-015.sql",
+   "title": "TRIM on a VARRAY",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-016",
+   "category": "collections",
+   "file": "cases/collections/co-016.sql",
+   "title": "Reading an element that does not exist",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-017",
+   "category": "collections",
+   "file": "cases/collections/co-017.sql",
+   "title": "The words TABLE OF only in a comment",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "co-018",
+   "category": "collections",
+   "file": "cases/collections/co-018.sql",
+   "title": "BULK COLLECT into a record collection with %ROWTYPE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-019",
+   "category": "collections",
+   "file": "cases/collections/co-019.sql",
+   "title": "FORALL UPDATE with SQL%BULK_ROWCOUNT",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-020",
+   "category": "collections",
+   "file": "cases/collections/co-020.sql",
+   "title": "Associative array of VARCHAR2 used as a lookup",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-021",
+   "category": "collections",
+   "file": "cases/collections/co-021.sql",
+   "title": "Collection constructor in a SQL IN list via MEMBER OF",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "co-022",
+   "category": "collections",
+   "file": "cases/collections/co-022.sql",
+   "title": "A column called table_of is not a collection",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-001",
+   "category": "cursors",
+   "file": "cases/cursors/cu-001.sql",
+   "title": "Cursor FOR loop over an inline SELECT",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "cu-002",
+   "category": "cursors",
+   "file": "cases/cursors/cu-002.sql",
+   "title": "Cursor FOR loop with ORDER BY builds an ordered list",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "cu-003",
+   "category": "cursors",
+   "file": "cases/cursors/cu-003.sql",
+   "title": "Explicit cursor with OPEN, FETCH, %NOTFOUND, CLOSE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-004",
+   "category": "cursors",
+   "file": "cases/cursors/cu-004.sql",
+   "title": "Parameterised explicit cursor",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-005",
+   "category": "cursors",
+   "file": "cases/cursors/cu-005.sql",
+   "title": "Cursor FOR loop over a declared cursor",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-006",
+   "category": "cursors",
+   "file": "cases/cursors/cu-006.sql",
+   "title": "SYS_REFCURSOR returned through an OUT parameter",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-007",
+   "category": "cursors",
+   "file": "cases/cursors/cu-007.sql",
+   "title": "Function returning SYS_REFCURSOR",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-008",
+   "category": "cursors",
+   "file": "cases/cursors/cu-008.sql",
+   "title": "REF CURSOR type declared in a package spec",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-009",
+   "category": "cursors",
+   "file": "cases/cursors/cu-009.sql",
+   "title": "SQL%NOTFOUND after an UPDATE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-010",
+   "category": "cursors",
+   "file": "cases/cursors/cu-010.sql",
+   "title": "Cursor FOR loop over a join",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-011",
+   "category": "cursors",
+   "file": "cases/cursors/cu-011.sql",
+   "title": "Nested cursor FOR loops",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-012",
+   "category": "cursors",
+   "file": "cases/cursors/cu-012.sql",
+   "title": "EXIT from a cursor FOR loop after the first match",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-013",
+   "category": "cursors",
+   "file": "cases/cursors/cu-013.sql",
+   "title": "UPDATE ... WHERE CURRENT OF",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-014",
+   "category": "cursors",
+   "file": "cases/cursors/cu-014.sql",
+   "title": "Inline cursor loop with an UPDATE by key",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-015",
+   "category": "cursors",
+   "file": "cases/cursors/cu-015.sql",
+   "title": "ROWNUM top-N over an ordered subquery in a cursor loop",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-016",
+   "category": "cursors",
+   "file": "cases/cursors/cu-016.sql",
+   "title": "ROWNUM = 1 without ORDER BY",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-017",
+   "category": "cursors",
+   "file": "cases/cursors/cu-017.sql",
+   "title": "ROWNUM <= n with ORDER BY at the same level",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-018",
+   "category": "cursors",
+   "file": "cases/cursors/cu-018.sql",
+   "title": "FETCH BULK COLLECT from a cursor variable",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-019",
+   "category": "cursors",
+   "file": "cases/cursors/cu-019.sql",
+   "title": "Cursor FOR loop with GROUP BY and HAVING",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-020",
+   "category": "cursors",
+   "file": "cases/cursors/cu-020.sql",
+   "title": "Cursor FOR loop over a view",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-021",
+   "category": "cursors",
+   "file": "cases/cursors/cu-021.sql",
+   "title": "Cursor expression CURSOR(SELECT ...)",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-022",
+   "category": "cursors",
+   "file": "cases/cursors/cu-022.sql",
+   "title": "Record fields compared with NULL in a cursor loop",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-023",
+   "category": "cursors",
+   "file": "cases/cursors/cu-023.sql",
+   "title": "Cursor FOR loop with a correlated subquery",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-024",
+   "category": "cursors",
+   "file": "cases/cursors/cu-024.sql",
+   "title": "%ISOPEN on an explicit cursor",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "cu-025",
+   "category": "cursors",
+   "file": "cases/cursors/cu-025.sql",
+   "title": "Cursor FOR loop using DISTINCT",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "cu-026",
+   "category": "cursors",
+   "file": "cases/cursors/cu-026.sql",
+   "title": "OPEN FOR a static query into a local cursor variable",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-001",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-001.sql",
+   "title": "LAST_DAY keeps the time of day",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-002",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-002.sql",
+   "title": "ADD_MONTHS from 31 January lands on the last day of February",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-003",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-003.sql",
+   "title": "ADD_MONTHS from a month's last day keeps month-end",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-004",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-004.sql",
+   "title": "ADD_MONTHS with a negative count",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-005",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-005.sql",
+   "title": "ADD_MONTHS keeps the time of day",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-006",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-006.sql",
+   "title": "DATE plus a whole number of days",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-007",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-007.sql",
+   "title": "DATE plus a fraction of a day (1/24 is one hour)",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-008",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-008.sql",
+   "title": "DATE minus DATE is a number of days, with fractions",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-009",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-009.sql",
+   "title": "TRUNC(date) drops the time",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-010",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-010.sql",
+   "title": "TRUNC(date, 'MM') is the first of the month",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-011",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-011.sql",
+   "title": "TRUNC(date, 'YYYY') is 1 January",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-012",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-012.sql",
+   "title": "TRUNC(date, 'Q') is the first day of the quarter",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-013",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-013.sql",
+   "title": "TRUNC(date, 'IW') is the Monday of the ISO week",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-014",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-014.sql",
+   "title": "TRUNC(date, 'DAY') depends on NLS_TERRITORY",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dn-015",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-015.sql",
+   "title": "ROUND(date) rounds to the nearest day, noon rounds up",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-016",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-016.sql",
+   "title": "ROUND(date, 'MM') rounds up from the 16th",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-017",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-017.sql",
+   "title": "ROUND(date, 'YYYY') rounds up from 1 July",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-018",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-018.sql",
+   "title": "MONTHS_BETWEEN of two month-ends is a whole number",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-019",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-019.sql",
+   "title": "MONTHS_BETWEEN with a fraction, rounded",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-020",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-020.sql",
+   "title": "NUMBER(5,2) variable rounds on assignment",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-021",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-021.sql",
+   "title": "NUMBER(3) overflow raises a value error",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-022",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-022.sql",
+   "title": "PLS_INTEGER assignment rounds a NUMBER quotient",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-023",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-023.sql",
+   "title": "INTEGER parameters divide as NUMBER",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-024",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-024.sql",
+   "title": "ROUND of numbers rounds half away from zero",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-025",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-025.sql",
+   "title": "ROUND to tens and hundreds (negative places)",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-026",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-026.sql",
+   "title": "TRUNC of numbers, positive and negative places",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-027",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-027.sql",
+   "title": "NVL on an empty string argument",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-028",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-028.sql",
+   "title": "An empty string literal assigned to a variable is NULL",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-029",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-029.sql",
+   "title": "Comparing with '' is never true",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-030",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-030.sql",
+   "title": "Concatenation ignores NULL",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-031",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-031.sql",
+   "title": "Concatenating only NULLs gives NULL",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-032",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-032.sql",
+   "title": "DECODE matches NULL with NULL",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-033",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-033.sql",
+   "title": "DECODE without a default returns NULL",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-034",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-034.sql",
+   "title": "DECODE on an empty string code",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-035",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-035.sql",
+   "title": "NVL with a string default for a number",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-036",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-036.sql",
+   "title": "Implicit VARCHAR2 to NUMBER on assignment",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-037",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-037.sql",
+   "title": "Implicit NUMBER to text drops trailing zeros and the leading zero",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "dn-038",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-038.sql",
+   "title": "NUMBER without precision: 1/3 * 3",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dn-039",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-039.sql",
+   "title": "GREATEST with a NULL argument",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-040",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-040.sql",
+   "title": "LEAST with a NULL argument",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-041",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-041.sql",
+   "title": "NVL2 has no rule",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-042",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-042.sql",
+   "title": "NEXT_DAY depends on the session language",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-043",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-043.sql",
+   "title": "MOD is not on the allow-list",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-044",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-044.sql",
+   "title": "LENGTH of an empty string is NULL",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-045",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-045.sql",
+   "title": "TO_DATE with an explicit format",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-046",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-046.sql",
+   "title": "TO_CHAR of a date with a format",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-047",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-047.sql",
+   "title": "A string assigned to a DATE depends on NLS_DATE_FORMAT",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dn-048",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-048.sql",
+   "title": "Comparing a DATE column with a string literal",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dn-049",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-049.sql",
+   "title": "NUMBER with a negative scale rounds to hundreds",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-050",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-050.sql",
+   "title": "DATE BETWEEN excludes later times on the last day",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-051",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-051.sql",
+   "title": "TRUNC of an average salary",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-052",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-052.sql",
+   "title": "SUM over no rows is NULL; NVL makes it 0",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-053",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-053.sql",
+   "title": "AVG of whole numbers is a decimal",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-054",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-054.sql",
+   "title": "Division by zero raises ZERO_DIVIDE",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-055",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-055.sql",
+   "title": "An empty string into a NOT NULL column fails",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-056",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-056.sql",
+   "title": "Implicit TO_NUMBER of a VARCHAR2 column compared with a number",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-057",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-057.sql",
+   "title": "NOT IN with a NULL in the list returns no rows",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-058",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-058.sql",
+   "title": "COUNT on no rows is 0, not NO_DATA_FOUND",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-059",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-059.sql",
+   "title": "DATE plus an INTERVAL literal",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-060",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-060.sql",
+   "title": "EXTRACT of the year",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-061",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-061.sql",
+   "title": "SYSDATE minus a hire date, in whole days",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-062",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-062.sql",
+   "title": "CHAR column compared with a VARCHAR2 parameter",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-063",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-063.sql",
+   "title": "SUBSTR with a negative start",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-064",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-064.sql",
+   "title": "TO_NUMBER of a string",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-065",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-065.sql",
+   "title": "INSTR is an Oracle-only function",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dn-066",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-066.sql",
+   "title": "Nested NVL and DECODE in a SELECT",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-067",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-067.sql",
+   "title": "LAST_DAY of December and of a leap February",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "dn-068",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-068.sql",
+   "title": "Days to month end, from LAST_DAY minus the date",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-069",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-069.sql",
+   "title": "TRUNC(date) compared to a day in a loop counter",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dn-070",
+   "category": "dates_numbers",
+   "file": "cases/dates_numbers/dn-070.sql",
+   "title": "Rounding money with ROUND(x, 2) on a product of decimals",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dd-001",
+   "category": "ddl",
+   "file": "cases/ddl/dd-001.sql",
+   "title": "Plain table with NUMBER, VARCHAR2 and DATE",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-002",
+   "category": "ddl",
+   "file": "cases/ddl/dd-002.sql",
+   "title": "CHECK constraint",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-003",
+   "category": "ddl",
+   "file": "cases/ddl/dd-003.sql",
+   "title": "Named table-level CHECK constraint",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-004",
+   "category": "ddl",
+   "file": "cases/ddl/dd-004.sql",
+   "title": "Literal DEFAULT values",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-005",
+   "category": "ddl",
+   "file": "cases/ddl/dd-005.sql",
+   "title": "DEFAULT SYSDATE",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-006",
+   "category": "ddl",
+   "file": "cases/ddl/dd-006.sql",
+   "title": "Virtual column",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-007",
+   "category": "ddl",
+   "file": "cases/ddl/dd-007.sql",
+   "title": "Identity column",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-008",
+   "category": "ddl",
+   "file": "cases/ddl/dd-008.sql",
+   "title": "CLOB and BLOB columns",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-009",
+   "category": "ddl",
+   "file": "cases/ddl/dd-009.sql",
+   "title": "LONG column",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-010",
+   "category": "ddl",
+   "file": "cases/ddl/dd-010.sql",
+   "title": "RAW column",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dd-011",
+   "category": "ddl",
+   "file": "cases/ddl/dd-011.sql",
+   "title": "VARCHAR2 with CHAR length semantics",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-012",
+   "category": "ddl",
+   "file": "cases/ddl/dd-012.sql",
+   "title": "CHAR column",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-013",
+   "category": "ddl",
+   "file": "cases/ddl/dd-013.sql",
+   "title": "NUMBER without precision",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-014",
+   "category": "ddl",
+   "file": "cases/ddl/dd-014.sql",
+   "title": "TIMESTAMP and TIMESTAMP WITH TIME ZONE",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dd-015",
+   "category": "ddl",
+   "file": "cases/ddl/dd-015.sql",
+   "title": "BINARY_DOUBLE and FLOAT columns",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dd-016",
+   "category": "ddl",
+   "file": "cases/ddl/dd-016.sql",
+   "title": "Named table-level primary key",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-017",
+   "category": "ddl",
+   "file": "cases/ddl/dd-017.sql",
+   "title": "Column-level UNIQUE",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-018",
+   "category": "ddl",
+   "file": "cases/ddl/dd-018.sql",
+   "title": "Global temporary table",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "dd-019",
+   "category": "ddl",
+   "file": "cases/ddl/dd-019.sql",
+   "title": "Index-organized table",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-020",
+   "category": "ddl",
+   "file": "cases/ddl/dd-020.sql",
+   "title": "Range-partitioned table",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-021",
+   "category": "ddl",
+   "file": "cases/ddl/dd-021.sql",
+   "title": "Sequence with START WITH, INCREMENT BY and CYCLE",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-022",
+   "category": "ddl",
+   "file": "cases/ddl/dd-022.sql",
+   "title": "Sequence with Oracle's defaults",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-023",
+   "category": "ddl",
+   "file": "cases/ddl/dd-023.sql",
+   "title": "Descending sequence",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-024",
+   "category": "ddl",
+   "file": "cases/ddl/dd-024.sql",
+   "title": "Sequence with ORDER and CACHE",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-025",
+   "category": "ddl",
+   "file": "cases/ddl/dd-025.sql",
+   "title": "Table with COMMENT ON statements",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-026",
+   "category": "ddl",
+   "file": "cases/ddl/dd-026.sql",
+   "title": "Table with a separate CREATE INDEX",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-027",
+   "category": "ddl",
+   "file": "cases/ddl/dd-027.sql",
+   "title": "Unique index created separately",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-028",
+   "category": "ddl",
+   "file": "cases/ddl/dd-028.sql",
+   "title": "NOT NULL with a named constraint",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-029",
+   "category": "ddl",
+   "file": "cases/ddl/dd-029.sql",
+   "title": "XMLTYPE column",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-030",
+   "category": "ddl",
+   "file": "cases/ddl/dd-030.sql",
+   "title": "NUMBER(1) used as a boolean",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-031",
+   "category": "ddl",
+   "file": "cases/ddl/dd-031.sql",
+   "title": "Table created with CREATE TABLE AS SELECT",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dd-032",
+   "category": "ddl",
+   "file": "cases/ddl/dd-032.sql",
+   "title": "INTERVAL DAY TO SECOND column",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-001",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-001.sql",
+   "title": "EXECUTE IMMEDIATE of a fixed DDL string",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-002",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-002.sql",
+   "title": "EXECUTE IMMEDIATE with USING binds",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-003",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-003.sql",
+   "title": "EXECUTE IMMEDIATE ... INTO",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-004",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-004.sql",
+   "title": "Table name built by concatenation",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-005",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-005.sql",
+   "title": "OPEN FOR a query string",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-006",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-006.sql",
+   "title": "DBMS_SQL parse and execute",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-007",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-007.sql",
+   "title": "EXECUTE IMMEDIATE in a trigger",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-008",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-008.sql",
+   "title": "EXECUTE IMMEDIATE of an anonymous block",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-009",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-009.sql",
+   "title": "The words EXECUTE IMMEDIATE only in a comment",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-010",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-010.sql",
+   "title": "The words EXECUTE IMMEDIATE only in a string literal",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "dy-011",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-011.sql",
+   "title": "Dynamic SQL naming a quoted table",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-012",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-012.sql",
+   "title": "EXECUTE IMMEDIATE with RETURNING INTO",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-013",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-013.sql",
+   "title": "EXECUTE IMMEDIATE of ALTER SESSION",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-014",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-014.sql",
+   "title": "Lower-case execute immediate",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-015",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-015.sql",
+   "title": "EXECUTE IMMEDIATE split over lines",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-016",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-016.sql",
+   "title": "DBMS_SQL with bind variables in a package",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-017",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-017.sql",
+   "title": "A caller of a dynamic-SQL procedure",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "dy-018",
+   "category": "dynamic_sql",
+   "file": "cases/dynamic_sql/dy-018.sql",
+   "title": "Dynamic SQL with a quoted identifier spelled in the string",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "ex-001",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-001.sql",
+   "title": "WHEN NO_DATA_FOUND returns a marker",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-002",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-002.sql",
+   "title": "WHEN TOO_MANY_ROWS",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-003",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-003.sql",
+   "title": "WHEN ZERO_DIVIDE",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-004",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-004.sql",
+   "title": "WHEN OTHERS swallows every error",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-005",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-005.sql",
+   "title": "User-defined exception raised and handled",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-006",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-006.sql",
+   "title": "User-defined exception that escapes",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "ex-007",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-007.sql",
+   "title": "PRAGMA EXCEPTION_INIT for a unique violation",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "ex-008",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-008.sql",
+   "title": "RAISE_APPLICATION_ERROR with a message",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "ex-009",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-009.sql",
+   "title": "Re-raise from a handler",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-010",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-010.sql",
+   "title": "SQLCODE inside WHEN OTHERS",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-011",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-011.sql",
+   "title": "SQLERRM text returned",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-012",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-012.sql",
+   "title": "An error in the declarations is not handled by the same block",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-013",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-013.sql",
+   "title": "Handler inside a loop lets the loop continue",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-014",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-014.sql",
+   "title": "WHEN NO_DATA_FOUND OR TOO_MANY_ROWS",
+   "objects": 2,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "ex-015",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-015.sql",
+   "title": "DUP_VAL_ON_INDEX caught in a procedure",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-016",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-016.sql",
+   "title": "VALUE_ERROR for a string that is too long",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-017",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-017.sql",
+   "title": "A non-numeric string assigned to NUMBER raises VALUE_ERROR in PL/SQL",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-018",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-018.sql",
+   "title": "RAISE of a predefined exception",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "ex-019",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-019.sql",
+   "title": "A specific handler wins over WHEN OTHERS",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-020",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-020.sql",
+   "title": "An error raised inside a handler escapes",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-021",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-021.sql",
+   "title": "WHEN OTHERS THEN NULL around an UPDATE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "ex-022",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-022.sql",
+   "title": "Exception declared in a package spec",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "ex-023",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-023.sql",
+   "title": "RAISE_APPLICATION_ERROR caught through EXCEPTION_INIT",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "ex-024",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-024.sql",
+   "title": "Exception handler with a nested block re-raising a different exception",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-025",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-025.sql",
+   "title": "Unhandled NO_DATA_FOUND in a procedure leaves earlier changes to the caller",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "ex-026",
+   "category": "exceptions",
+   "file": "cases/exceptions/ex-026.sql",
+   "title": "Named exception for an INVALID_NUMBER in SQL",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "hi-001",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-001.sql",
+   "title": "CONNECT BY PRIOR with START WITH in a view",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-002",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-002.sql",
+   "title": "SYS_CONNECT_BY_PATH in a view",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-003",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-003.sql",
+   "title": "LEVEL in a function counting depth",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-004",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-004.sql",
+   "title": "CONNECT BY NOCYCLE with CONNECT_BY_ISCYCLE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-005",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-005.sql",
+   "title": "CONNECT_BY_ROOT",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-006",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-006.sql",
+   "title": "ORDER SIBLINGS BY",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-007",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-007.sql",
+   "title": "CONNECT BY LEVEL row generator",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-008",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-008.sql",
+   "title": "CONNECT BY with a WHERE filter applied after the walk",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-009",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-009.sql",
+   "title": "PRIOR on the other side (walking up)",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-010",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-010.sql",
+   "title": "CONNECT BY in a cursor FOR loop",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-011",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-011.sql",
+   "title": "Recursive WITH (ANSI) instead of CONNECT BY",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "hi-012",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-012.sql",
+   "title": "A column called prior_level is not PRIOR or LEVEL",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "hi-013",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-013.sql",
+   "title": "The words CONNECT BY in a message string",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "hi-014",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-014.sql",
+   "title": "CONNECT BY with two conditions",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-015",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-015.sql",
+   "title": "CONNECT_BY_ISLEAF",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-016",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-016.sql",
+   "title": "View over a hierarchical view",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-017",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-017.sql",
+   "title": "Recursive WITH with a cycle clause",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "hi-018",
+   "category": "hierarchical",
+   "file": "cases/hierarchical/hi-018.sql",
+   "title": "Lower-case connect by prior",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-001",
+   "category": "packages",
+   "file": "cases/packages/pk-001.sql",
+   "title": "Package with a private constant in the body",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-002",
+   "category": "packages",
+   "file": "cases/packages/pk-002.sql",
+   "title": "Public CONSTANT in the package spec",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-003",
+   "category": "packages",
+   "file": "cases/packages/pk-003.sql",
+   "title": "Package body variable changed by a member",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-004",
+   "category": "packages",
+   "file": "cases/packages/pk-004.sql",
+   "title": "Public variable in the spec read by a member",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-005",
+   "category": "packages",
+   "file": "cases/packages/pk-005.sql",
+   "title": "Overloaded package functions",
+   "objects": 4,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "pk-006",
+   "category": "packages",
+   "file": "cases/packages/pk-006.sql",
+   "title": "Member calls another member without qualification",
+   "objects": 3,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "pk-007",
+   "category": "packages",
+   "file": "cases/packages/pk-007.sql",
+   "title": "Standalone function calls a package member",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-008",
+   "category": "packages",
+   "file": "cases/packages/pk-008.sql",
+   "title": "Package initialisation section sets state",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-009",
+   "category": "packages",
+   "file": "cases/packages/pk-009.sql",
+   "title": "Private helper in the body, not in the spec",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-010",
+   "category": "packages",
+   "file": "cases/packages/pk-010.sql",
+   "title": "Cursor declared in a package spec",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-011",
+   "category": "packages",
+   "file": "cases/packages/pk-011.sql",
+   "title": "Record type declared in the spec",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-012",
+   "category": "packages",
+   "file": "cases/packages/pk-012.sql",
+   "title": "A constant of one package used by another",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-013",
+   "category": "packages",
+   "file": "cases/packages/pk-013.sql",
+   "title": "Package spec without a body, and a caller",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "pk-014",
+   "category": "packages",
+   "file": "cases/packages/pk-014.sql",
+   "title": "Package procedure with an OUT parameter",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-015",
+   "category": "packages",
+   "file": "cases/packages/pk-015.sql",
+   "title": "Member and standalone function with the same name",
+   "objects": 4,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "pk-016",
+   "category": "packages",
+   "file": "cases/packages/pk-016.sql",
+   "title": "Package member using a sequence",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-017",
+   "category": "packages",
+   "file": "cases/packages/pk-017.sql",
+   "title": "Package variable initialised by a function call",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-018",
+   "category": "packages",
+   "file": "cases/packages/pk-018.sql",
+   "title": "Package member reading a table with a body constant in WHERE",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-019",
+   "category": "packages",
+   "file": "cases/packages/pk-019.sql",
+   "title": "AUTHID CURRENT_USER package in a single schema",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-020",
+   "category": "packages",
+   "file": "cases/packages/pk-020.sql",
+   "title": "PRAGMA SERIALLY_REUSABLE package",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-021",
+   "category": "packages",
+   "file": "cases/packages/pk-021.sql",
+   "title": "Local function inside a package member",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-022",
+   "category": "packages",
+   "file": "cases/packages/pk-022.sql",
+   "title": "Local procedure inside a standalone procedure",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-023",
+   "category": "packages",
+   "file": "cases/packages/pk-023.sql",
+   "title": "Two packages calling each other",
+   "objects": 4,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-024",
+   "category": "packages",
+   "file": "cases/packages/pk-024.sql",
+   "title": "Package member with a DEFAULT parameter",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-025",
+   "category": "packages",
+   "file": "cases/packages/pk-025.sql",
+   "title": "Caller relies on a DEFAULT parameter value",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "pk-026",
+   "category": "packages",
+   "file": "cases/packages/pk-026.sql",
+   "title": "Body member that is not declared in the spec is called from outside",
+   "objects": 4,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-027",
+   "category": "packages",
+   "file": "cases/packages/pk-027.sql",
+   "title": "Package constant of DATE type built with a literal",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "pk-028",
+   "category": "packages",
+   "file": "cases/packages/pk-028.sql",
+   "title": "Variable assigned through an OUT argument",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "pk-029",
+   "category": "packages",
+   "file": "cases/packages/pk-029.sql",
+   "title": "Variable assigned through an OUT argument, with a test",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "qn-001",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-001.sql",
+   "title": "Mixed-case quoted table and a function that reads it",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-002",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-002.sql",
+   "title": "Quoted upper-case name equals the unquoted name",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "qn-003",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-003.sql",
+   "title": "Quoted lower-case table is not the same as the unquoted one",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "qn-004",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-004.sql",
+   "title": "Two tables EMP and \"Emp\" in one upload",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "qn-005",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-005.sql",
+   "title": "Mixed-case quoted function name",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-006",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-006.sql",
+   "title": "Caller of a quoted mixed-case function",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-007",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-007.sql",
+   "title": "Quoted mixed-case column in an unquoted table",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "qn-008",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-008.sql",
+   "title": "Columns \"Name\" and NAME in one table",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-009",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-009.sql",
+   "title": "A column named with an Oracle reserved word, quoted",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-010",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-010.sql",
+   "title": "A column named like a PostgreSQL-only reserved word",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-011",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-011.sql",
+   "title": "A column named user (reserved in both)",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-012",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-012.sql",
+   "title": "Quoted name with a space",
+   "objects": 0,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-013",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-013.sql",
+   "title": "Quoted name only inside a string",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "qn-014",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-014.sql",
+   "title": "Quoted name inside a string while a quoted table is uploaded",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-015",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-015.sql",
+   "title": "Quoted lower-case column that equals its folded name in PostgreSQL",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-016",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-016.sql",
+   "title": "Quoted reserved-word table name ORDER",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-017",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-017.sql",
+   "title": "Quoted mixed-case view over a plain table",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-018",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-018.sql",
+   "title": "Quoted package member call",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-019",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-019.sql",
+   "title": "Unquoted mixed-case writing is not case-sensitive",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "qn-020",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-020.sql",
+   "title": "Quoted name with a dollar sign",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-021",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-021.sql",
+   "title": "Mixed-case quoted trigger name on a plain table",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "qn-022",
+   "category": "quoted_names",
+   "file": "cases/quoted_names/qn-022.sql",
+   "title": "Quoted column alias in a view",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-001",
+   "category": "routines",
+   "file": "cases/routines/rt-001.sql",
+   "title": "SELECT INTO by primary key, NO_DATA_FOUND for a missing row",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "rt-002",
+   "category": "routines",
+   "file": "cases/routines/rt-002.sql",
+   "title": "SELECT INTO that finds two rows raises TOO_MANY_ROWS",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "rt-003",
+   "category": "routines",
+   "file": "cases/routines/rt-003.sql",
+   "title": "Procedure with two OUT parameters",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-004",
+   "category": "routines",
+   "file": "cases/routines/rt-004.sql",
+   "title": "IN OUT parameter doubled",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-005",
+   "category": "routines",
+   "file": "cases/routines/rt-005.sql",
+   "title": "UPDATE in a procedure, seen as a table change",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-006",
+   "category": "routines",
+   "file": "cases/routines/rt-006.sql",
+   "title": "IF / ELSIF / ELSE grading",
+   "objects": 1,
+   "tests": 3,
+   "uncertain": false
+  },
+  {
+   "id": "rt-007",
+   "category": "routines",
+   "file": "cases/routines/rt-007.sql",
+   "title": "CASE statement without ELSE raises CASE_NOT_FOUND",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": true
+  },
+  {
+   "id": "rt-008",
+   "category": "routines",
+   "file": "cases/routines/rt-008.sql",
+   "title": "Numeric FOR loop sum",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "rt-009",
+   "category": "routines",
+   "file": "cases/routines/rt-009.sql",
+   "title": "REVERSE FOR loop builds a string",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-010",
+   "category": "routines",
+   "file": "cases/routines/rt-010.sql",
+   "title": "Basic LOOP with EXIT WHEN",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-011",
+   "category": "routines",
+   "file": "cases/routines/rt-011.sql",
+   "title": "One function calls another uploaded function",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "rt-012",
+   "category": "routines",
+   "file": "cases/routines/rt-012.sql",
+   "title": "Recursive function",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "rt-013",
+   "category": "routines",
+   "file": "cases/routines/rt-013.sql",
+   "title": "%ROWTYPE record filled by SELECT *",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-014",
+   "category": "routines",
+   "file": "cases/routines/rt-014.sql",
+   "title": "BOOLEAN local variable",
+   "objects": 1,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "rt-015",
+   "category": "routines",
+   "file": "cases/routines/rt-015.sql",
+   "title": "A table that is not in the upload",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-016",
+   "category": "routines",
+   "file": "cases/routines/rt-016.sql",
+   "title": "A blocked object stops its callers, not the independent ones",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-017",
+   "category": "routines",
+   "file": "cases/routines/rt-017.sql",
+   "title": "Call to a function that is not uploaded",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-018",
+   "category": "routines",
+   "file": "cases/routines/rt-018.sql",
+   "title": "INSERT with a sequence NEXTVAL",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-019",
+   "category": "routines",
+   "file": "cases/routines/rt-019.sql",
+   "title": "COMMIT inside a procedure",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-020",
+   "category": "routines",
+   "file": "cases/routines/rt-020.sql",
+   "title": "Autonomous transaction logger",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-021",
+   "category": "routines",
+   "file": "cases/routines/rt-021.sql",
+   "title": "Query over a database link",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-022",
+   "category": "routines",
+   "file": "cases/routines/rt-022.sql",
+   "title": "Two procedures that call each other",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-023",
+   "category": "routines",
+   "file": "cases/routines/rt-023.sql",
+   "title": "The same function defined in two files",
+   "objects": 0,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-024",
+   "category": "routines",
+   "file": "cases/routines/rt-024.sql",
+   "title": "A table name inside a string is not a dependency",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-025",
+   "category": "routines",
+   "file": "cases/routines/rt-025.sql",
+   "title": "DBMS_OUTPUT in a procedure",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-026",
+   "category": "routines",
+   "file": "cases/routines/rt-026.sql",
+   "title": "GOTO",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-027",
+   "category": "routines",
+   "file": "cases/routines/rt-027.sql",
+   "title": "INSERT ... RETURNING INTO",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-028",
+   "category": "routines",
+   "file": "cases/routines/rt-028.sql",
+   "title": "SQL%ROWCOUNT after an UPDATE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-029",
+   "category": "routines",
+   "file": "cases/routines/rt-029.sql",
+   "title": "MERGE upsert",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-030",
+   "category": "routines",
+   "file": "cases/routines/rt-030.sql",
+   "title": "Named-notation call between uploaded functions",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-031",
+   "category": "routines",
+   "file": "cases/routines/rt-031.sql",
+   "title": "Nested anonymous block with its own declarations",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-032",
+   "category": "routines",
+   "file": "cases/routines/rt-032.sql",
+   "title": "Procedure without parameters that deletes rows",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "rt-033",
+   "category": "routines",
+   "file": "cases/routines/rt-033.sql",
+   "title": "SELECT FOR UPDATE then UPDATE",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-034",
+   "category": "routines",
+   "file": "cases/routines/rt-034.sql",
+   "title": "UPPER and LOWER on parameters",
+   "objects": 1,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-035",
+   "category": "routines",
+   "file": "cases/routines/rt-035.sql",
+   "title": "A function with no parameters and no parentheses in the call",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "rt-036",
+   "category": "routines",
+   "file": "cases/routines/rt-036.sql",
+   "title": "VARCHAR (not VARCHAR2) variable",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-001",
+   "category": "schemas",
+   "file": "cases/schemas/sc-001.sql",
+   "title": "Qualified reference to a mapped schema",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "sc-002",
+   "category": "schemas",
+   "file": "cases/schemas/sc-002.sql",
+   "title": "Qualified reference to an unmapped schema",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-003",
+   "category": "schemas",
+   "file": "cases/schemas/sc-003.sql",
+   "title": "The same table name in two schemas",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "sc-004",
+   "category": "schemas",
+   "file": "cases/schemas/sc-004.sql",
+   "title": "A routine created in another schema",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-005",
+   "category": "schemas",
+   "file": "cases/schemas/sc-005.sql",
+   "title": "A caller of a routine in another schema",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-006",
+   "category": "schemas",
+   "file": "cases/schemas/sc-006.sql",
+   "title": "Reference to a schema that has no uploaded objects",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-007",
+   "category": "schemas",
+   "file": "cases/schemas/sc-007.sql",
+   "title": "A synonym is not followed",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-008",
+   "category": "schemas",
+   "file": "cases/schemas/sc-008.sql",
+   "title": "A PUBLIC synonym style reference",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-009",
+   "category": "schemas",
+   "file": "cases/schemas/sc-009.sql",
+   "title": "schema.package.member call across schemas",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-010",
+   "category": "schemas",
+   "file": "cases/schemas/sc-010.sql",
+   "title": "AUTHID CURRENT_USER with several schemas",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-011",
+   "category": "schemas",
+   "file": "cases/schemas/sc-011.sql",
+   "title": "A trigger on a table of a mapped schema",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "sc-012",
+   "category": "schemas",
+   "file": "cases/schemas/sc-012.sql",
+   "title": "A view joining two schemas",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-013",
+   "category": "schemas",
+   "file": "cases/schemas/sc-013.sql",
+   "title": "The upload schema unmapped",
+   "objects": 0,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-014",
+   "category": "schemas",
+   "file": "cases/schemas/sc-014.sql",
+   "title": "Same function name in two schemas",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "sc-015",
+   "category": "schemas",
+   "file": "cases/schemas/sc-015.sql",
+   "title": "Explicit legacy. prefix on the upload schema",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "sc-016",
+   "category": "schemas",
+   "file": "cases/schemas/sc-016.sql",
+   "title": "Quoted schema name",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-017",
+   "category": "schemas",
+   "file": "cases/schemas/sc-017.sql",
+   "title": "Sequence of another mapped schema",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-018",
+   "category": "schemas",
+   "file": "cases/schemas/sc-018.sql",
+   "title": "Unmapped table blocks only its users",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-019",
+   "category": "schemas",
+   "file": "cases/schemas/sc-019.sql",
+   "title": "Two Oracle schemas mapped to the same PostgreSQL schema",
+   "objects": 0,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-020",
+   "category": "schemas",
+   "file": "cases/schemas/sc-020.sql",
+   "title": "Dependency through a view in another schema",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-021",
+   "category": "schemas",
+   "file": "cases/schemas/sc-021.sql",
+   "title": "A schema-qualified CREATE TABLE in the upload schema",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "sc-022",
+   "category": "schemas",
+   "file": "cases/schemas/sc-022.sql",
+   "title": "Upper-case schema prefix in code",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-001",
+   "category": "triggers",
+   "file": "cases/triggers/tg-001.sql",
+   "title": "BEFORE INSERT row trigger upper-cases a column",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-002",
+   "category": "triggers",
+   "file": "cases/triggers/tg-002.sql",
+   "title": "BEFORE INSERT trigger stamps SYSDATE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-003",
+   "category": "triggers",
+   "file": "cases/triggers/tg-003.sql",
+   "title": "AFTER UPDATE OF salary writes a history row",
+   "objects": 4,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-004",
+   "category": "triggers",
+   "file": "cases/triggers/tg-004.sql",
+   "title": "Row trigger with a WHEN clause",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "tg-005",
+   "category": "triggers",
+   "file": "cases/triggers/tg-005.sql",
+   "title": "Statement-level AFTER DELETE trigger",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-006",
+   "category": "triggers",
+   "file": "cases/triggers/tg-006.sql",
+   "title": "INSERTING / UPDATING / DELETING in one trigger",
+   "objects": 3,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "tg-007",
+   "category": "triggers",
+   "file": "cases/triggers/tg-007.sql",
+   "title": "Compound trigger",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-008",
+   "category": "triggers",
+   "file": "cases/triggers/tg-008.sql",
+   "title": "INSTEAD OF trigger on a view",
+   "objects": 4,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-009",
+   "category": "triggers",
+   "file": "cases/triggers/tg-009.sql",
+   "title": "Trigger raising RAISE_APPLICATION_ERROR",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-010",
+   "category": "triggers",
+   "file": "cases/triggers/tg-010.sql",
+   "title": "Autonomous-transaction audit trigger",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-011",
+   "category": "triggers",
+   "file": "cases/triggers/tg-011.sql",
+   "title": "Trigger calling an uploaded procedure",
+   "objects": 4,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-012",
+   "category": "triggers",
+   "file": "cases/triggers/tg-012.sql",
+   "title": "BEFORE UPDATE derives a column from others",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-013",
+   "category": "triggers",
+   "file": "cases/triggers/tg-013.sql",
+   "title": "Derived column when one part is NULL",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-014",
+   "category": "triggers",
+   "file": "cases/triggers/tg-014.sql",
+   "title": "REFERENCING NEW AS n OLD AS o",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-015",
+   "category": "triggers",
+   "file": "cases/triggers/tg-015.sql",
+   "title": "Row trigger reading its own table (mutating table)",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": true
+  },
+  {
+   "id": "tg-016",
+   "category": "triggers",
+   "file": "cases/triggers/tg-016.sql",
+   "title": "Primary key from a sequence in a BEFORE INSERT trigger",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-017",
+   "category": "triggers",
+   "file": "cases/triggers/tg-017.sql",
+   "title": "Trigger created DISABLE",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-018",
+   "category": "triggers",
+   "file": "cases/triggers/tg-018.sql",
+   "title": "Trigger altered to DISABLE in a separate statement",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-019",
+   "category": "triggers",
+   "file": "cases/triggers/tg-019.sql",
+   "title": "FOLLOWS clause orders two triggers",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "tg-020",
+   "category": "triggers",
+   "file": "cases/triggers/tg-020.sql",
+   "title": "Database event trigger AFTER LOGON",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "tg-021",
+   "category": "triggers",
+   "file": "cases/triggers/tg-021.sql",
+   "title": "Trigger on a table that is not uploaded",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-022",
+   "category": "triggers",
+   "file": "cases/triggers/tg-022.sql",
+   "title": "Trigger with an exception handler",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "tg-023",
+   "category": "triggers",
+   "file": "cases/triggers/tg-023.sql",
+   "title": "Trigger with the same name as its table",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-024",
+   "category": "triggers",
+   "file": "cases/triggers/tg-024.sql",
+   "title": "Trigger that sets :NEW on an empty string",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-025",
+   "category": "triggers",
+   "file": "cases/triggers/tg-025.sql",
+   "title": "UPDATE OF a column list",
+   "objects": 3,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "tg-026",
+   "category": "triggers",
+   "file": "cases/triggers/tg-026.sql",
+   "title": "Weekend check with TO_CHAR in a statement trigger",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "tg-027",
+   "category": "triggers",
+   "file": "cases/triggers/tg-027.sql",
+   "title": "AFTER INSERT trigger reading :OLD",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "tg-028",
+   "category": "triggers",
+   "file": "cases/triggers/tg-028.sql",
+   "title": "Trigger with a WHEN clause on INSERT using a constant",
+   "objects": 2,
+   "tests": 2,
+   "uncertain": false
+  },
+  {
+   "id": "vw-001",
+   "category": "views",
+   "file": "cases/views/vw-001.sql",
+   "title": "Simple view with a filter",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-002",
+   "category": "views",
+   "file": "cases/views/vw-002.sql",
+   "title": "View with an ANSI LEFT JOIN and NVL",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-003",
+   "category": "views",
+   "file": "cases/views/vw-003.sql",
+   "title": "Oracle (+) outer join",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-004",
+   "category": "views",
+   "file": "cases/views/vw-004.sql",
+   "title": "UNION ALL view",
+   "objects": 3,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-005",
+   "category": "views",
+   "file": "cases/views/vw-005.sql",
+   "title": "MINUS view",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-006",
+   "category": "views",
+   "file": "cases/views/vw-006.sql",
+   "title": "INTERSECT view",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-007",
+   "category": "views",
+   "file": "cases/views/vw-007.sql",
+   "title": "Analytic ROW_NUMBER",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-008",
+   "category": "views",
+   "file": "cases/views/vw-008.sql",
+   "title": "View with GROUP BY and HAVING",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-009",
+   "category": "views",
+   "file": "cases/views/vw-009.sql",
+   "title": "View over a view",
+   "objects": 3,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-010",
+   "category": "views",
+   "file": "cases/views/vw-010.sql",
+   "title": "View with DECODE in the select list",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-011",
+   "category": "views",
+   "file": "cases/views/vw-011.sql",
+   "title": "View with WITH CHECK OPTION",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-012",
+   "category": "views",
+   "file": "cases/views/vw-012.sql",
+   "title": "View WITH READ ONLY",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-013",
+   "category": "views",
+   "file": "cases/views/vw-013.sql",
+   "title": "View with a column alias list",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-014",
+   "category": "views",
+   "file": "cases/views/vw-014.sql",
+   "title": "View with subquery factoring (WITH)",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-015",
+   "category": "views",
+   "file": "cases/views/vw-015.sql",
+   "title": "CREATE FORCE VIEW over a missing table",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": true
+  },
+  {
+   "id": "vw-016",
+   "category": "views",
+   "file": "cases/views/vw-016.sql",
+   "title": "View using ROWNUM",
+   "objects": 2,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-017",
+   "category": "views",
+   "file": "cases/views/vw-017.sql",
+   "title": "View with a scalar subquery",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-018",
+   "category": "views",
+   "file": "cases/views/vw-018.sql",
+   "title": "View concatenating a NULL column",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  },
+  {
+   "id": "vw-019",
+   "category": "views",
+   "file": "cases/views/vw-019.sql",
+   "title": "View reading a table that is not uploaded",
+   "objects": 1,
+   "tests": 0,
+   "uncertain": false
+  },
+  {
+   "id": "vw-020",
+   "category": "views",
+   "file": "cases/views/vw-020.sql",
+   "title": "View with CASE and a comparison on an empty string",
+   "objects": 2,
+   "tests": 1,
+   "uncertain": false
+  }
+ ]
+}
