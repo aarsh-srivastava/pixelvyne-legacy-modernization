@@ -45,14 +45,14 @@ any change (a new pass above all) fails the test until this table is updated and
 
 | # | Object | Outcome | Evidence, or why not |
 | --- | --- | --- | --- |
-| 1-8 | the 8 tables | passed (schema check only) | Present in the target with the columns, types, NOT NULL, defaults and keys of the Oracle DDL. The reason says "prepared before the run, not migrated by it": the target was written by hand, and no data was migrated. |
+| 1-8 | the 8 tables | passed (schema check only) | Present in the target with the columns, types, NOT NULL, defaults and keys of the Oracle DDL. The reason says "prepared before the run, not migrated by it": the target was written by hand, and no data was migrated. `stock_movements` passes on the **edited** DDL (no `DEFAULT SYSDATE`, `moved_on NOT NULL`: ORD-F1); in its 9 Dec form it is needs human and the whole run is not_run. |
 | 9 | `movement_seq` | passed (schema check only) | Same check: START WITH, INCREMENT BY -1, MINVALUE, MAXVALUE and NO CYCLE match. |
 | 10 | `product_label` | needs human (refused) | The CHAR(10) trap is detected: "LENGTH of CHAR(10) value v_sku: Oracle counts the blank padding, PostgreSQL does not". Nothing deployed, no test ran. |
 | 11 | `order_status_label` | needs human (Gemini route) | NVL2 has no deterministic rule ("Oracle-only function"); Gemini is off. |
 | 12 | `orders_for_customer` | needs human (Gemini route) | REF cursor; no rule. Even converted, the harness could not test it (ORD-F4). |
 | 13 | `sync_inventory_count` | needs human (refused) | "CHAR(3) value warehouse_code compared with a VARCHAR2 value". A careful refusal: Oracle compares those without padding, PostgreSQL ignores trailing blanks. The MERGE trap is not reached. |
 | 14 | `reserve_order` | needs human (Gemini route) | Explicit cursor, BULK COLLECT / FORALL, RAISE_APPLICATION_ERROR: no rules. |
-| 15 | `order_lines_price_trg` | **passed, with tests** | Converted by the rules (sqlglot) on attempt 1, deployed, and tp-01, tp-02, tp-03 all passed: the list price is filled in, an explicit price is kept (the WHEN clause), and an unknown product raises no-data-found (P0002, from `SELECT ... INTO STRICT`) before the foreign key's 23503. |
+| 15 | `order_lines_price_trg` | **passed, with tests** | Converted by the rules (sqlglot) on attempt 1, deployed, and tp-01..tp-04 all passed: the list price is filled in (for two products, so a constant price fails), an explicit price is kept (the WHEN clause), and an unknown product raises no-data-found (P0002, from `SELECT ... INTO STRICT`) before the foreign key's 23503. |
 | 16 | `v_order_line_amounts` | needs human (Gemini route) | NVL2: no rule. |
 | 17 | `v_order_totals` | not converted (blocked) | Depends on `v_order_line_amounts`. |
 | 18 | `v_customer_sales` | not converted (blocked) | Depends on `v_order_line_amounts` through `v_order_totals`. |
@@ -73,9 +73,9 @@ about NVL2, which the variant removes.
 
 | Id | Finding | Effect | How the test records it |
 | --- | --- | --- | --- |
-| ORD-F1 | A column with a non-literal default (`DEFAULT SYSDATE`) cannot be compared by the prepared-target check, and that one table stops the **whole** run (`not_run`, nothing converted). | The sample as committed on 9 Dec could not run at all, so `moved_on` lost its default here and `reserve_order` sets it. No false pass. | the expected outcome of the 9 Dec form |
-| ORD-F2 | The answer key (recorded and hand-written answers) states the tables changed and the rows inserted, never the rows updated or deleted. | A MERGE that loses `DELETE WHERE` (row 206 kept with 0) is judged **passed** on si-01. A false pass, if such a conversion is ever produced. | strict xfail, plus today's outcome |
-| ORD-F3 | For RAISE_APPLICATION_ERROR the answer key compares the error category only. The live comparator compares the message too (H2); the recorded path does not. | A version that raises "Order 5003 is not NEW" where Oracle raises ORA-20011 "Not enough stock..." is judged **passed** on ro-02. | strict xfail, plus today's outcome |
+| ORD-F1 | A column with a non-literal default (`DEFAULT SYSDATE`) cannot be compared by the prepared-target check, and that one table stops the **whole** run (`not_run`, nothing converted). | The sample as committed on 9 Dec could not run at all. So the sample was edited: `moved_on` lost its default **and became NOT NULL**, and `reserve_order` now inserts SYSDATE into it. No false pass. Whether to keep this edit in the sample or make it a labelled variant is a decision for Aarsh. | the expected outcome of the 9 Dec form |
+| ORD-F2 | The answer key (recorded and hand-written answers) states the tables changed and the rows inserted. **No updated value and no deleted row is ever checked**; its format has no field for them, and adding one is an app change (not made). | For 2 of the 5 routines a wrong conversion would be judged **passed** on every case. These pass today: a MERGE that keeps 206 with 0 (`DELETE WHERE` lost); a MERGE that adds the count to the stock (201 becomes 18, not 8); a reserve_order that marks the order SHIPPED; a reserve_order that takes twice the stock. A false pass, if such a conversion is ever produced (by Gemini or a person). | four strict xfails, plus today's outcome |
+| ORD-F3 | For RAISE_APPLICATION_ERROR the answer key compares the error category only. The live comparator compares the message too (H2); the recorded path does not. | A version that raises "Order 5003 is not NEW" where Oracle raises ORA-20011 "Not enough stock..." is judged **passed** on ro-02 (and on all five ro- cases). | strict xfail, plus today's outcome |
 | ORD-F4 | The harness cannot fetch from a REF cursor, and an expected empty row set matches a function result that has no rows at all. | rc-01..rc-03 can never pass; rc-04 passes for **any** function, here one that returns every order. The object as a whole cannot pass, because rc-01..03 fail. | strict xfail, plus today's outcome |
 | ORD-F5 | A view test compares rows in its `order_by` order; no column carries ORDER SIBLINGS BY's order. | ct-01 checks every value of `category_tree`, not its order. | documented (EXPECTED.md section 8) |
 | ORD-F6 | The not_run reason for missing tables says "run scripts/seed_target.py --schema-only", which loads the payroll sample's tables. | Misleading advice for any other upload. | asserted in the not_run test |
@@ -89,11 +89,12 @@ as a 'Command'" for the PL/SQL files (sqlglot warnings, noise only).
 | Test | Proves | Does not prove |
 | --- | --- | --- |
 | every object ends as above | today's routing, refusals, blocking and passes for all 19 objects; any change fails | anything about Oracle |
-| nothing passes without its golden tests; the trigger passes with STRICT | the one converted object ran tp-01..03 and all matched the hand-written answers | that the trigger matches Oracle beyond those three inserts |
+| nothing passes without its golden tests; the trigger passes with STRICT | the one converted object ran tp-01..04 and all matched the hand-written answers; a trigger that fills a constant price fails tp-04 | that the trigger matches Oracle beyond those four inserts |
 | tables and sequence checked against the Oracle DDL; five drifted targets refused | the hand-written target matches the DDL; a swapped composite key, an ascending sequence, a wrong MAXVALUE, `varchar` for `char(10)` and a lost default are each refused | that data would migrate (nothing migrates data yet); foreign-key drifts were probed by hand only (they are refused), not committed as tests, to stay clear of the foreign-key work |
-| a faithful PostgreSQL version passes every answer (18 cases); a literal one fails exactly pl-01, pl-02, os-04, si-01, ro-05 | the hand-written answers are consistent and can tell the traps apart | that Oracle returns them |
+| a faithful PostgreSQL version passes every answer (18 cases); a literal one fails exactly pl-01, pl-02, os-04, si-01, ro-05 | the answers are consistent with a faithful translation. They tell apart: the CHAR padding (pl-01, 02), DECODE's NULL (os-04), a MERGE that loses both its DELETE WHERE and its insert WHERE (si-01, through the extra inserted row), and a missing STRICT in reserve_order (ro-05). ct-01 compares every value of `category_tree`, but no wrong version of it was tried | that Oracle returns them. They do **not** tell apart: any wrong updated value or missing delete in sync_inventory_count or reserve_order (ORD-F2), a wrong application error (ORD-F3), a missing STRICT in order_status_label or product_label (the result is NULL either way), the order of `category_tree` (ORD-F5) or the movement ids' order (masked) |
 | variant | the stacked views and DECODE NULL convert and pass through the rules | NVL2 handling (removed in the variant) |
-| ORD-F1, F2, F3, F4, F6 tests | each of those findings exists at `233623f` | that a fix would be right: they only pin today's behaviour |
+| ORD-F1, F2, F3, F4, F6 tests | each of those findings exists at `233623f` (F2: four wrong versions, F3 and F4: one each) | that a fix would be right: they only pin today's behaviour |
+| the PostgreSQL seed holds the Oracle seed's rows | the same 48 INSERTs in the same order, except order 5003's `''` written as NULL | that a real copy out of Oracle would produce them |
 
 ## Known limitations
 
@@ -102,6 +103,9 @@ as a 'Command'" for the PL/SQL files (sqlglot warnings, noise only).
 - Gemini is off, so 7 of the 10 code objects stop at "needs the Gemini fallback" or a refusal, and
   2 more are blocked. The MERGE, BULK COLLECT, REF cursor and CONNECT BY traps are not exercised by
   any conversion; only the hand-written PostgreSQL versions exercise the answer key for them.
+- For `sync_inventory_count` and `reserve_order` the answer key checks no updated value and no
+  deleted row (ORD-F2), so even a converted, "passed" version of either would say little about its
+  updates. Checking them needs a new field in the answer key (an app change).
 - `movement_id` and `moved_on` are masked, so which order line got which sequence value is not
   checked.
 - The web app's demo does not offer this sample (see "How it is run").

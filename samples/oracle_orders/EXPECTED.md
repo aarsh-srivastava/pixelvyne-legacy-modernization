@@ -14,10 +14,12 @@ The values were derived from Oracle semantics and the seed rows. The original co
 reports a cross-check with a hand-written, Oracle-like emulation on PostgreSQL 16.15; that run is not
 in the repository and was not repeated. What was repeated (28 Dec), by the test above, on
 PostgreSQL 16: hand-written PostgreSQL versions of `product_label`, `order_status_label`,
-`sync_inventory_count`, `reserve_order` and `category_tree` match every answer of their 18 cases,
-and PixelVyne's own conversions of the trigger and the three stacked views match their 6 cases.
-That shows the answers are consistent with a faithful PostgreSQL translation. It does not show that
-Oracle returns them. The machine-readable copy is `backend/tests/orders_sample_answers.py`, labelled
+`sync_inventory_count`, `reserve_order` and `category_tree` match every answer of their 18 cases.
+PixelVyne's own conversion of the trigger matches its 4 cases in the sample run. The three stacked
+views match their 3 cases only in the labelled variant, where NVL2 is rewritten as CASE by hand
+(README.md); in the sample itself they are not converted. That shows the answers are consistent
+with a faithful PostgreSQL translation. It does not show that Oracle returns them, and for the two
+procedures it does not show much: see "What the test can check" in sections 4 and 5. The machine-readable copy is `backend/tests/orders_sample_answers.py`, labelled
 hand-written. **The first real Oracle run is the authority:** if it disagrees with this file,
 trust Oracle and fix both files. Section 10 lists the Oracle-semantics claims and how sure each one
 is.
@@ -158,9 +160,12 @@ must test the incoming `counted_qty`, not the old `qty_on_hand`. Dropping both c
 **6 rows: 206 kept with 0, and 202 inserted with 0** (checked on PostgreSQL 16.15).
 
 **What the test can check (finding ORD-F2).** The answer key states which tables change and which
-rows are inserted, not which rows are updated or deleted. So si-01 catches the extra 202 row, but a
-version that keeps 206 with 0 (only `DELETE WHERE` lost) is judged passed, and si-02 does not check
-the new DEL 202 quantity.
+rows are inserted. It cannot state an updated value or a deleted row (its format has no field for
+them, and adding one is an app change, not made here). So the si- cases check only that
+`inventory` changes and which rows are new: si-01 catches the extra 202 row of a version that drops
+both clauses, but these wrong versions pass all three cases today (strict xfails in the test):
+- `DELETE WHERE` lost: 206 is kept with 0;
+- `UPDATE SET qty_on_hand = i.qty_on_hand + c.counted_qty`: 201 becomes 18, not 8.
 
 ---
 
@@ -187,6 +192,13 @@ A status other than NEW (NULL included) → ORA-20010. Unknown order → ORA-014
 | 899997 | BLR | 204 | -3 | RESERVE | 5002 |
 
 - `orders` 5002 status → `RESERVED`.
+
+**What the test can check (finding ORD-F2).** ro-01 checks `p_lines`, that `inventory`,
+`stock_movements` and `orders` change, and the two new movement rows (ids masked). It cannot check
+an updated value, so these wrong versions pass all five ro- cases today (strict xfails in the
+test): one that sets the order to `SHIPPED`, and one that takes twice the stock (203 → 0,
+204 → -1). ro-02..05 check the error's category only (finding ORD-F3): a version that raises
+"Order 5003 is not NEW" for ro-02 passes too.
 
 | Test | p_order_id | Oracle outcome | Why it exists |
 | --- | --- | --- | --- |
@@ -218,6 +230,7 @@ explicit price is kept.
 | tp-01 | `INSERT INTO order_lines (order_id, line_no, product_id, qty) VALUES (5002, 3, 205, 1)` | row has unit_price **1299.00** |
 | tp-02 | `INSERT INTO order_lines VALUES (5002, 3, 205, 1, 100, NULL)` | unit_price stays **100** |
 | tp-03 | `INSERT INTO order_lines (order_id, line_no, product_id, qty) VALUES (5002, 3, 999, 1)` | error ORA-01403 from the trigger (before the FK check) |
+| tp-04 | `INSERT INTO order_lines (order_id, line_no, product_id, qty) VALUES (5004, 2, 207, 2)` | row has unit_price **9999.00** (added 28 Dec: a trigger that always fills 1299.00 fails here) |
 
 **Trap:** PostgreSQL needs a trigger function. Without `STRICT`, tp-03 fails later, with a
 **foreign-key violation (23503) instead of no-data-found**.
