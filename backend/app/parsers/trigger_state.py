@@ -59,6 +59,10 @@ _STORED = re.compile(
     r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:PACKAGE(?:\s+BODY)?|FUNCTION|PROCEDURE|TRIGGER|"
     rf"TYPE\s+BODY)\s*(?:{_ID}\s*\.\s*)?(?P<name>{_ID})", re.I)
 
+_VIEW = re.compile(
+    r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:MATERIALIZED\s+)?VIEW\s+"
+    rf"(?:IF\s+NOT\s+EXISTS\s+)?(?:{_ID}\s*\.\s*)?(?P<name>{_ID})", re.I)
+
 
 @dataclass(frozen=True)
 class _Unit:
@@ -210,7 +214,7 @@ def trigger_states(sources: Mapping[str, str], object_ids: Iterable[str]) -> dic
     if not object_ids:
         return {}
     units = [list(_units(content)) for content in sources.values()]
-    tainted = _routines_that_disable(unit for file in units for unit in file if unit.kind == "stored")
+    tainted = _routines_that_disable(unit for file in units for unit in file)
     triggers: dict[str, _Trigger] = {}
     files = [list(_events(file, triggers, tainted)) for file in units]
     for renamed in [e for events in files for e in events if isinstance(e, _Renamed)]:
@@ -314,6 +318,8 @@ def _events(units: list[_Unit], triggers: dict[str, _Trigger], tainted: frozense
         if unit.kind in ("leave", "connect"):
             runs, own_schema = runs and unit.kind != "leave", False
             continue
+        if unit.kind != "stored" and re.search(r"\bCURRENT_SCHEMA\s*=", unit.text, re.I):
+            own_schema = False
         found = list(_static(unit, triggers))
         if unit.kind == "block":
             found += [(at, replace(e, block=number) if isinstance(e, _Event) else e)
@@ -324,10 +330,9 @@ def _events(units: list[_Unit], triggers: dict[str, _Trigger], tainted: frozense
             found += _kept_as_text([t for t in _tokens(unit.text) if t.kind == "literal"], tainted)
             if not _RUNS_NOTHING.match(unit.text):            # SELECT f(1) FROM dual
                 found += [(0, _Event(False))] * _calls(unit.text, tainted)
-            own_schema = own_schema and not re.search(r"\bCURRENT_SCHEMA\s*=", unit.text, re.I)
         for _, event in sorted(found, key=lambda pair: pair[0]):
             if isinstance(event, _Event) and event.on and event.created is None and not (
-                    runs and (own_schema or event.loop or len(event.trigger or event.table or ()) == 2)):
+                    runs and (own_schema or len(event.trigger or event.table or ()) == 2)):
                 continue
             yield event
 
@@ -789,10 +794,14 @@ def _calls(text: str, routines: frozenset[str]) -> bool:
 
 
 def _routines_that_disable(units: Iterable[_Unit]) -> frozenset[str]:
-    """The stored routines (upper case; a package by its own name) that run text which may disable a trigger,
+    """The stored routines and views (upper case; a package by its own name) that run text which may disable a trigger,
     themselves or through one another."""
     stored: list[tuple[str, list[_Token], str]] = []
     for unit in units:
+        if unit.kind != "stored":
+            if view := _VIEW.match(unit.text):                # it calls what its query names
+                stored.append((view.group("name").strip('"').upper(), _tokens(unit.text), ""))
+            continue
         if re.search(r"\bTRIGGER\b", unit.text[:80], re.I) and _CREATE_TRIGGER.match(unit.text.lstrip()):
             continue                                          # nobody calls a trigger
         stored.append((_STORED.match(unit.text).group("name").strip('"').upper(), _tokens(unit.text), unit.text))

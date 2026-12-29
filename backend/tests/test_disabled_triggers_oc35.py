@@ -237,6 +237,11 @@ S = "DECLARE s VARCHAR2(99);\n"
     (block(loop("DISABLE") + loop("ENABLE", WHERE + "table_name = 'DEPT'")), True),
     (block(loop("DISABLE", WHERE + "status = 'ENABLED'") + loop("ENABLE", WHERE + "status = 'ENABLED'")), True),
     (block(loop("DISABLE") + f"IF x = 1 THEN\n{loop('ENABLE')}END IF;"), True),
+    # the second loop runs in another schema
+    (block(loop("DISABLE")) + "CONNECT other/x\n" + block(loop("ENABLE")), True),
+    (block(loop("DISABLE")) + "ALTER SESSION SET CURRENT_SCHEMA = other;\n" + block(loop("ENABLE")), True),
+    (block(loop("DISABLE") + f"{RUN}'ALTER SESSION SET CURRENT_SCHEMA = other';\n" + loop("ENABLE")), True),
+    (OFF + block(f"{RUN}'ALTER SESSION SET CURRENT_SCHEMA = other';") + ON, True),
     (block(f"FOR t IN (SELECT st FROM todo) LOOP\n{RUN}t.st;\nEND LOOP;"), True),
 ])
 def test_substitution_errors_and_reused_variables(script, off):
@@ -249,6 +254,11 @@ def test_a_query_that_calls_a_function_that_disables_counts():
     for script in ("SELECT off_f('emp') FROM dual;\n", "INSERT INTO dept (dept_id) VALUES (off_f('emp'));\n",
                    "CALL off_f('emp') INTO :x;\n", "UPDATE dept SET dept_id = legacy.off_f('emp');\n"):
         assert stopped(trigger() + function + script) == {"emp_trg"}, script
+    view = "CREATE OR REPLACE VIEW vv AS SELECT off_f('emp') AS x FROM dual;\n"
+    outer = "CREATE VIEW v2 AS SELECT x FROM vv;\n"
+    assert stopped(trigger() + function + view + outer) == set()
+    assert stopped(trigger() + function + view + outer + "SELECT x FROM vv;\n") == {"emp_trg"}
+    assert stopped(trigger() + function + view + outer + "SELECT x FROM v2;\n") == {"emp_trg"}
     assert stopped(trigger() + function + "GRANT EXECUTE ON off_f TO hr;\nSELECT dept_id FROM dept;\n") == set()
 
 
