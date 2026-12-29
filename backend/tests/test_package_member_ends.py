@@ -85,6 +85,10 @@ PAIR = "FUNCTION two RETURN NUMBER IS BEGIN RETURN 2; END;"
     "FUNCTION one RETURN NUMBER IS BEGIN p(loop => 1); loop(2); loop; RETURN r.loop + r.end; END;",
     "FUNCTION one RETURN NUMBER IS BEGIN <<one>> BEGIN NULL; END one; RETURN 1; END;",
     "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN IF 1 = 1 THEN NULL; END IF; $ELSE NULL; $END RETURN 1; END;",
+    "FUNCTION one RETURN NUMBER IS BEGIN FOR i IN 1..CASE WHEN 1 = 1 THEN 2 ELSE 3 END LOOP NULL; END LOOP; RETURN 1; END;",
+    "FUNCTION one RETURN NUMBER IS BEGIN <<loop>> LOOP EXIT loop WHEN 1 = 1; END LOOP; RETURN 1; END;",
+    "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN BEGIN $IF $$e $THEN NULL; $END NULL; END;"
+    " WHILE x < CASE WHEN a THEN 1 END LOOP NULL; END LOOP; $END RETURN 1; END;",
     "FUNCTION one(p SYS_REFCURSOR) RETURN t PIPELINED USING impl_t;",
     "FUNCTION one RETURN NUMBER AS MLE MODULE m SIGNATURE 'f()';",
     "FUNCTION one RETURN NUMBER IS EXTERNAL NAME \"f\" LIBRARY lib LANGUAGE C;",
@@ -99,6 +103,10 @@ def test_routines_after_or_inside_conditional_compilation_are_found():
     assert set(members("$IF $$d $THEN\nPROCEDURE one IS BEGIN NULL; END;\n$END\n" + PAIR)) == {"one", "two"}
 
 
+def test_other_statements_after_the_package_do_not_matter():
+    assert set(members(PAIR, "\nEND q;\nGRANT EXECUTE ON q TO hr;\nCOMMIT;\nSHOW ERRORS")) == {"two"}
+
+
 def test_a_string_in_the_specification_is_not_the_package_body():
     source = ("CREATE PACKAGE q AS c CONSTANT VARCHAR2(40) := 'CREATE PACKAGE BODY q AS'; END q;\n" + HEAD + PAIR + "\nEND q;")
     assert [m["name"] for m in extract_package_members(source)] == ["two"]
@@ -108,6 +116,7 @@ def test_a_string_in_the_specification_is_not_the_package_body():
     "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN IF 1 = 1 THEN $ELSE IF 2 = 2 THEN $END NULL; END IF; RETURN 1; END;\n"
     + PAIR,
     "CURSOR c IS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual;\n" + PAIR,
+    "FUNCTION one RETURN NUMBER AS MLE LANGUAGE JAVASCRIPT {{ let a = 1; return a; }};\n" + PAIR,
     PAIR + "\nEND q;\nFUNCTION one RETURN NUMBER IS BEGIN RETURN 1; END;",
     "FUNCTION one RETURN NUMBER IS BEGIN IF 1 = 1 THEN NULL; END LOOP; RETURN 1; END;\n" + PAIR,
 ])

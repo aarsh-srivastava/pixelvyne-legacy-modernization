@@ -1120,7 +1120,7 @@ class PackageBodyError(ValueError):
 
 _PACKAGE_BODY = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?PACKAGE\s+BODY\b", re.IGNORECASE)
-_BODY_TOKEN = re.compile(r'"[^"]*"|[\w$#]+|=>|:=|<<|>>|[^\w\s]')
+_BODY_TOKEN = re.compile(r'"[^"]*"|[\w$#]+|=>|:=|<<|>>|\.\.|\{\{|[^\w\s]')
 #: Conditional compilation: the directives go, the code of every branch stays.
 _DIRECTIVE = re.compile(r"\$(?:IF|ELSIF)(?![\w$#]).{0,2000}?\$THEN(?![\w$#])|\$ERROR(?![\w$#]).{0,2000}?\$END(?![\w$#])"
                         r"|\$(?:ELSE|END)(?![\w$#])", re.I | re.S)
@@ -1136,19 +1136,41 @@ class _BodyReader:
     PackageBodyError, so a routine is never lost, cut short or joined with the next one silently."""
 
     def __init__(self, masked: str):
-        directives = list(_DIRECTIVE.finditer(masked))
-        for one, two in zip(directives, directives[1:]):             # the code of one branch
-            words = [w.upper() for w in _BODY_TOKEN.findall(masked[one.end():two.start()])]
-            opened = sum(w in ("BEGIN", "CASE", "IF", "LOOP") and before != "END"
-                         for before, w in zip(["", *words], words))
-            if not one.group().upper().endswith("END") and opened != words.count("END"):
-                raise PackageBodyError("a routine", one.start(), "a $IF branch opens a block that it does not close")
+        self._check_branches(masked)
         masked = _DIRECTIVE.sub(lambda m: re.sub(r"[^\n]", " ", m.group()), masked)
         self.tokens = list(_BODY_TOKEN.finditer(masked))
         self.words = [m.group() if m.group().startswith('"') else m.group().upper() for m in self.tokens]
         left = next((m for m, w in zip(self.tokens, self.words) if w in ("$IF", "$ELSIF", "$THEN", "$ERROR")), None)
         if left:
             raise PackageBodyError("a routine", left.start(), "a $IF or $ERROR directive cannot be read")
+
+    @staticmethod
+    def _check_branches(masked: str) -> None:
+        """Every $IF branch must close what it opens: only one branch is compiled, but all are read."""
+        levels: list[list[str]] = []                                 # blocks open in each enclosing branch
+        position = 0
+        for directive in _DIRECTIVE.finditer(masked):
+            kind = directive.group().split()[0].upper()
+            if levels:
+                words = [w.upper() for w in _BODY_TOKEN.findall(masked[position:directive.start()])]
+                k, open_blocks = 0, levels[-1]
+                while k < len(words):
+                    if words[k] in ("BEGIN", "CASE", "IF", "LOOP"):
+                        open_blocks.append(words[k])
+                    elif words[k] == "END":
+                        closed = open_blocks.pop() if open_blocks else ""
+                        if not closed:
+                            break
+                        k += closed != "BEGIN" and words[k + 1:k + 2] == [closed]
+                    k += 1
+                if k < len(words) or open_blocks and not kind.startswith("$IF"):
+                    raise PackageBodyError("a routine", directive.start(),
+                                           "a $IF branch does not close the blocks it opens")
+            if kind.startswith("$IF"):
+                levels.append([])
+            elif kind.startswith("$END") and levels:
+                levels.pop()
+            position = directive.end()
 
     def word(self, i: int) -> str:
         return self.words[i] if 0 <= i < len(self.words) else ""
@@ -1164,6 +1186,8 @@ class _BodyReader:
         while i < len(self.words):
             word = self.words[i]
             depth += (word == "(") - (word == ")")
+            if word == "{{":
+                self.fail(first, "it holds code in another language")
             if word in _ROUTINE and i > first and re.match(r'["\w]', self.word(i + 1)):
                 self.fail(i, "it is declared inside another declaration")
             i += 1
@@ -1207,7 +1231,7 @@ class _BodyReader:
         if before in (".", "%") or after == "=>":
             return False
         if word == "LOOP":
-            return before not in (",", "(") and (after == "<<" or bool(re.match(r'["\w]', after)))
+            return before not in (",", "(", "EXIT", "CONTINUE", "IF") and (after == "<<" or bool(re.match(r'["\w]', after)))
         return word in ("BEGIN", "CASE", "IF")
 
     def block_end(self, first: int, i: int, name: str) -> int:
@@ -1260,8 +1284,10 @@ class _BodyReader:
             i = self.closing_name(last, i + 1, name)
         else:
             self.fail(last, "the package body has no END")
-        if self.word(i) not in ("", "/", "CREATE"):                  # the specification may follow the body
-            self.fail(last, "code follows the END that closes the package body")
+        while self.word(i) not in ("", "/", "CREATE") and self.words[i] not in _ROUTINE:     # GRANT, COMMIT ...
+            i += 1
+        if self.word(i) in _ROUTINE:
+            self.fail(last, "a routine follows the END that closes the package body")
         return found
 
 
