@@ -1,10 +1,14 @@
+from contextlib import contextmanager
 from logging.config import fileConfig
 
 from alembic import context
-from sqlalchemy import engine_from_config, pool
+from alembic.util import CommandError
+from sqlalchemy import engine_from_config, pool, text
+from sqlalchemy.exc import OperationalError
 
 from app.config import settings
 from app.database import Base
+from app.database.revision import MIGRATION_LOCK_KEY
 
 config = context.config
 config.set_main_option("sqlalchemy.url", settings.APP_DATABASE_URL)
@@ -36,7 +40,29 @@ def run_migrations_online() -> None:
     with connectable.connect() as connection:
         context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
         with context.begin_transaction():
-            context.run_migrations()
+            _take_turns(connection)
+            with _bounded("A table stayed in use for {s} s, so the migration gave up. Stop the API and the "
+                          "worker, then run it again."):
+                context.run_migrations()
+
+
+def _take_turns(connection) -> None:
+    """One migration at a time per database, and no wait without an end. Both settings last until the
+    transaction ends, so a revision that commits midway (autocommit_block) must take the lock again."""
+    connection.execute(text(f"SET LOCAL lock_timeout = '{settings.MIGRATION_LOCK_TIMEOUT_SECONDS}s'"))
+    with _bounded("Gave up after {s} s: another migration of this database is running."):
+        connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
+
+
+@contextmanager
+def _bounded(message: str):
+    try:
+        yield
+    except OperationalError as exc:
+        if getattr(exc.orig, "sqlstate", None) != "55P03":        # lock_not_available
+            raise
+        raise CommandError(message.format(s=settings.MIGRATION_LOCK_TIMEOUT_SECONDS)
+                           + " Nothing was changed.") from exc
 
 
 if context.is_offline_mode():
