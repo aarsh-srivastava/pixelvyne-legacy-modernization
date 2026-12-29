@@ -37,8 +37,14 @@ _TO_SEMICOLON = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*'|[^;\n])*""")
 #: The start of a line that is a statement of its own, not the rest of a command.
 _STATEMENT = re.compile(
     r"\s*(?:(?:CREATE|ALTER|DROP|TRUNCATE|COMMENT|GRANT|REVOKE|INSERT|UPDATE|DELETE|MERGE|SELECT|WITH|LOCK|CALL|BEGIN"
-    r"|DECLARE|COMMIT|ROLLBACK|SAVEPOINT|RENAME|PURGE|ANALYZE|AUDIT|SET|EXEC(?:UTE)?|DEF(?:INE)?|CONN(?:ECT)?|START)"
+    r"|DECLARE|COMMIT|ROLLBACK|SAVEPOINT|RENAME|PURGE|ANALYZE|AUDIT|NOAUDIT|EXPLAIN|FLASHBACK|SET|EXEC(?:UTE)?|DEF(?:INE)?|CONN(?:ECT)?|START)"
     r"(?![\w$#])|@|<<)", re.IGNORECASE)
+#: What the rest of a SHOW, SET or COLUMN command starts with: an option, a string, a number or a sign.
+_OPTION = re.compile(
+    r"\s*(?:(?:HEA(?:DING)?|FOR(?:MAT)?|JUS(?:TIFY)?|LIKE|NEW_V(?:ALUE)?|OLD_V(?:ALUE)?|NOPRI(?:NT)?|PRI(?:NT)?|NUL(?:L)?"
+    r"|WRA(?:PPED)?|WOR(?:D_WRAPPED)?|TRU(?:NCATED)?|ALIAS|ENTMAP|FOLD_A(?:FTER)?|FOLD_B(?:EFORE)?|LE(?:FT)?|CE(?:NTER)?"
+    r"|R(?:IGHT)?|SKIP|S|TAB|COL|BOLD|ON|OFF|OF|OUT|APPEND|REPLACE|PAGES(?:IZE)?|LIN(?:ESIZE)?|LONG|ECHO|FEED(?:BACK)?|VER(?:IFY)?"
+    r"|TRIMS(?:POOL)?|SERVEROUT(?:PUT)?|MARKUP|HTML|HEAD|BODY|TABLE|SPOOL|PREFORMAT)(?![\w$#])|[^\w\s;/@!<\"])", re.IGNORECASE)
 _COMMENTS = re.compile(r"--[^\n]*|/\*.*?\*/", re.DOTALL)
 _GAP = re.compile(r"(?:[\s\ufeff]+|--[^\n]*|/\*.*?\*/|;|/(?=[ \t\r]*(?:\n|\Z)))*", re.DOTALL)
 #: The end of a transaction, a line of its own or up to its semicolon.
@@ -84,7 +90,8 @@ class SourceStatement:
     """``line`` and ``end``: its first and last line with code. ``code``: its text with every comment blank and
     each string's characters as x, offsets and lines unchanged. ``command``: the SQL*Plus word, if it is one.
     ``unclosed``: a string, quoted name or comment in it runs to the end of the file. ``dash``: it ends in a dash
-    and a statement follows, which SQL*Plus takes for the rest of the command."""
+    and a statement or comment follows, which SQL*Plus takes for the rest of the command, and this module does not.
+    ``skipped``: it ends in a dash, and text after it was taken for the rest of the command, as SQL*Plus does."""
 
     line: int
     end: int
@@ -92,6 +99,7 @@ class SourceStatement:
     command: str | None = None
     unclosed: bool = False
     dash: bool = False
+    skipped: bool = False
 
 
 def _blank(text: str, keep: str = " ") -> str:
@@ -119,11 +127,11 @@ def scan(text: str) -> tuple[list[SourceStatement], str]:
         first = line_at(start)
         if command := _HARMLESS.match(text, start) or _COMMAND.match(text, start):
             word = command.group().upper()
-            at, dash = _command_end(text, start, word)
+            at, dash, skipped = _command_end(text, start, word)
             kept.append(_blank(text[start:at]) if sure else text[start:at])
-            if "word" in command.groupdict() or dash or not sure:
+            if "word" in command.groupdict() or dash or skipped or not sure:
                 first = line_at(at) if dash else first
-                found.append(SourceStatement(first, first, text[start:at], word, dash=dash))
+                found.append(SourceStatement(first, first, text[start:at], word, dash=dash, skipped=skipped))
             continue
         if sure and (ended := _HARMLESS_SQL.match(text, start)):
             at = ended.end()
@@ -135,21 +143,30 @@ def scan(text: str) -> tuple[list[SourceStatement], str]:
         found.append(SourceStatement(first, first + code.rstrip().count("\n"), code, unclosed=unclosed))
 
 
-def _command_end(text: str, start: int, word: str) -> tuple[int, bool]:
-    """(where the SQL*Plus command ends, whether a dash there would make it take the statement after it)."""
-    at, to_line_end = start, bool(_TAKES_THE_LINE.match(word))
+def _command_end(text: str, start: int, word: str) -> tuple[int, bool, bool]:
+    """(where the SQL*Plus command ends, ``dash``, ``skipped``). A line after a dash is left to be read unless it
+    can only be the rest of the command, and any text taken for that rest is reported unless it is a known option."""
+    at, to_line_end, skipped = start, bool(_TAKES_THE_LINE.match(word)), False
     while True:
         end = text.find("\n", at)
         end = len(text) if end < 0 else end
         if not to_line_end:
             stop = _TO_SEMICOLON.match(text, at, end).end()
             if stop < end:
-                return stop, False
+                return stop, False, skipped
         if end == len(text) or not text[at:end].rstrip().endswith("-"):
-            return end, False
-        if _STATEMENT.match(text, end + 1) or _COMMAND.match(text, end + 1):
-            return end, True
+            return end, False, skipped
         at = end + 1
+        after = text.find("\n", at)
+        following = text[at:len(text) if after < 0 else after].strip()
+        if following in ("", "/", ";") or following.startswith("--") or _HARMLESS.match(following):
+            return end, False, skipped                              # SQL*Plus loses nothing that matters here
+        if following.startswith("/*"):                              # the comment may run on: never cut it in two
+            code = _COMMENTS.sub("", following).strip()
+            return end, bool(code), skipped
+        if _STATEMENT.match(following) or _COMMAND.match(following):
+            return end, True, skipped
+        skipped |= bool(re.search(r"\w", following)) and (to_line_end or not _OPTION.match(following))
 
 
 def source_statements(text: str) -> Iterator[SourceStatement]:

@@ -214,11 +214,14 @@ def _unread_findings(unread: Iterable, objects: list[IRObject]) -> list[Readines
         elif u.dash:
             said = ("this command ends in a dash, so SQL*Plus takes the next line as part of it and never runs that "
                     "line; PixelVyne reads the line as a statement of its own")
+        elif u.skipped:
+            said = ("this command ends in a dash, so PixelVyne takes the text after it as part of the command, as "
+                    "SQL*Plus does, and does not read it")
         elif u.partly:
             said = "PixelVyne read this statement only in part, so its result cannot be relied on"
         else:
             said = "PixelVyne does not read this statement, so nothing it does is migrated or checked"
-        if own is None and not u.dash:
+        if own is None and not (u.dash or u.skipped):
             said += ". It names no object of this upload that PixelVyne knows; it is listed here because a finding needs one"
         findings.append(ReadinessFinding(
             severity=SEVERITY_OF[FindingCode.ANALYSIS_INCOMPLETE], code=FindingCode.ANALYSIS_INCOMPLETE,

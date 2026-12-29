@@ -1339,7 +1339,8 @@ class UnreadStatement:
     (ALTER TABLE); ``names``: the name it is about, as written; ``text``: its first line without strings, rows
     or passwords; ``lines``: where it starts, several for the grants, comments and rows of one table;
     ``unclosed``: a string or comment in it runs to the end of the file; ``dash``: a SQL*Plus command that ends
-    in a dash, with a statement on the next line."""
+    in a dash, with a statement or comment on the next line, which is read; ``skipped``: the same with other text,
+    which is not read."""
 
     file: str
     lines: tuple[int, ...]
@@ -1349,6 +1350,7 @@ class UnreadStatement:
     partly: bool = False
     unclosed: bool = False
     dash: bool = False
+    skipped: bool = False
 
 
 #: Listed once for each table, with every line: an upload can hold thousands.
@@ -1368,12 +1370,12 @@ def _unread_statements(filename: str, statements: list[SourceStatement],
         if end is not None and not partly and not statement.unclosed:
             continue
         what, names, text = described(statement)
-        key = (what, names) if _COUNTED.match(what) and not (statement.unclosed or statement.dash) else number
+        key = (what, names) if _COUNTED.match(what) and not (statement.unclosed or statement.dash or statement.skipped) else number
         if key in found:
             found[key] = replace(found[key], lines=(*found[key].lines, statement.line))
         else:
             found[key] = UnreadStatement(filename, (statement.line,), what, names, text, partly, statement.unclosed,
-                                         statement.dash)
+                                         statement.dash, statement.skipped)
     return list(found.values())
 
 

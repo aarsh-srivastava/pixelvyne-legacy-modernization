@@ -308,6 +308,41 @@ def test_a_statement_after_a_command_that_ends_in_a_dash_is_read_and_the_command
     assert unread(EMP + command + "\nREM\n" + F) == []
 
 
+@pytest.mark.parametrize("command", ["REM ----", "PROMPT -", "SET UNDERLINE -"])
+@pytest.mark.parametrize("after, names, listed", [
+    ("/* staff */ CREATE TABLE b (x NUMBER);\n", ["emp", "b"], True),
+    ("  /* a */ /* b */ CREATE TABLE b (x NUMBER);\n", ["emp", "b"], True),
+    ("/* it's old:\nCREATE TABLE old (x NUMBER);\n*/\nCREATE TABLE b (x NUMBER);\n", ["emp", "b"], True),
+    ("/* staff */\nCREATE TABLE b (x NUMBER);\n", ["emp", "b"], False),
+    ("-- staff\nCREATE TABLE b (x NUMBER);\n", ["emp", "b"], False),
+    ("\nCREATE TABLE b (x NUMBER);\n", ["emp", "b"], False),
+    (" \t\r\nCREATE TABLE b (x NUMBER);\n", ["emp", "b"], False),
+    ("/\nCREATE TABLE b (x NUMBER);\n", ["emp", "b"], False),
+])
+def test_a_comment_or_blank_line_after_a_dash_is_not_taken_out(command, after, names, listed):
+    """A comment is never cut in two, and a line that holds nothing gives no warning."""
+    text = EMP + command + "\n" + after
+    assert sorted(o.name for o in parse_sources_detailed({"1.sql": text}).objects) == sorted(names)
+    assert unread(text) == ([(command.split()[0], 2)] if listed else [])
+
+
+@pytest.mark.parametrize("command", ["REM ----", "PROMPT -", "SET UNDERLINE -"])
+@pytest.mark.parametrize("after", ["EXPLAIN PLAN FOR SELECT 1 FROM dual;", "FLASHBACK TABLE emp TO BEFORE DROP;",
+                                   "NOAUDIT SELECT ON emp;", "ADMINISTER KEY MANAGEMENT SET KEY;", "some_new_word emp;"])
+def test_no_text_after_a_dash_is_lost_without_a_word(command, after):
+    """Also a word this module does not know: it is not read, and the command says so."""
+    text = EMP + command + "\n" + after + "\n"
+    assert (command.split()[0], 2) in unread(text)
+    assert any(f.line == 2 and "ends in a dash" in f.detail for f in findings(text))
+
+
+@pytest.mark.parametrize("text", [
+    "COLUMN n -\n  FORMAT 999 -\n  HEADING 'N'\n", "TTITLE LEFT 'a' -\n  'b' -\n  SKIP 2\n", "PROMPT ---\n=====\n",
+    "SET PAGESIZE 0 -\nLINESIZE 200\n"])
+def test_the_known_rest_of_a_command_gives_no_warning(text):
+    assert unread(EMP + text) == []
+
+
 @pytest.mark.parametrize("text, lost", [
     (F.replace("END;\n/", "END; INSERT INTO emp VALUES (1, 1);\n/"), [("INSERT", 6)]),
     ("CREATE FUNCTION g RETURN NUMBER IS BEGIN RETURN 1; END; CREATE TABLE q (x NUMBER);\n", [("CREATE TABLE", 1)]),
