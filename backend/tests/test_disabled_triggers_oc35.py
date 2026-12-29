@@ -184,6 +184,74 @@ def test_statements_run_as_text(script, off):
     assert stopped(trigger() + script) == ({"emp_trg"} if off else set())
 
 
+def loop(verb: str, query: str = "SELECT trigger_name FROM user_triggers", record: str = "r") -> str:
+    return (f"FOR {record} IN ({query}) LOOP\n{RUN}'ALTER TRIGGER \"' || {record}.trigger_name || '\" {verb}';\n"
+            "END LOOP;\n")
+
+
+ON_TEXT = f"{RUN}'ALTER TRIGGER emp_trg ENABLE';"
+WHERE = "SELECT trigger_name FROM user_triggers WHERE "
+S = "DECLARE s VARCHAR2(99);\n"
+
+
+@pytest.mark.parametrize("script, off", [
+    # substitution variables
+    ("DEFINE act = DISABLE\n" + block(f"{RUN}'ALTER TRIGGER emp_trg &act';"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg &&act.';"), True),
+    (block(f"s := 'ALTER TRIGGER emp_trg &act';\n{RUN}s;", S), True),
+    (block(f"{RUN}'&stmt';"), True),
+    (block(f"{RUN}&stmt;"), True),
+    (block("&stmt;"), True),
+    ("EXEC DBMS_UTILITY.EXEC_DDL_STATEMENT('ALTER TRIGGER emp_trg &1')\n", True),
+    ("ALTER TRIGGER emp_trg &act;\n", True),
+    ("&stmt;\n", True),
+    ("SET DEFINE ^\n" + block(f"{RUN}'ALTER TRIGGER emp_trg ^act';"), True),
+    ("SET ECHO ON DEFINE OFF\nSET DEFINE ON\n" + block(f"{RUN}'ALTER TRIGGER emp_trg &act';"), True),
+    ("INSERT INTO emp (emp_id, ename) VALUES (1, 'R&D');\n", False),
+    (block("INSERT INTO emp (emp_id, ename) VALUES (1, 'A&B');"), False),
+    (block(f"{RUN}'INSERT INTO emp (ename) VALUES (''A&B'')';"), False),
+    (block(f"{RUN}'A&B';"), True),
+    ("SET DEFINE OFF\n" + block(f"{RUN}'A&B';"), False),
+    # an error before ENABLE leaves the trigger off
+    (OFF + block(LOAD + ON_TEXT), True),
+    (OFF + block(ON_TEXT), False),
+    (OFF + block(f"NULL;\n{RUN}'ALTER TABLE dept ENABLE ALL TRIGGERS';\n{ON_TEXT}"), True),   # no trigger there
+    (OFF + block(f"{RUN}'ALTER TABLE emp ENABLE ALL TRIGGERS';\n{ON_TEXT}"), False),
+    (OFF + block(ON_TEXT, "DECLARE n NUMBER(1) := 10;\n"), True),
+    # one variable, read where it is used
+    (block(f"s := 'ALTER TRIGGER emp_trg DISABLE';\n{RUN}s;\n{LOAD}s := 'ALTER TRIGGER emp_trg ENABLE';\n{RUN}s;", S),
+     False),
+    (block(f"s := 'ALTER TRIGGER emp_trg ENABLE';\n{RUN}s;\ns := 'ALTER TRIGGER emp_trg DISABLE';\n{RUN}s;", S), True),
+    (block(f"s := 'DROP TABLE a';\n{RUN}s;\ns := 'DROP TABLE b';\n{RUN}s;", S), False),
+    (block(f"s := 'ALTER TRIGGER emp_trg DISABLE';\nIF x = 1 THEN s := 'ALTER TRIGGER emp_trg ENABLE'; END IF;\n{RUN}s;",
+           S), True),
+    (block("s := 'ALTER TRIGGER emp_trg DISABLE';\nDECLARE s VARCHAR2(99) := 'ALTER TRIGGER emp_trg ENABLE';\n"
+           f"BEGIN NULL; END;\n{RUN}s;", S), True),
+    # a loop that disables, and the same loop that enables
+    (block(loop("DISABLE") + LOAD + loop("ENABLE")), False),
+    (block(loop("DISABLE")) + LOAD + block(loop("ENABLE", record="t")), False),
+    (block(loop("DISABLE")), True),
+    (block(loop("ENABLE") + loop("DISABLE")), True),
+    (block(loop("DISABLE")) + block(LOAD + loop("ENABLE")), True),
+    (OFF + block(loop("DISABLE") + loop("ENABLE")), True),                     # the loop may leave it out
+    (block(loop("DISABLE") + loop("ENABLE", WHERE + "table_name = 'DEPT'")), True),
+    (block(loop("DISABLE", WHERE + "status = 'ENABLED'") + loop("ENABLE", WHERE + "status = 'ENABLED'")), True),
+    (block(loop("DISABLE") + f"IF x = 1 THEN\n{loop('ENABLE')}END IF;"), True),
+    (block(f"FOR t IN (SELECT st FROM todo) LOOP\n{RUN}t.st;\nEND LOOP;"), True),
+])
+def test_substitution_errors_and_reused_variables(script, off):
+    assert stopped(trigger() + script) == ({"emp_trg"} if off else set())
+
+
+def test_a_query_that_calls_a_function_that_disables_counts():
+    function = ("CREATE OR REPLACE FUNCTION off_f(t IN VARCHAR2) RETURN NUMBER IS\n  PRAGMA AUTONOMOUS_TRANSACTION;\n"
+                f"BEGIN\n  {RUN}'ALTER TABLE ' || t || ' DISABLE ALL TRIGGERS';\n  RETURN 1;\nEND off_f;\n/\n")
+    for script in ("SELECT off_f('emp') FROM dual;\n", "INSERT INTO dept (dept_id) VALUES (off_f('emp'));\n",
+                   "CALL off_f('emp') INTO :x;\n", "UPDATE dept SET dept_id = legacy.off_f('emp');\n"):
+        assert stopped(trigger() + function + script) == {"emp_trg"}, script
+    assert stopped(trigger() + function + "GRANT EXECUTE ON off_f TO hr;\nSELECT dept_id FROM dept;\n") == set()
+
+
 def test_text_in_random_pieces_is_never_missed():
     """ALTER ... DISABLE cut at random places into literals, constants, variables, CASE and calls."""
     for seed in range(1500):
