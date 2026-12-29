@@ -229,7 +229,8 @@ def test_the_same_names_outside_strings_are_still_dependencies():
     sources = {**_QUOTED_SOURCES, "q.sql": _proc("q", f"  v := q'[it's]';\n{body}")}
     by_id = {o.object_id: o for o in parse_sources(sources)}
     assert by_id["procedure:legacy.q"].depends_on == [
-        "package:legacy.util", "procedure:legacy.log_run", "sequence:legacy.audit_seq", "table:legacy.staging",
+        "package:legacy.util", "procedure:legacy.log_run", "procedure:legacy.util.flush",   # closed by a plain END
+        "sequence:legacy.audit_seq", "table:legacy.staging",
     ]
 
 

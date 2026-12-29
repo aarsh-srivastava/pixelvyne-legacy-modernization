@@ -16,6 +16,7 @@ from typing import Iterable
 from app.config import settings
 from app.contracts import (
     IRObject,
+    MigrationInputError,
     ObjectType,
     Param,
     ParamMode,
@@ -1106,6 +1107,127 @@ def extract_oracle_features(source: str) -> list[str]:
 
     return sorted(features)
 
+class PackageBodyError(ValueError):
+    """A package body in which PixelVyne cannot tell where a routine ends.
+
+    Leaving the routine out would hide it, and guessing its end would cut or join code, so the
+    upload is refused, naming the package, the routine and the place."""
+
+    def __init__(self, routine: str, start: int, problem: str):
+        self.routine, self.start, self.problem = routine, start, problem
+        super().__init__(f"cannot tell where {routine} ends: {problem}")
+
+
+_PACKAGE_BODY = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?PACKAGE\s+BODY\b", re.IGNORECASE)
+_BODY_TOKEN = re.compile(r'"[^"]*"|[\w$#]+|[;().]')
+_ROUTINE = ("FUNCTION", "PROCEDURE")
+_BLOCK_OPENERS = ("BEGIN", "CASE", "IF", "LOOP")     # each is closed by one END (END IF, END LOOP, END CASE, END)
+_MAX_NESTED_ROUTINES = 50
+
+
+class _BodyReader:
+    """Reads the structure of one package body, comments and strings masked: which routines it
+    implements and where each one ends. One pass over the words; layout does not matter."""
+
+    def __init__(self, masked: str):
+        self.tokens = list(_BODY_TOKEN.finditer(masked))
+        self.words = [m.group() if m.group().startswith('"') else m.group().upper() for m in self.tokens]
+
+    def word(self, i: int) -> str:
+        return self.words[i] if i < len(self.words) else ""
+
+    def fail(self, routine: int, problem: str):
+        raise PackageBodyError(f"{self.word(routine).lower()} {self.tokens[routine + 1].group()}"
+                               if routine + 1 < len(self.tokens) else "a routine",
+                               self.tokens[routine].start(), problem)
+
+    def after_semicolon(self, i: int) -> int:
+        """The first word after the statement's semicolon (one inside brackets does not count)."""
+        depth = 0
+        while i < len(self.words):
+            word = self.words[i]
+            depth += (word == "(") - (word == ")")
+            i += 1
+            if word == ";" and depth <= 0:
+                break
+        return i
+
+    def routine(self, first: int, nested: int = 0) -> tuple[int, bool]:
+        """(index after the routine's last semicolon, implemented?) for the one starting at ``first``.
+        A forward declaration (no IS or AS) is not an implementation."""
+        if nested > _MAX_NESTED_ROUTINES:
+            self.fail(first, f"routines are nested more than {_MAX_NESTED_ROUTINES} deep")
+        i, depth = first + 2, 0
+        while depth > 0 or self.word(i) not in ("IS", "AS", ";"):
+            if i >= len(self.words):
+                self.fail(first, "its heading never ends")
+            depth += (self.words[i] == "(") - (self.words[i] == ")")
+            i += 1
+        if self.words[i] == ";":
+            return i + 1, False
+        i += 1
+        if self.word(i) in ("LANGUAGE", "EXTERNAL"):                 # a call specification has no block
+            return self.after_semicolon(i), True
+        while self.word(i) != "BEGIN":                               # declarations, local routines included
+            if i >= len(self.words) or self.words[i] == "END":
+                self.fail(first, "it has no BEGIN")
+            i = self.routine(i, nested + 1)[0] if self.words[i] in _ROUTINE else self.after_semicolon(i)
+        return self.block_end(first, i), True
+
+    def block_end(self, first: int, i: int) -> int:
+        opened = 0
+        while i < len(self.words):
+            word, before = self.words[i], self.words[i - 1]
+            if before != ".":                                        # rec.end is a name
+                if word in _BLOCK_OPENERS and before != "END":
+                    opened += 1
+                elif word == "END":
+                    opened -= 1
+                    if opened == 0:
+                        break
+            i += 1
+        else:
+            self.fail(first, "its BEGIN has no matching END")
+        i += 1
+        if self.word(i) != ";":
+            if oracle_canonical(self.tokens[i].group() if i < len(self.tokens) else "") != oracle_canonical(
+                    self.tokens[first + 1].group()):
+                self.fail(first, "the END that closes it is followed by something other than its name")
+            i += 1
+        if self.word(i) != ";":
+            self.fail(first, "the END that closes it has no semicolon")
+        return i + 1
+
+    def members(self) -> list[tuple[int, int]]:
+        """(first, last) token of every routine the body implements, in order."""
+        i = 0
+        while i < len(self.words) and self.words[i] not in ("IS", "AS"):
+            i += 1
+        i += 1
+        found = []
+        while i < len(self.words) and self.words[i] not in ("BEGIN", "END"):     # initialisation, or the end
+            if self.words[i] in _ROUTINE and i + 1 < len(self.words):
+                first = i
+                i, implemented = self.routine(first)
+                if implemented:
+                    found.append((first, i - 1))
+            else:
+                i = self.after_semicolon(i)
+        return found
+
+
+def _members_by_end_name(source: str) -> list[tuple[int, int, str, str]]:
+    """The layout-bound reading: ``END <name>;`` on its own line closes the routine. Used only for a
+    body whose structure cannot be read, and only when it leaves no routine out."""
+    found = []
+    for match in re.finditer(r'^[ \t]*(FUNCTION|PROCEDURE)\s+("[^"]+"|[\w$#]+)(?![\w$#])', source, re.I | re.M):
+        end = re.compile(rf"^\s*END\s+{re.escape(match.group(2))}\s*;", re.I | re.M).search(source, match.end())
+        if end and re.search(r"\b(?:IS|AS)\b", source[match.start():end.end()], re.I):
+            found.append((match.start(), end.end(), match.group(1).upper(), match.group(2)))
+    return found
+
+
 def extract_package_members(
     source: str,
 ) -> list[dict]:
@@ -1114,70 +1236,47 @@ def extract_package_members(
     Each returned member contains its kind, name and complete source block.
     Package specifications are intentionally not used: implementations in
     the body are the source of truth for member IR objects.
-    """
-        # The merged package source contains both the specification
-    # and body. Extract members only from the package body.
-    body_match = re.search(
-        r"\bCREATE\s+(?:OR\s+REPLACE\s+)?"
-        r"(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?"
-        r"PACKAGE\s+BODY\b",
-        source,
-        re.IGNORECASE,
-    )
 
+    A routine ends at the END that closes its block, named or not, on any line. One declared
+    inside another routine is part of that routine, not a member. Raises PackageBodyError when a
+    routine's end cannot be found: it is never left out silently.
+    """
+    body_match = _PACKAGE_BODY.search(source)
     if not body_match:
         return []
-
     source = source[body_match.start():]
 
-    members = []
+    try:
+        masked = mask_oracle(source, keep_positions=True)
+    except ValueError:
+        masked = source                     # an unclosed string or comment: read as written
+    reader = _BodyReader(masked)
+    try:
+        spans = []
+        for first, last in reader.members():
+            start = reader.tokens[first].start()
+            line_start = source.rfind("\n", 0, start) + 1
+            if not source[line_start:start].strip(" \t"):
+                start = line_start          # the indentation belongs to the member
+            spans.append((start, reader.tokens[last].end(), reader.words[first], reader.tokens[first + 1].group()))
+    except PackageBodyError as exc:
+        spans = _members_by_end_name(source)
+        named = {oracle_canonical(m.group(1)) for m in re.finditer(
+            r'\b(?:FUNCTION|PROCEDURE)\s+("[^"]+"|[\w$#]+)', masked, re.I)}
+        if named - {oracle_canonical(token) for *_, token in spans}:
+            raise PackageBodyError(exc.routine, body_match.start() + exc.start, exc.problem) from None
 
-    # Match routine declarations at the beginning of a package-body line.
-    member_pattern = re.compile(
-        r"""
-        ^[ \t]*
-        (?P<kind>FUNCTION|PROCEDURE)
-        \s+
-        (?P<name>"[^"]+"|[\w$#]+)
-        (?![\w$#])   # not \b, which never follows a closing quote: "Mx" was dropped (v11)
-        """,
-        re.IGNORECASE | re.MULTILINE | re.VERBOSE,
-    )
-
-    for match in member_pattern.finditer(source):
-        kind = match.group("kind").upper()
-        name = normalize_name(match.group("name"))
-        token = match.group("name")
-
-        # Find the end of this routine implementation.
-        end_pattern = re.compile(
-            rf"^\s*END\s+{re.escape(match.group('name'))}\s*;",
-            re.IGNORECASE | re.MULTILINE,
-        )
-
-        end_match = end_pattern.search(source, match.end())
-
-        if not end_match:
-            continue
-
-        member_source = source[match.start():end_match.end()]
-
-        # Only accept actual implementations containing IS or AS.
-        if not re.search(r"\b(?:IS|AS)\b", member_source, re.IGNORECASE):
-            continue
-
-        members.append(
-            {
-                "kind": kind,
-                "name": name,
-                "declared": oracle_canonical(token),
-                "source": member_source,
-                # Offset of the member in the source passed in (for line numbers).
-                "start": body_match.start() + match.start(),
-            }
-        )
-
-    return members
+    return [
+        {
+            "kind": kind,
+            "name": normalize_name(token),
+            "declared": oracle_canonical(token),
+            "source": source[start:end],
+            # Offset of the member in the source passed in (for line numbers).
+            "start": body_match.start() + start,
+        }
+        for start, end, kind, token in spans
+    ]
 
 # ---------------------------------------------------------------------------
 # 8. Main parser
@@ -1449,7 +1548,13 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         )
             # Extract implemented functions and procedures from package bodies.
         if kind in {"PACKAGE", "PACKAGE BODY"}:
-            for member in extract_package_members(source):
+            try:
+                members = extract_package_members(source)
+            except PackageBodyError as exc:
+                place = _member_location(item, exc.start)
+                raise MigrationInputError(f"{place.file} line {place.line}: PixelVyne cannot tell where {exc.routine} "
+                                          f"ends in package {name}: {exc.problem}. Nothing was migrated.") from None
+            for member in members:
                 member_kind = member["kind"]
                 member_name = member["name"]
                 member_source = member["source"]
