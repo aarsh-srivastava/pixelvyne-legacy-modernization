@@ -281,6 +281,11 @@ def test_what_is_not_understood_stops_the_package_with_its_place(statement):
     assert found and found[0].line is not None and found[0].text
 
 
+def test_code_nested_too_deeply_is_not_understood():
+    report = readiness(package(stmt="x := " + "(" * 20000 + "1" + ")" * 20000 + ";"))
+    assert GOOD in report.cannot_proceed and any("nested too deeply" in f.detail for f in report.findings)
+
+
 def test_the_reason_names_the_routine_and_the_line():
     result = run({"a.sql": package(stmt="x := nope;") + CALLER})
     assert statuses(result)[GOOD] == "not_converted" and result.outcome(GOOD).blocked_by == [A]

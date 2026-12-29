@@ -52,6 +52,7 @@ EXCEPTIONS: frozenset[str] = frozenset("""
     TIMEOUT_ON_RESOURCE TOO_MANY_ROWS USERENV_COMMITSCN_ERROR VALUE_ERROR ZERO_DIVIDE
 """.split())
 _MANY = 200
+_TOO_DEEP = "it is nested too deeply"
 _TAGS = itertools.count(1)
 #: Built-in functions: name -> (fewest, most arguments).
 _BUILTIN = {"NVL": (2, 2), "COALESCE": (2, _MANY), "NULLIF": (2, 2), "GREATEST": (1, _MANY), "LEAST": (1, _MANY),
@@ -181,6 +182,8 @@ class World:
                 self._read[key] = read()
             except NotUnderstood as exc:
                 self._read[key] = exc
+            except RecursionError:
+                self._read[key] = NotUnderstood(0, _TOO_DEEP)
         found = self._read[key]
         if isinstance(found, NotUnderstood):
             raise NotUnderstood(at, f"uses {what}, which PixelVyne does not fully understand: {found.why}")
@@ -2129,8 +2132,8 @@ def read_body(world: World, obj: IRObject, source: str, masked: str, spec: Scope
                 _body_routine(reader)
             else:
                 reader.declaration()
-        except NotUnderstood as exc:
-            yield reader.at[start], exc
+        except (NotUnderstood, RecursionError) as exc:
+            yield reader.at[start], _cause(exc, reader.at[start])
             return                                            # what follows may only fail because of this
     try:
         if reader.word() == "BEGIN":
@@ -2139,8 +2142,12 @@ def read_body(world: World, obj: IRObject, source: str, masked: str, spec: Scope
             _finished(reader)
         else:
             package_end(reader, name)
-    except NotUnderstood as exc:
-        yield -1, exc
+    except (NotUnderstood, RecursionError) as exc:
+        yield -1, _cause(exc, reader.at[-1])
+
+
+def _cause(exc: Exception, at: int) -> NotUnderstood:
+    return exc if isinstance(exc, NotUnderstood) else NotUnderstood(at, _TOO_DEEP)
 
 
 def _body_routine(reader: Reader) -> None:
