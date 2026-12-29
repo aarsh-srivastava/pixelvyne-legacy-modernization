@@ -114,6 +114,12 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   is never looked for where the map puts `hr`. In the target, a key is compared by the PostgreSQL schema and
   table it leads to: one into a schema that is merely called `hr`, while the map puts `hr` in `hr_target`, is a
   difference, and so is one to `hr_target."Dept"`.
+* **Columns.** Oracle types are read as they are written: `LONG` is `text`, `BINARY_DOUBLE` is `double precision`
+  and `BINARY_FLOAT` is `real` in the target; a `numeric` column there is a difference that stops the run. A column
+  PixelVyne has no approved rule for makes its table `needs_human`, whatever the target holds, and blocks what uses
+  the table: `RAW`, `TIMESTAMP WITH TIME ZONE`, an identity or computed column, a `COLLATE` clause, and a quoted
+  name that is not the plain upper-case one (`"Amount"`, `"UNIT PRICE"`; `"AMOUNT"` is `amount`). A target column
+  that generates its own values where the Oracle column does not is a difference too.
 * **Readiness** stops a table whose foreign key references a table of an unmapped schema, or does not tell its table, and everything that
   uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table,
   or each table the key may mean as an unresolved reference.

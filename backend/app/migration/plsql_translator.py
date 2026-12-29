@@ -173,6 +173,27 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
     raise ValueError(f"Oracle type {raw} has no rule")
 
 
+#: SQLGlot reads LONG as a whole number and the binary types as other ones: these are taken from the text.
+_AS_WRITTEN = re.compile(r"\s*(LONG|BINARY_DOUBLE|BINARY_FLOAT)(?![\w$#.])", re.I)
+
+
+def text_for_types(source: str) -> str:
+    """``source`` with comments and strings blanked in place, for column_type_as_written."""
+    from app.migration.features import mask_oracle   # features reads this module's column types
+
+    try:
+        return mask_oracle(source, keep_positions=True)
+    except ValueError:
+        return source
+
+
+def column_type_as_written(column: exp.ColumnDef, text: str) -> str:
+    """The Oracle type of a parsed column. ``text``: the source it was parsed from, through text_for_types."""
+    end = column.this.meta.get("end")
+    written = _AS_WRITTEN.match(text, end + 1) if end is not None else None
+    return written.group(1).upper() if written else column.args["kind"].sql(dialect="oracle")
+
+
 def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
     """{"table.column": Oracle type} from Oracle CREATE TABLE statements.
 
@@ -190,6 +211,7 @@ def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
             statements = sqlglot.parse(source, read="oracle")
         except sqlglot.errors.ParseError:
             continue
+        text = text_for_types(source)
         for stmt in statements:
             if isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE":
                 schema = stmt.this
@@ -198,7 +220,7 @@ def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
                 owner = owner.name.lower() if owner is not None else upload
                 for col in getattr(schema, "expressions", []):
                     if table and isinstance(col, exp.ColumnDef) and col.args.get("kind") is not None:
-                        kind = col.args["kind"].sql(dialect="oracle")
+                        kind = column_type_as_written(col, text)
                         columns[f"{owner}.{table}.{col.name.lower()}"] = kind
                         if owner == upload:
                             columns[f"{table}.{col.name.lower()}"] = kind
