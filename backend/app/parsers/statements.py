@@ -7,8 +7,9 @@ can name whatever was not read. It decides nothing about what a statement means.
 A statement ends where Oracle's own tools end it: SQL at a semicolon or a line with only ``/``, a PL/SQL unit
 at a line with only ``/``. Two endings are taken although the tools need more, because the text after them is
 certainly a new statement: a line that starts with CREATE, and in a PL/SQL unit a line after a semicolon that
-starts with ALTER, GRANT and the like (reserved words, which start no PL/SQL statement). A SQL*Plus command is
-one line, and only where a statement could start.
+starts with ALTER, GRANT and the like (reserved words, which start no PL/SQL statement), with INSERT and the
+like outside every BEGIN ... END, or with anything once a routine's last block is closed (``_Blocks``). A SQL*Plus
+command is one line, and only where a statement could start.
 """
 
 from __future__ import annotations
@@ -50,6 +51,16 @@ _PLSQL = re.compile(
 _WITH_PLSQL = re.compile(r"(?<![\w$#])WITH\s+(?:FUNCTION|PROCEDURE)\s", re.IGNORECASE)
 _NEW_STATEMENT = re.compile(
     r"\s*?\n[ \t]*(?:(?:ALTER|DROP|GRANT|REVOKE|TRUNCATE)\s+[\w\"]|COMMENT\s+ON\s)", re.IGNORECASE)
+#: The same between two blocks, where PL/SQL allows declarations only.
+_OUTSIDE_BLOCKS = re.compile(
+    r"\s*?\n[ \t]*(?:(?:INSERT|UPDATE|DELETE|MERGE|SELECT|LOCK|DECLARE|COMMIT|ROLLBACK|SAVEPOINT)(?![\w$#])|<<|@)",
+    re.IGNORECASE)
+_ANYTHING = re.compile(r"\s*?\n\s*\S")
+_HOLDS_ROUTINES = re.compile(rf"\s*CREATE\s+{_MODIFIERS}(?:PACKAGE|TYPE|LIBRARY|JAVA|AND|NOFORCE)(?![\w$#])", re.IGNORECASE)
+_BLOCK_WORD = re.compile(
+    r"\"[^\"]*\"|(?<![\w$#.])(?:(?P<skip>END\s+(?:IF|LOOP))|(?P<close>END(?:\s+CASE)?)|(?P<open>BEGIN|CASE)"
+    r"|(?P<routine>FUNCTION|PROCEDURE)|(?P<compound>COMPOUND\s+TRIGGER))(?![\w$#])", re.IGNORECASE)
+_BODY = re.compile(r"(?<![\w$#])(?:IS|AS)(?![\w$#])", re.IGNORECASE)
 _LISTS_PRIVILEGES = re.compile(r"\s*(?:GRANT|REVOKE|AUDIT|NOAUDIT)(?![\w$#])", re.IGNORECASE)
 
 
@@ -106,10 +117,43 @@ def source_statements(text: str) -> Iterator[SourceStatement]:
     return iter(scan(text)[0])
 
 
+class _Blocks:
+    """Where a PL/SQL unit stands, read one semicolon at a time. ``finished``: it closed as many outermost
+    blocks as it holds routines (one declared ahead, ``FUNCTION g RETURN NUMBER;``, has no block)."""
+
+    def __init__(self, head: str):
+        self.depth = self.closed = 0
+        self.routines = 0 if re.match(rf"\s*CREATE\s+{_MODIFIERS}(?:FUNCTION|PROCEDURE)\b", head, re.IGNORECASE) else 1
+        self.many = bool(_HOLDS_ROUTINES.match(head))      # a package's own BEGIN may follow its routines
+
+    def read(self, code: str) -> None:
+        body = max((m.start() for m in _BODY.finditer(code)), default=-1)
+        for word in _BLOCK_WORD.finditer(code):
+            if word.group("open"):
+                self.depth += 1
+            elif word.group("close"):
+                self.closed += self.depth == 1
+                self.depth = max(self.depth - 1, 0)
+            elif word.group("routine"):
+                self.routines += body >= word.end()
+            elif word.group("compound"):
+                self.many = True
+
+    def next_is_new(self, after: str) -> bool:
+        if _NEW_STATEMENT.match(after):
+            return True
+        if self.depth:
+            return False
+        return bool((not self.many and self.closed >= self.routines and _ANYTHING.match(after))
+                    or _OUTSIDE_BLOCKS.match(after))
+
+
 def _one(text: str, start: int) -> tuple[int, str, bool]:
     """(end offset, masked code, unclosed) of the statement that starts at ``start``."""
     out: list[str] = []
     at, plsql, unclosed, size = start, None, False, len(text)
+    blocks: _Blocks | None = None
+    read = 0                                # the pieces of ``out`` that ``blocks`` has read
     while token := _TOKEN.search(text, at):
         out.append(text[at:token.start()])
         written, end = token.group(), token.end()
@@ -123,10 +167,18 @@ def _one(text: str, start: int) -> tuple[int, str, bool]:
             out.append(written)
             if plsql is None:
                 head = "".join(out)
-                plsql = bool(_PLSQL.match(head) or _WITH_PLSQL.search(head))
-            after = _GAP_ONLY.match(text, end).end() if plsql else end
-            if not plsql or _NEW_STATEMENT.match(_line_break_before(text, end, after) + text[after:after + 200]):
+                blocks = _Blocks(head) if _PLSQL.match(head) else None
+                plsql = blocks is not None or bool(_WITH_PLSQL.search(head))
+            if not plsql:
                 return end, "".join(out), unclosed
+            after = _GAP_ONLY.match(text, end).end()
+            following = _line_break_before(text, end, after) + text[after:after + 200]
+            if blocks:
+                blocks.read("".join(out[read:]))
+                read = len(out)
+            if blocks.next_is_new(following) if blocks else _NEW_STATEMENT.match(following):
+                if not _SLASH_LINE.match(following):
+                    return end, "".join(out), unclosed
         elif token.group("q"):
             close = _Q_CLOSE.get(token.group("q"), token.group("q")) + "'"
             stop = text.find(close, end)
@@ -148,6 +200,7 @@ def _one(text: str, start: int) -> tuple[int, str, bool]:
     return size, "".join(out), unclosed
 
 
+_SLASH_LINE = re.compile(r"\s*/[ \t\r]*(?:\n|\Z)")
 _GAP_ONLY = re.compile(r"(?:\s+|--[^\n]*|/\*.*?\*/)*", re.DOTALL)
 
 

@@ -128,6 +128,41 @@ def test_a_statement_read_as_part_of_another_is_listed(text, lost):
     assert unread(text) == lost
 
 
+TRIGGER = "CREATE TRIGGER trg BEFORE INSERT ON emp FOR EACH ROW\nBEGIN\n  IF 1 = 1 THEN\n    NULL;\n  END IF;\nEND;\n"
+NESTED = ("CREATE FUNCTION f RETURN NUMBER IS\n  FUNCTION g RETURN NUMBER;\n  FUNCTION g RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n"
+          "  END;\nBEGIN\n  DELETE FROM emp;\n  UPDATE emp SET n = CASE WHEN n = 1 THEN 2 END;\n  RETURN g;\nEND f;\n")
+PACKAGE = ("CREATE PACKAGE BODY p IS\n  PROCEDURE a IS\n  BEGIN\n    NULL;\n  END;\n  PROCEDURE b IS\n  BEGIN\n"
+           "    CASE 1 WHEN 1 THEN NULL;\n    END CASE;\n    INSERT INTO emp VALUES (1, 1);\n  END;\nBEGIN\n  a;\nEND;\n")
+
+
+@pytest.mark.parametrize("unit", [TRIGGER, NESTED, PACKAGE, "BEGIN\n  NULL;\nEND;\n"], ids=["trigger", "nested", "package", "block"])
+@pytest.mark.parametrize("after, what", [
+    ("INSERT INTO emp VALUES (1, 1);", "INSERT"), ("UPDATE emp SET n = 1;", "UPDATE"), ("SELECT 1 FROM dual;", "SELECT"),
+    ("DECLARE\n  x NUMBER;\nBEGIN\n  NULL;\nEND;\n/", "anonymous block"), ("ALTER TABLE emp ADD (z NUMBER);", "ALTER TABLE"),
+    ("COMMENT ON TABLE emp IS 'x';", "COMMENT ON TABLE"), ("CREATE TABLE b (x NUMBER);", "CREATE TABLE"), ("@x.sql", "@")])
+def test_code_after_a_unit_without_its_slash_is_listed(unit, after, what):
+    parsed = parse_sources_detailed({"1.sql": EMP + unit + after + "\n"})
+    line = (EMP + unit).count("\n") + 1
+    # after a block the parser does find a CREATE; after a routine it takes it for part of the routine
+    read = any(o.object_id == "table:legacy.b" and parsed.locations[o.object_id].line == line for o in parsed.objects)
+    assert read != ((what, line) in [(u.what, u.lines[-1]) for u in parsed.unread])
+
+
+@pytest.mark.parametrize("unit", [TRIGGER, NESTED])
+@pytest.mark.parametrize("after, what", [
+    ("BEGIN\n  NULL;\nEND;\n/", "anonymous block"), ("EXEC f", "EXEC"), ("FROBNICATE x;", "FROBNICATE")])
+def test_anything_after_a_finished_routine_without_its_slash_is_listed(unit, after, what):
+    assert unread(EMP + unit + after + "\n") == [(what, (EMP + unit).count("\n") + 1)]
+
+
+def test_a_unit_with_its_slash_is_one_statement():
+    compound = ("CREATE TRIGGER c FOR INSERT ON emp COMPOUND TRIGGER\n  BEFORE STATEMENT IS\n  BEGIN\n    NULL;\n  END BEFORE STATEMENT;\n"
+                "  AFTER STATEMENT IS\n  BEGIN\n    DELETE FROM emp;\n  END AFTER STATEMENT;\nEND;\n")
+    query = "CREATE VIEW w AS WITH FUNCTION g RETURN NUMBER IS\nBEGIN\n  RETURN 1;\nEND;\nSELECT g x FROM dual;\n"
+    for unit in (TRIGGER, NESTED, PACKAGE, compound, query):
+        assert len(list(source_statements(unit + "/\n"))) == 1, unit
+
+
 def test_an_object_cut_short_is_listed():
     """The parser ends a view at a line that ends in a semicolon, also inside a string."""
     text = EMP + "CREATE VIEW v AS SELECT 'a;\nb' x FROM emp;\n"
