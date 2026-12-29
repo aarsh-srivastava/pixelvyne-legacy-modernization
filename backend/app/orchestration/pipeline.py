@@ -199,7 +199,9 @@ def failure_paths(graph, root: str) -> dict[str, list[str]]:
     """Everything that depends on ``root``, each with the path from root to it (root first).
 
     The same reach as DependencyGraph.downstream (G5): uses links followed backwards, and a
-    trigger reached by the writers of its table, not by everything that reads the table.
+    trigger reached by the writers of its table, not by everything that reads the table. The table or view
+    itself is only on the way there: it works without its trigger, so it is not in the result unless it also
+    uses what failed (a view passes when its INSTEAD OF trigger fails; what writes through it does not).
     """
     users: dict[str, set[str]] = defaultdict(set)
     writers: dict[str, set[str]] = defaultdict(set)
@@ -221,7 +223,8 @@ def failure_paths(graph, root: str) -> dict[str, list[str]]:
             if nxt == root or (nxt, flag) in seen:
                 continue
             seen.add((nxt, flag))
-            paths.setdefault(nxt, [*path, nxt])
+            if not flag:
+                paths.setdefault(nxt, [*path, nxt])
             queue.append((nxt, flag, [*path, nxt]))
     return paths
 

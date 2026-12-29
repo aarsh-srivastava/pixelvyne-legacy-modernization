@@ -107,7 +107,7 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
 * **Readiness** stops a table whose foreign key references a table of an unmapped schema, and everything that
   uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table.
   A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
-  (`UNSUPPORTED_TABLE`). A table is not stopped only because its trigger is: the trigger and the code that
+  (`UNSUPPORTED_TABLE`). A table or view is not stopped only because its trigger is: the trigger and the code that
   fires it are.
 * **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
   routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or

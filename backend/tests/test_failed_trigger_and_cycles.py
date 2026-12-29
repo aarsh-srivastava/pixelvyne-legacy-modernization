@@ -138,6 +138,39 @@ def test_nothing_that_can_fire_a_failed_trigger_passes(form, how):
     passed(result, "function:legacy.reads", *(f"table:legacy.{t}" for t in ("lone", "other", "child", "grand", "sink")))
 
 
+
+ROWS = trigger("INSTEAD OF DELETE ON vl", "DELETE FROM sink WHERE id = :OLD.id;")
+WRITES_VL = routine("f", "DELETE FROM vl WHERE id = 1;") + routine("deep", "DELETE FROM vv WHERE id = 1;")
+VIEWS_IDS = tuple(f"view:legacy.{v}" for v in ("vl", "vj", "vv"))
+
+
+@pytest.mark.parametrize("how", ["fail", "boom"])
+def test_a_view_keeps_its_pass_when_its_instead_of_trigger_fails(how):
+    """The view does not rely on the trigger: only what writes through the view does (Oracle case tg-008)."""
+    result, _ = offline(TABLES, VIEWS + ROWS + WRITES_VL + count("reads", "vl") + routine("calls", "v := f();", "v NUMBER;"),
+                        **{how: {TRG}})
+    blocked(result, "f", "deep", "calls")
+    assert all(result.outcome(f"function:legacy.{n}").blocked_by == [TRG] for n in ("f", "deep", "calls"))
+    passed(result, *VIEWS_IDS, "function:legacy.reads", "table:legacy.lone")
+
+
+def test_a_view_is_converted_when_readiness_stops_its_instead_of_trigger():
+    result, stages = offline(TABLES, VIEWS + trigger("INSTEAD OF DELETE ON vl", "DELETE FROM nowhere WHERE id = 1;")
+                             + WRITES_VL + count("reads", "vl"))
+    assert not result.readiness.entry(TRG).can_proceed
+    blocked(result, TRG, "f", "deep")
+    passed(result, *VIEWS_IDS, "function:legacy.reads")
+
+
+def test_a_view_that_calls_what_fires_its_trigger_does_not_keep_its_pass():
+    """The other way to reach the view still counts: it calls g, which g's own delete makes rely on the trigger."""
+    code = ("CREATE OR REPLACE VIEW w AS SELECT id, g() AS n FROM lone;\n/\n" + trigger("INSTEAD OF DELETE ON w", "NULL;")
+            + routine("g", "DELETE FROM w WHERE id = 1;") + count("reads", "w"))
+    result, _ = offline(TABLES, code, fail={TRG})
+    assert result.outcome("view:legacy.w").status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.NOT_CONVERTED)
+    assert result.outcome("function:legacy.reads").status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.NOT_CONVERTED)
+
+
 @pytest.mark.parametrize("form", list(FIRED))
 def test_a_trigger_that_passes_blocks_nothing(form):
     when, code = FIRED[form]
