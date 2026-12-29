@@ -168,11 +168,15 @@ def joined_words(sql: str) -> frozenset[str]:
     """Every word (lower case) that removing a comment makes out of two: ``d/*c*/ual`` leaves ``dual``.
 
     Oracle reads two words there, and once the comment is gone nothing tells them from one. A word that is
-    not listed stands in the upload as it is. Comments are found as remove_comments finds them; one that
-    leaves a line break joins nothing."""
+    not listed stands in the upload as it is. remove_comments itself is asked what it leaves for a
+    comment between two words: where that is a line break or a space, nothing is joined."""
+
+    def left(match: re.Match) -> str:
+        return match.group(1) or ("\0" if remove_comments(f"a{match.group()}b") == "ab" else " ")
+
     marked = re.sub(
         r"""('(?:''|[^'])*'|"(?:""|[^"])*")|--[^\n]*|/\*.*?\*/""",
-        lambda m: m.group(1) or ("\n" if "\n" in m.group(0) else "\0"), sql, flags=re.DOTALL)
+        left, sql, flags=re.DOTALL)
     return frozenset(word.replace("\0", "").lower() for word in re.findall(r"[\w$#]+(?:\0+[\w$#]+)+", marked))
 
 

@@ -15,6 +15,7 @@ import re
 
 import pytest
 
+from app.parsers import oracle_parser
 from app.parsers.oracle_parser import joined_words, parse_sources, remove_comments
 from tests.test_foreign_key_isolation import blocked, offline, passed, routine
 
@@ -135,10 +136,21 @@ def test_words_a_removed_comment_joined_still_block(statement):
     blocked(offline(TABLES, routine("f", statement, "v NUMBER;")), "f")
 
 
+def test_joined_words_follows_what_the_parser_does_with_a_comment(monkeypatch):
+    """A parser that keeps the two words apart (#60) joins nothing: listing the word anyway would read the code
+    the wide way for no reason."""
+    monkeypatch.setattr(oracle_parser, "remove_comments", lambda sql: re.sub(r"/\*.*?\*/", " ", sql, flags=re.S))
+    assert joined_words("FROM d/*c*/ual, a/*x*//*y*/b") == frozenset()
+    monkeypatch.setattr(oracle_parser, "remove_comments", lambda sql: re.sub(r"/\*.*?\*/", "", sql, flags=re.S))
+    assert joined_words("FROM d/*c*/ual, a/*x*//*y*/b") == {"dual", "ab"}
+
+
 def test_joined_words_names_every_word_a_removed_comment_made():
     """Against the parser's own remove_comments: a word that is not in the text with each comment read as a
     space, but is there once the comments are removed, is always listed."""
-    assert joined_words("FROM d/*c*/ual, a/*x*//*y*/b c /*z*/ e 'q/*c*/r' f/*\n*/g") == {"dual", "ab"}
+    # none once the parser puts a space where the comment was (#60)
+    made = {"dual", "ab"} if remove_comments("a/*c*/b") == "ab" else set()
+    assert joined_words("FROM d/*c*/ual, a/*x*//*y*/b c /*z*/ e 'q/*c*/r' f/*\n*/g") == made
     rng = random.Random(59)
     for _ in range(3000):
         text = "".join(rng.choice(["a", "b1", "$c", " ", "\n", "/*x*/", "/*x\ny*/", "--z\n", "'s'", "'/*x*/'", '"Q"',
