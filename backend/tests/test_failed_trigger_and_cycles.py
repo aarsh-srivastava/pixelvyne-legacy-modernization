@@ -431,3 +431,37 @@ def test_a_withdrawn_pass_without_tests_claims_none():
     result, check, retested = fixed(CALLS, {"function:legacy.b"}, "function:legacy.b", tests_for=tests_for)
     assert result.outcome("function:legacy.a").reason.startswith("No test ran for it, and it depends on function:legacy.b")
     assert retested["function:legacy.a"].after == "passed_needs_review" and check.status is TicketStatus.VERIFIED
+
+
+# ------------------------------------------------------------------ what the report says of it
+
+def test_a_table_or_view_says_that_its_trigger_failed():
+    """The table passes, since it works without its trigger, but its own line must not hide the failure."""
+    code = VIEWS + trigger("AFTER DELETE ON lone") + trigger("INSTEAD OF DELETE ON vl", "DELETE FROM sink WHERE id = :OLD.id;", "tv")
+    result, _ = offline(TABLES, code, fail={TRG, "trigger:legacy.tv"})
+    passed(result, "table:legacy.lone", "view:legacy.vl")
+    assert "trigger:legacy.trg (needs_human)" in result.outcome("table:legacy.lone").reason
+    assert "trigger:legacy.tv (needs_human)" in result.outcome("view:legacy.vl").reason
+    assert "trigger" not in result.outcome("table:legacy.other").reason
+    fine, _ = offline(TABLES, code)
+    assert "trigger" not in fine.outcome("table:legacy.lone").reason + fine.outcome("view:legacy.vl").reason
+
+
+def test_a_table_says_that_its_trigger_was_stopped_before_the_run():
+    result, _ = offline(TABLES, trigger("AFTER DELETE ON lone", "DELETE FROM nowhere WHERE id = 1;"))
+    passed(result, "table:legacy.lone")
+    assert "trigger:legacy.trg (not_converted)" in result.outcome("table:legacy.lone").reason
+
+
+def test_the_ticket_of_a_trigger_lists_what_fires_it_and_not_its_table_or_view():
+    result, _ = offline(TABLES, VIEWS + ROWS + WRITES_VL + count("reads", "vl"), fail={TRG})
+    ticket = next(t for t in result.tickets if t.object_id == TRG)
+    assert [(d.object_id, d.distance) for d in ticket.impact.dependents] == [("function:legacy.f", 2)]
+
+
+def test_the_ticket_keeps_a_view_that_also_uses_the_trigger():
+    code = ("CREATE OR REPLACE VIEW w AS SELECT id, g() AS n FROM lone;\n/\n" + trigger("INSTEAD OF DELETE ON w", "NULL;")
+            + routine("g", "DELETE FROM w WHERE id = 1;"))
+    result, _ = offline(TABLES, code, fail={TRG})
+    ticket = next(t for t in result.tickets if t.object_id == TRG)
+    assert "view:legacy.w" in {d.object_id for d in ticket.impact.dependents}

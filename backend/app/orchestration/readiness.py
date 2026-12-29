@@ -420,6 +420,7 @@ def build_tickets(
     """One open ticket per needs_human outcome. ``tests_for(object_id)`` gives its golden tests."""
     by_id = {o.object_id: o for o in objects}
     statuses = {o.object_id: o.status for o in outcomes}
+    tables = frozenset(i for i, o in by_id.items() if o.type in (ObjectType.TABLE, ObjectType.VIEW))
     tickets = []
     for outcome in outcomes:
         if outcome.status is not ObjectStatus.NEEDS_HUMAN:
@@ -442,6 +443,7 @@ def build_tickets(
         last = attempts[-1] if attempts else None
         last_error = (last.compile_error or last.feedback_summary) if last else None
         tests = tests_for(outcome.object_id)
+        relying = set(_stopped_with(graph, outcome.object_id, tables))
         failing = set(last.failing_tests) if last else set()
 
         on_line = refs.on_line(object_line) if refs else ()
@@ -478,7 +480,7 @@ def build_tickets(
                     for r in on_line],
                 fired_by=_firing_lines(outcome.object_id, references, by_id),
                 dependents=[Dependent(object_id=d, distance=n)
-                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
+                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d in relying],
                 impact_complete=refs.impact_complete if refs else True,
                 incomplete_reasons=[redact(r) for r in refs.incomplete_reasons] if refs else []),
             causes=causes,
