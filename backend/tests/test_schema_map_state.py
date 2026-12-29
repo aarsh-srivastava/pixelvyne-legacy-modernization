@@ -4,7 +4,6 @@ A1-A5, N1). Each test's name starts with its id in the design."""
 from __future__ import annotations
 
 import ast
-import importlib.util
 import os
 import subprocess
 import sys
@@ -385,14 +384,11 @@ def test_A5_a_new_project_gets_its_map_from_oracle_user_or_none(api, app_db, mon
     assert event.detail["source"] and event.detail["name"] == "new"
 
 
-WITH_57 = importlib.util.find_spec("app.upload_schema") is not None
-
-
 @pytest.mark.parametrize("user, schema", [
     ("PAYROLL", "payroll"),
     (None, "legacy"),                                       # unset, in development: the built-in default
-    ("not-used", "legacy" if WITH_57 else None),            # #57's placeholder; without #57 nothing starts
-    ("not used", None)])
+    ("not-used", "legacy"),                                 # the demo's placeholder
+    ("not used", None), ("", None)])                        # the API does not start
 def test_A5_in_a_fresh_process_the_map_follows_the_check_at_start_up(user, schema):
     env = {k: v for k, v in os.environ.items() if k not in ("ORACLE_USER", "PV_ENGINE")} | {"PV_ENV": "development"}
     if user is not None:

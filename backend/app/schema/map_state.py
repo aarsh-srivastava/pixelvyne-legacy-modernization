@@ -87,27 +87,16 @@ def map_for_run(run: Any, project: Any, *, for_fix: bool = False) -> tuple[dict[
 def new_project_map() -> tuple[dict[str, str] | None, str | None, str]:
     """The map, stored state and source of a project created now. No usable ORACLE_USER: no map."""
     from app.config import settings
-    from app.schema.schema_map import UPLOAD_TARGET, upload_schema
+    from app.schema.schema_map import UPLOAD_TARGET
+    from app.schema.schema_map import upload_schema as parsers_schema
+    from app.upload_schema import upload_schema
 
     if not (settings.ORACLE_USER or "").strip():
         return None, None, "ORACLE_USER is empty"
     try:
-        schema = _checked_upload_schema(settings)
+        schema = upload_schema(settings)          # the check the API and the worker start with
     except ValueError:
         return None, None, "ORACLE_USER names no Oracle schema"
-    if schema != upload_schema():              # the parser read another value when this process started
+    if schema != parsers_schema():             # the parser read another value when this process started
         return None, None, "ORACLE_USER changed while the API was running"
     return {schema: UPLOAD_TARGET}, ESTABLISHED, "the upload schema (ORACLE_USER) to public"
-
-
-def _checked_upload_schema(settings: Any) -> str:
-    """SEAM WITH #57, the only one: once it is merged, replace this whole function with its
-    ``app.upload_schema.upload_schema``. Until then the parser's own rule is used, which accepts any
-    Oracle identifier and refuses (ValueError) everything else, the placeholder ``not-used`` included."""
-    try:
-        from app.upload_schema import upload_schema as checked
-    except ModuleNotFoundError:
-        from app.contracts.object_ids import normalize_identifier
-
-        return normalize_identifier(settings.ORACLE_USER)
-    return checked(settings)

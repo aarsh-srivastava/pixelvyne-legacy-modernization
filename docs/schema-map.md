@@ -11,8 +11,8 @@ part of the schema-aware migration milestone; translation, routing and target pl
 
 * Kept with the project (`projects.schema_map`, with `projects.schema_map_version` and
   `projects.schema_map_state`). A new project starts with the **upload schema to `public`**:
-  `{"legacy": "public"}`, or the schema `ORACLE_USER` names. With an empty `ORACLE_USER` it starts with no
-  map. The upload schema is the schema of every unqualified name in the uploaded files.
+  `{"legacy": "public"}`, or the schema `ORACLE_USER` names (`app/upload_schema.py`, the check the API and the
+  worker start with). If `ORACLE_USER` names no schema, the project has no map. The upload schema is the schema of every unqualified name in the uploaded files.
 * **Every run takes a snapshot** (`migration_runs.schema_map`) when it is created, and uses only that.
   Snapshots are never rewritten.
 * An Oracle schema that is **not in the map is never given a default**: its objects go to REVIEW.
