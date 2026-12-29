@@ -1527,8 +1527,10 @@ def _add_constraints(sources: dict[str, str], merged: dict[tuple[str, str, str],
     from app.migration.table_constraints import definitions, tables_meant
 
     tables = {(item["schema"], item["declared"]): item for item in merged.values() if item["kind"] == "TABLE"}
-    for filename, content in sources.items() if tables else ():
-        for statement, text in definitions(content):
+    if not tables:
+        return
+    for (filename, content), found in zip(sources.items(), definitions(sources.values()), strict=True):
+        for statement, text in found:
             for place in tables_meant(statement, tables):
                 parts = tables[place]["source_parts"]
                 if not parts[0].endswith(";"):

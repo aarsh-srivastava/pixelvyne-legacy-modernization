@@ -150,8 +150,10 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
     whose meaning could differ (a function, arithmetic, `LIKE`, the order of texts, `''`, a date literal) has no rule.
   * A unique index and a `UNIQUE` key over the same columns are the same rule, in any order of the columns.
   * The **table** needs a person, and only what uses it waits, when a constraint has no rule: `DISABLE`,
-    `NOVALIDATE`, `DEFERRABLE`, a `CHECK` that is not read, a unique index on an expression, `DROP CONSTRAINT` and
-    other changes that are not read, a partition clause.
+    `NOVALIDATE`, `DEFERRABLE`, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,
+    `DROP CONSTRAINT` and other changes that are not read, an `ALTER TABLE` that gives a constraint and also does
+    something that is not read, a partition clause or anything else but storage after the columns.
+  * SQL*Plus commands between the statements (`REM`, `PROMPT`, `SET`) are not read as SQL.
   * An `ALTER TABLE` that names no schema means the upload schema's table. When there is none, a table of that name in
     another schema needs a person.
   * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. A

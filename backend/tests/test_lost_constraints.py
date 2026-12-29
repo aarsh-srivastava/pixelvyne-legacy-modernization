@@ -148,6 +148,19 @@ NO_RULE = {
     "negative-scale": ("CREATE TABLE emp (id NUMBER(5,-2), d NUMBER(4));\n", "NUMBER(5,-2)"),
     "long-raw": ("CREATE TABLE emp (id NUMBER(4), d LONG RAW);\n", "LONG RAW"),
     "invisible": ("CREATE TABLE emp (id NUMBER(4), d NUMBER(4) INVISIBLE);\n", "INVISIBLE"),
+    "alter-key-and-column": (PLAIN + "ALTER TABLE emp ADD (c NUMBER, CONSTRAINT k UNIQUE (d));\n", "ADD c NUMBER"),
+    "alter-key-then-modify": (PLAIN + "ALTER TABLE emp ADD CONSTRAINT k UNIQUE (d) MODIFY (v VARCHAR2(20));\n", "MODIFY"),
+    "alter-key-then-add": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) ADD (c NUMBER);\n", "ADD c NUMBER"),
+    "alter-key-then-drop": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) DROP COLUMN v;\n", "DROP COLUMN v"),
+    "alter-key-then-rename": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) RENAME COLUMN v TO u;\n", "RENAME COLUMN v TO u"),
+    "alter-not-null-then-modify": (PLAIN + "ALTER TABLE emp MODIFY (d NOT NULL) MODIFY (v VARCHAR2(20));\n", "MODIFY"),
+    "alter-column-then-key": (PLAIN + "ALTER TABLE emp MODIFY (v VARCHAR2(20)) ADD UNIQUE (d);\n", "does not read"),
+    "alter-enable-then-drop": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) ENABLE CONSTRAINT x DROP COLUMN v;\n", "DROP COLUMN v"),
+    "index-dropped": (PLAIN + "CREATE UNIQUE INDEX i ON emp (d);\nDROP INDEX legacy.i;\n", "also dropped"),
+    "partition-system": ("CREATE TABLE emp (id NUMBER(4)) PARTITION BY SYSTEM;\n", "PARTITION BY SYSTEM"),
+    "partition-reference": ("CREATE TABLE emp (id NUMBER(4)) PARTITION BY REFERENCE (k);\n", "PARTITION BY REFERENCE"),
+    "partition-hash": ("CREATE TABLE emp (id NUMBER(4)) TABLESPACE u PARTITION BY HASH (id);\n", "PARTITION BY HASH"),
+    "partition-list": ("CREATE TABLE emp (id NUMBER(4)) PARTITION BY LIST (id);\n", "PARTITION BY LIST"),
     "partition": ("CREATE TABLE emp (id NUMBER(4)) PARTITION BY RANGE (id) (PARTITION p VALUES LESS THAN (5));\n", "PARTITION"),
 }
 
@@ -203,6 +216,51 @@ def test_a_change_without_a_schema_that_can_only_mean_another_schemas_table_need
     result = offline(DEPT + LONE + "ALTER TABLE dept ADD UNIQUE (id);\n", count("cnt_lone", "lone"))
     assert result.outcome("table:hr.dept").status is ObjectStatus.NEEDS_HUMAN
     assert "without naming its schema" in result.outcome("table:hr.dept").reason
+
+
+def keys(*sources: str):
+    table = oracle_tables_by_schema(sources)["legacy", "emp"]
+    return table.unique, table.problems()
+
+
+@pytest.mark.parametrize("line", [
+    "REM ALTER TABLE emp ADD UNIQUE (d);", "remark ALTER TABLE emp ADD UNIQUE (d)", "PROMPT CREATE UNIQUE INDEX i ON emp (d);",
+    "PROMPT don't", "REM a /* b", 'PRO say "hi', "SET SQLPROMPT 'a;b'", "SPOOL it's.log", "@run don't.sql", "HOST echo 'x",
+    "PROMPT a -\nb don't", "REM x;\nREM ALTER TABLE emp ADD UNIQUE (d);\nPROMPT y", "EXEC p('ALTER TABLE emp ADD UNIQUE (d)');",
+])
+@pytest.mark.parametrize("ends", ["\n", "\r\n"])
+def test_a_sqlplus_command_is_no_sql_and_hides_none(line, ends):
+    source = PLAIN + line + "\nALTER TABLE emp ADD UNIQUE (v);\n" + line + "\n"
+    assert keys(source.replace("\n", ends)) == ({("v",)}, [])
+    emp = {o.object_id: o for o in parse_sources({"1.sql": PLAIN, "2.sql": source.removeprefix(PLAIN)})}[EMP]
+    assert keys(emp.source_code) == ({("v",)}, [])
+
+
+def test_a_sqlplus_word_inside_a_statement_is_a_name():
+    ddl = "CREATE TABLE emp (\nid NUMBER(4),\nrem VARCHAR2(9) DEFAULT 'a;\nPROMPT b',\nset_ NUMBER\n);\n"
+    ddl += "ALTER TABLE emp ADD UNIQUE\n(\nrem\n);\n"
+    assert keys(ddl) == ({("rem",)}, []) and len(oracle_tables_by_schema([ddl])["legacy", "emp"].columns) == 3
+    unit = "CREATE OR REPLACE PROCEDURE p AS\nrem VARCHAR2(9);\nBEGIN\nrem := 'a\n;\n'; -- don't\nEND;\n/\n"
+    assert keys(PLAIN + unit + "REM don't\nALTER TABLE emp ADD UNIQUE (d);\n") == ({("d",)}, [])
+
+
+def test_a_dropped_index_is_not_demanded_and_one_made_again_is():
+    create, drop = 'CREATE UNIQUE INDEX i ON emp (d);\n', 'DROP INDEX "I";\n'
+    assert keys(PLAIN + drop + create) == ({("d",)}, [])
+    for sources in [(PLAIN + create + drop,), (PLAIN + create, drop), (drop, create, PLAIN)]:
+        assert "also dropped" in keys(*sources)[1][0]
+    emp = {o.object_id: o for o in parse_sources({"1.sql": PLAIN + create, "2.sql": drop})}[EMP]
+    assert "also dropped" in keys(emp.source_code)[1][0]
+
+
+def test_only_a_statement_read_to_its_end_is_complete():
+    """What the list of unread statements must ask before it leaves one out."""
+    read = "ALTER TABLE emp ENABLE CONSTRAINT k ADD UNIQUE (d) ADD CHECK (d > 0) RENAME CONSTRAINT a TO b;"
+    assert statements(read)[0].complete
+    for text in ["ALTER TABLE emp ADD c NUMBER;", "ALTER TABLE emp ADD UNIQUE (d) CACHE;", "ALTER TABLE emp DROP CONSTRAINT k;",
+                 "ALTER TABLE emp ENABLE ROW MOVEMENT;", "ALTER TABLE emp MODIFY (v VARCHAR2(20));"]:
+        assert not statements(text)[0].complete
+    assert statements("ALTER TABLE IF EXISTS emp ADD UNIQUE (d);")[0].table == ("emp",)
 
 
 @pytest.mark.parametrize("name", ["exclude", "like", "period", "foreign_id", "references_id", "primary_id", '"CHECK"', "check_no"])
@@ -335,7 +393,7 @@ def test_reading_a_large_file_is_not_quadratic():
     import time
 
     source = "".join(f"CREATE TABLE t{i} (id NUMBER(4) PRIMARY KEY, v VARCHAR2(9) CHECK (v IN ('A')));\n"
-                     f"ALTER TABLE t{i} ADD UNIQUE (v);\n" for i in range(3000))
+                     f"PROMPT table {i} isn't new\nALTER TABLE t{i} ADD UNIQUE (v);\n" for i in range(3000))
     started = time.perf_counter()
     assert len(list(statements(source))) == 6000
     assert time.perf_counter() - started < 10

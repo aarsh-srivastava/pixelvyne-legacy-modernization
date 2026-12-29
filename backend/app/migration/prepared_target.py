@@ -57,7 +57,7 @@ from app.migration import check_rules
 from app.migration.compat import COMPAT_SCHEMA, HELPERS
 from app.migration.features import mask_oracle
 from app.migration.plsql_translator import column_type_as_written, text_for_types, translate_type
-from app.migration.table_constraints import Constraint, Item, statements, tables_meant
+from app.migration.table_constraints import Constraint, Item, tables_meant, upload_statements
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
 
 TARGET_SCHEMA = "public"   # phase 1 (D8): the sample's tables live in public under their source names
@@ -347,21 +347,14 @@ def _column(item: Item, not_null: bool) -> OracleColumn:
 #: What may follow a table's columns and says only how Oracle stores it.
 _STORAGE = re.compile(
     r"\bSEGMENT\s+CREATION\s+(?:IMMEDIATE|DEFERRED)\b|\b(?:PCTFREE|PCTUSED|INITRANS|MAXTRANS)\s+\d+|\bSTORAGE\s*\([^()]*\)"
-    r"|\bTABLESPACE\s*(?:\"[^\"]+\"|[\w$#]+)|\bNOCOMPRESS\b|\bCOMPRESS(?:\s+(?:BASIC|\d+))?\b|\b(?:NO)?LOGGING\b|\bNOPARALLEL\b"
+    r"|\bTABLESPACE\s*(?:\"[^\"]+\"|[\w$#]+)|\bNOCOMPRESS\b|\bCOMPRESS(?:\s+(?:BASIC|\d+))?\b|\b(?:NO)?LOGGING\b|\bNOPARALLEL\b|\bPARALLEL(?:\s+\d+)?\b"
     r"|\b(?:NO)?CACHE\b|\b(?:NO)?MONITORING\b|\bORGANIZATION\s+(?:HEAP|INDEX)\b|\b(?:EN|DIS)ABLE\s+ROW\s+MOVEMENT\b", re.I)
 
 
 def _tail_problem(tail: str) -> list[str]:
     """Why what follows the table's columns is not read: a partition or a cluster has no rule yet."""
     rest = " ".join(_STORAGE.sub(" ", tail).split())
-    if not rest:
-        return []
-    try:
-        if isinstance(sqlglot.parse_one(f"CREATE TABLE t (c NUMBER) {rest}", read="oracle"), exp.Create):
-            return []
-    except sqlglot.errors.SqlglotError:
-        pass
-    return [f"what follows its columns, {rest[:120]}, is in a form PixelVyne does not read"]
+    return [] if not rest else [f"what follows its columns, {rest[:120]}, is in a form PixelVyne does not read"]
 
 
 def _key(schema: str, name: str) -> str:
@@ -390,10 +383,10 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
     stored: dict[tuple[str, str], tuple[str, str]] = {}          # the name as Oracle stores it -> its key
     given: dict[tuple[str, str], list[Constraint]] = {}
     changes = []
-    for source in sources:
-        for statement in statements(source):
+    for made in upload_statements(sources):
+        for statement in made:
             if statement.kind != "table":
-                changes.append(statement)
+                changes += [statement] if statement.kind != "drop" else []
                 continue
             owner, name = statement.table if len(statement.table) == 2 else (upload, statement.table[0])
             key = (_plain(owner), _plain(name))

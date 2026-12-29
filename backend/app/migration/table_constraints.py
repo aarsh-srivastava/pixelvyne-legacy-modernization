@@ -5,7 +5,11 @@ whole table over a state such as NOT NULL ENABLE or USING INDEX, and because hal
 
 * inside it, on a column or on their own, named or not: PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, NOT NULL;
 * ALTER TABLE ... ADD [CONSTRAINT k] ..., also several or in brackets, and MODIFY (id NOT NULL);
-* CREATE UNIQUE INDEX, which refuses a second row like a constraint does.
+* CREATE UNIQUE INDEX, which refuses a second row like a constraint does; one that a DROP INDEX names later, or in
+  another file, is a problem, because what the upload ends with cannot be told.
+
+An ALTER TABLE that gives a constraint and also does something that is not read is a problem too. SQL*Plus commands
+between the statements (REM, PROMPT, SET, ...) are no SQL (``sql_text``).
 
 What cannot be read, or has a state with no rule (DISABLE, NOVALIDATE, DEFERRABLE), is a ``problem``: the table
 needs a person (table_support). ALTER TABLE statements that say nothing about constraints are not judged here.
@@ -14,15 +18,19 @@ needs a person (table_support). ALTER TABLE statements that say nothing about co
 from __future__ import annotations
 
 import re
-from collections.abc import Iterable, Iterator
+from collections.abc import Iterable
 from dataclasses import dataclass, field
 
 _ID = r'(?:"[^"]+"|[\w$#]+)'
 _NAME = rf"(?P<name>{_ID}(?:\s*\.\s*{_ID})?)"
 _AFTER = r'(?:\s+|(?="))'
 _CREATE_TABLE = re.compile(rf"\bCREATE\s+(?:[A-Z]+\s+){{0,3}}?TABLE{_AFTER}(?:IF\s+NOT\s+EXISTS{_AFTER})?{_NAME}\s*(?=\()", re.I)
-_ALTER_TABLE = re.compile(rf"\bALTER\s+TABLE{_AFTER}{_NAME}", re.I)
-_UNIQUE_INDEX = re.compile(rf"\bCREATE\s+UNIQUE\s+INDEX{_AFTER}{_ID}(?:\s*\.\s*{_ID})?\s*\bON{_AFTER}{_NAME}\s*{_ID}?\s*(?=\()", re.I)
+_ALTER_TABLE = re.compile(rf"\bALTER\s+TABLE{_AFTER}(?:IF\s+EXISTS{_AFTER})?{_NAME}", re.I)
+_INDEX = rf"(?P<index>{_ID}(?:\s*\.\s*{_ID})?)"
+_UNIQUE_INDEX = re.compile(rf"\bCREATE\s+UNIQUE\s+INDEX{_AFTER}(?:IF\s+NOT\s+EXISTS{_AFTER})?{_INDEX}\s*"
+                           rf"\bON{_AFTER}{_NAME}\s*{_ID}?\s*(?=\()",
+                           re.I)
+_DROP_INDEX = re.compile(rf"\bDROP\s+INDEX{_AFTER}(?:IF\s+EXISTS{_AFTER})?{_INDEX}", re.I)
 _END = re.compile(r";|^[ \t]*/[ \t]*$", re.M)
 _TOKEN = re.compile(r"\"[^\"]*\"|'[^']*'|[\w$#]+|[^\s\w$#]")
 #: An ALTER TABLE that names one of these changes a constraint.
@@ -73,6 +81,77 @@ class Statement:
     problems: list[str] = field(default_factory=list)
     head: str = ""                         # CREATE TABLE name
     tail: str = ""                         # what follows its closing bracket
+    index: str = ""                        # the name of the index created or dropped, as Oracle stores it
+    dropped: bool = False                  # a DROP INDEX names it
+    unread: list[str] = field(default_factory=list)      # the clauses of an ALTER TABLE that change no constraint
+
+    @property
+    def complete(self) -> bool:
+        """Whether every clause was read."""
+        return not (self.unread or self.problems)
+
+    def drop(self) -> None:
+        if not self.dropped:
+            self.dropped = True
+            self.problems.append(f"its unique index {self.index} is also dropped: PixelVyne cannot tell which of the two comes last")
+
+
+#: The SQL*Plus commands that can stand between two statements. SET ROLE, CONSTRAINTS and TRANSACTION are SQL.
+_COMMAND = re.compile(
+    r"(?:(?P<line>REM(?:ARK)?|PRO(?:MPT)?|PAU(?:SE)?|HO(?:ST)?|STA(?:RT)?)|SHO(?:W)?|SPO(?:OL)?|WHENEVER|EXIT|QUIT|COL(?:UMN)?"
+    r"|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|BRE(?:AK)?|COMP(?:UTE)?|TIMI(?:NG)?|DESC(?:RIBE)?|DEF(?:INE)?|UNDEF(?:INE)?|ACC(?:EPT)?"
+    r"|EXEC(?:UTE)?|CONN(?:ECT)?|DISC(?:ONNECT)?|VAR(?:IABLE)?|PRINT|RUN|GET|COPY|SAVE|STORE|ED(?:IT)?|SET(?!\s+(?:ROLE|CONSTRAINTS?|TRANSACTION)\b))(?![\w$#])"
+    r"|(?P<sign>[@!])", re.I)
+_TO_SEMICOLON = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*'|[^;\n])*""")
+_GAP = re.compile(r"(?:[\s\ufeff]+|--[^\n]*|/\*.*?\*/|;|/(?=[ \t]*(?:\n|\Z)))*", re.S)
+_UNIT = re.compile(r"(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:PACKAGE|FUNCTION|PROCEDURE|TRIGGER|TYPE|LIBRARY|JAVA)"
+                   r"|DECLARE|BEGIN|<<)(?![\w$#])", re.I)
+_SPACE = re.compile(r"\s*")
+_SQL_STARTS = re.compile(r"\s*(?:CREATE|ALTER|DROP|COMMENT|GRANT|REVOKE|INSERT|UPDATE|DELETE|MERGE|SELECT|WITH|TRUNCATE|BEGIN|DECLARE"
+                         r"|COMMIT|ROLLBACK)(?![\w$#])", re.I)
+_LEXEME = re.compile(r"--[^\n]*|/\*.*?(?:\*/|\Z)|(?<![\w$#])[nN]?[qQ]'(?P<q>\S)|'[^']*(?:'|\Z)|\"[^\"]*(?:\"|\Z)"
+                     r"|(?P<slash>^[ \t]*/[ \t]*$)|(?P<end>;)", re.S | re.M)
+
+
+def _statement_end(source: str, at: int) -> int:
+    """Where the statement at ``at`` ends: at its semicolon, or at a line with only a slash; a PL/SQL unit only there."""
+    unit = _UNIT.match(source, at) is not None
+    while token := _LEXEME.search(source, at):
+        at = token.end()
+        if token.group("q"):
+            close = source.find({"[": "]", "{": "}", "(": ")", "<": ">"}.get(token.group("q"), token.group("q")) + "'", at)
+            at = len(source) if close < 0 else close + 2
+        elif token.group("slash") or token.group("end") and not unit:
+            return at
+    return len(source)
+
+
+def sql_text(source: str) -> str:
+    """``source`` with every SQL*Plus command between its statements blanked in place: PROMPT don't opens no string, and
+    REM ALTER TABLE ... changes nothing. Inside a statement such a word is a name (a column rem)."""
+    if "\n" not in source:                                  # a file with the line ends of old Macs
+        source = source.replace("\r", "\n")
+    source = source.replace("\r\n", " \n")
+    out, at = list(source), 0
+    while (at := _GAP.match(source, at).end()) < len(source):
+        command = _COMMAND.match(source, at)
+        if command is None:
+            at = _statement_end(source, at)
+            continue
+        whole_line = command.group("line") or command.group("sign")
+        while True:
+            end = source.find("\n", at)
+            end = len(source) if end < 0 else end
+            stop = end if whole_line else _TO_SEMICOLON.match(source, at, end).end()
+            out[at:stop] = " " * (stop - at)
+            goes_on = stop == end and source[at:end].rstrip().endswith("-")
+            at = stop
+            if not goes_on or _SQL_STARTS.match(source, end) or _COMMAND.match(source, _SPACE.match(source, end).end()):
+                break
+            at = min(end + 1, len(source))
+            if at == len(source):
+                break
+    return "".join(out)
 
 
 def without_comments(source: str) -> str:
@@ -288,7 +367,7 @@ class _Reader:
 
     def index(self, match: re.Match) -> Statement:
         group = _tokens(self.flat, match.end(), len(self.flat), group=True)[0]
-        made = Statement("index", self.parts(match), match.start(), group.end)
+        made = Statement("index", self.parts(match), match.start(), group.end, index=self.index_name(match))
         columns = []
         for part in _split(group.inside):
             if not _is_name(part[0]) or [t.word for t in part[1:]] not in ([], ["ASC"], ["DESC"]):
@@ -297,6 +376,14 @@ class _Reader:
             columns.append(self.raw(part[:1]))
         made.constraints.append(Constraint("index", tuple(columns)))
         return made
+
+    def index_name(self, match: re.Match) -> str:
+        from app.parsers.oracle_parser import oracle_canonical
+
+        return oracle_canonical([self.source[m.start():m.end()] for m in re.compile(_ID).finditer(self.flat, *match.span("index"))][-1])
+
+    def dropped_index(self, match: re.Match) -> Statement:
+        return Statement("drop", (), match.start(), match.end(), index=self.index_name(match))
 
     def alter(self, match: re.Match) -> Statement:
         end = _END.search(self.flat, match.end())
@@ -332,20 +419,37 @@ class _Reader:
                 if following.word != "()":
                     break
                 at += 2
-            elif word in ("ENABLE", "RENAME") and not any(t.word in ("NOVALIDATE", "DISABLE") for t in tokens[at:]):
-                break                                    # what is declared enforced stays so; a name decides nothing
+            elif (after := self._changes_nothing(tokens, at)) is not None:
+                at = after
             else:
                 self._unread(tokens[at:], made)
                 break
+        if made.constraints or made.problems:            # what else it does would be lost without a word
+            made.problems += [f"ALTER TABLE ... {text} is in a form PixelVyne does not read" for text in made.unread]
         return made
+
+    @staticmethod
+    def _changes_nothing(tokens: list[Token], at: int) -> int | None:
+        """The index after ENABLE CONSTRAINT k (what is declared enforced stays so) or RENAME CONSTRAINT a TO b."""
+        words = [t.word for t in tokens]
+        if words[at:at + 2] == ["RENAME", "CONSTRAINT"] and words[at + 3:at + 4] == ["TO"] and at + 5 <= len(words):
+            return at + 5
+        if words[at] != "ENABLE":
+            return None
+        at += 2 if words[at + 1:at + 2] == ["VALIDATE"] else 1
+        if words[at:at + 1] == ["CONSTRAINT"] or words[at:at + 2] in (["PRIMARY", "KEY"], ["UNIQUE", "()"]):
+            return at + 2 if at + 2 <= len(words) else None
+        return None
 
     def _new_column(self, tokens: list[Token], made: Statement) -> None:
         """A column added later: its constraints are read, but the column itself is not (yet)."""
         before = len(made.constraints)
         if tokens:
             self.column(tokens, made)
-        if len(made.constraints) > before:
+        if tokens and len(made.constraints) > before:
             self._unread(tokens, made)
+        else:
+            made.unread.append(f"ADD {self.shown(tokens)}")
 
     def _not_null(self, tokens: list[Token], made: Statement) -> bool:
         if len(tokens) < 3 or not _is_name(tokens[0]):
@@ -360,26 +464,54 @@ class _Reader:
     def _unread(self, tokens: list[Token], made: Statement) -> None:
         if _ABOUT_CONSTRAINTS.search(self.flat[tokens[0].start:tokens[-1].end]):
             made.problems.append(f"ALTER TABLE ... {self.shown(tokens)} changes its constraints in a way PixelVyne does not read")
+        else:
+            made.unread.append(self.shown(tokens))
 
 
-def statements(source: str) -> Iterator[Statement]:
-    """Every CREATE TABLE with a column list, ALTER TABLE and CREATE UNIQUE INDEX of ``source``, in order."""
-    reader = _Reader(source)
+def statements(source: str) -> list[Statement]:
+    """Every CREATE TABLE with a column list, ALTER TABLE, CREATE UNIQUE INDEX and DROP INDEX of ``source``, in order."""
+    reader = _Reader(sql_text(source))
     found = [(m.start(), read, m) for pattern, read in ((_CREATE_TABLE, reader.table), (_ALTER_TABLE, reader.alter),
-                                                       (_UNIQUE_INDEX, reader.index)) for m in pattern.finditer(reader.flat)]
-    for _, read, match in sorted(found, key=lambda f: f[0]):
-        yield read(match)
+                                                       (_UNIQUE_INDEX, reader.index), (_DROP_INDEX, reader.dropped_index))
+             for m in pattern.finditer(reader.flat)]
+    made = [read(match) for _, read, match in sorted(found, key=lambda f: f[0])]
+    dropped: set[str] = set()
+    for statement in reversed(made):                      # DROP INDEX i before CREATE UNIQUE INDEX i only makes room for it
+        if statement.kind == "drop":
+            dropped.add(statement.index)
+        elif statement.kind == "index" and statement.index in dropped:
+            statement.drop()
+    return made
 
 
-def definitions(source: str) -> Iterator[tuple[Statement, str]]:
-    """(statement, its text without comments) for each ALTER TABLE and CREATE UNIQUE INDEX of ``source`` that says
-    something about its table's constraints."""
-    text = without_comments(source)
-    if not re.search(r"\b(?:ALTER\s+TABLE|UNIQUE\s+INDEX)\b", text, re.I):
-        return
-    for statement in statements(source):
-        if statement.kind != "table" and (statement.constraints or statement.problems):
-            yield statement, text[statement.start:statement.end].strip().rstrip(";") + ";"
+def upload_statements(sources: Iterable[str]) -> list[list[Statement]]:
+    """``statements`` of each source of one upload. The order of its files is not known, so a DROP INDEX counts for
+    every other file's index."""
+    files = [statements(source) for source in sources]
+    places: dict[str, set[int]] = {}
+    for number, made in enumerate(files):
+        for statement in made:
+            if statement.kind == "drop":
+                places.setdefault(statement.index, set()).add(number)
+    for number, made in enumerate(files):
+        for statement in made:
+            if statement.kind == "index" and places.get(statement.index, set()) - {number}:
+                statement.drop()
+    return files
+
+
+def definitions(sources: Iterable[str]) -> list[list[tuple[Statement, str]]]:
+    """For each source, (statement, its text without comments) for each ALTER TABLE and CREATE UNIQUE INDEX that says
+    something about its table's constraints. ``Statement.complete`` tells whether every clause of it was read."""
+    sources = list(sources)
+    if not any(re.search(r"\b(?:ALTER\s|UNIQUE\s)", without_comments(s), re.I) for s in sources):
+        return [[] for _ in sources]
+    found = []
+    for source, made in zip(sources, upload_statements(sources), strict=True):
+        text = without_comments(sql_text(source))
+        found.append([(s, text[s.start:s.end].strip().rstrip(";") + ";" + (f'\nDROP INDEX "{s.index}";' if s.dropped else ""))
+                      for s in made if s.kind in ("alter", "index") and (s.constraints or s.problems)])
+    return found
 
 
 def tables_meant(statement: Statement, tables: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
