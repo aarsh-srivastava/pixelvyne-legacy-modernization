@@ -69,7 +69,7 @@ CREATE TABLE stock_movements (
   qty_delta       numeric(8)   NOT NULL,
   reason          varchar(20)  NOT NULL,
   order_id        numeric(8),
-  moved_on        timestamp(0) NOT NULL
+  moved_on        timestamp(0) DEFAULT date_trunc('second', LOCALTIMESTAMP)
 );
 
 -- Descending, as in Oracle: the next value handed out is 899998.

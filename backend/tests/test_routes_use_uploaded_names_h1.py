@@ -119,6 +119,52 @@ def test_routes_for_agrees_with_the_converter_for_every_object(files):
     assert {k: v for k, v in routes.items() if k in _converter_routes(objects)} == _converter_routes(objects)
 
 
+# ------------------------------------------------------------------ the helper above hides nothing
+
+
+def _sample(folder):
+    if not any(folder.glob("*.sql")):
+        pytest.skip(f"{folder.name} is not in this checkout yet")
+    return {p.name: p.read_text() for p in sorted(folder.glob("*.sql"))}
+
+
+@pytest.mark.parametrize("files", [CALLS, SAMPLE_DIR, SAMPLE_2_DIR], ids=["calls", "sample 1", "sample 2"])
+def test_the_helper_answers_for_every_code_object(files):
+    """No object is left out of the comparison: what the helper has no route for is a table, sequence or package."""
+    objects = _objects(_sample(files) if isinstance(files, Path) else files)
+    compared = set(_converter_routes(objects))
+    assert compared
+    assert {o.type.value for o in objects if o.object_id not in compared} <= {"table", "sequence", "package"}
+    assert set(routes_for(objects)) == {o.object_id for o in objects}
+
+
+@pytest.mark.parametrize("name", ["known_names", "column_types", "quoted_case_names", "package_symbols",
+                                  "detect_features"])
+@pytest.mark.parametrize("error", [ValueError, AssertionError, KeyError])
+def test_an_error_inside_the_helper_reaches_the_test(monkeypatch, name, error):
+    def broken(*args, **kwargs):
+        raise error("broken on purpose")
+
+    monkeypatch.setitem(globals(), name, broken)
+    with pytest.raises(error, match="broken on purpose"):
+        test_routes_for_agrees_with_the_converter_for_every_object(CALLS)
+
+
+def test_one_wrong_or_missing_route_fails_the_comparison(monkeypatch):
+    real = routes_for
+    code = sorted(_converter_routes(_objects(CALLS)))
+    assert len(code) == 4
+    for object_id in code:
+        for routes in ({object_id: Route.REVIEW}, None):          # a wrong route, then no route
+            def wrong(objects, routes=routes, object_id=object_id):
+                found = {**real(objects), **(routes or {})}
+                return found if routes else {k: v for k, v in found.items() if k != object_id}
+
+            monkeypatch.setitem(globals(), "routes_for", wrong)
+            with pytest.raises(AssertionError):
+                test_routes_for_agrees_with_the_converter_for_every_object(CALLS)
+
+
 def test_sample_1_routes_are_unchanged():
     files = {p.name: p.read_text() for p in sorted(SAMPLE_DIR.glob("*.sql"))}
     committed = {o["object_id"]: o["route"] for o in json.loads(FIXTURE.read_text())["objects"]}

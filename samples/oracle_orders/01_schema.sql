@@ -1,7 +1,7 @@
 -- PixelVyne sample legacy system 2: "Orders & Inventory" (Oracle)
 -- File 1 of 6: tables and sequences. Plain SQL, each statement ends with ';'.
 -- backend/tests/test_orders_sample_demo.py runs this sample through the demo pipeline; EXPECTED.md
--- says what each object must end as, and why.
+-- says what each object must do, README.md what it ends as in PixelVyne today, and why.
 
 -- Two-level-plus category tree, read with CONNECT BY (category_tree view).
 CREATE TABLE product_categories (
@@ -65,8 +65,6 @@ CREATE TABLE inventory_counts (
   CONSTRAINT inventory_counts_pk PRIMARY KEY (warehouse_code, product_id)
 );
 
--- moved_on has no DEFAULT SYSDATE: a non-literal default stops the whole run at the prepared-target
--- check (EXPECTED.md, finding ORD-F1), so reserve_order sets it explicitly.
 CREATE TABLE stock_movements (
   movement_id     NUMBER        PRIMARY KEY,        -- from movement_seq, which counts DOWN
   warehouse_code  CHAR(3)       NOT NULL,
@@ -74,7 +72,7 @@ CREATE TABLE stock_movements (
   qty_delta       NUMBER(8)     NOT NULL,
   reason          VARCHAR2(20)  NOT NULL,
   order_id        NUMBER(8),
-  moved_on        DATE          NOT NULL           -- set by reserve_order (SYSDATE)
+  moved_on        DATE          DEFAULT SYSDATE
 );
 
 -- Descending sequence. The seed data already holds movements 900000 and 899999,

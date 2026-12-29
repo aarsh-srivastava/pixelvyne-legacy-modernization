@@ -11,8 +11,11 @@ database on the test server. Two inputs are lent to it for the length of one run
   sample's entries in golden_tests.py. Those answers are HAND-WRITTEN from Oracle semantics, not
   recorded on Oracle.
 
-What these tests prove: how PixelVyne routes, stops, blocks, converts and judges each of the 19
-objects today, and that no object of this sample is reported passed without its golden tests
+The sample itself is not_run today (ORD-F1: a column's DEFAULT SYSDATE). What the other tests run is a
+labelled variant of it (MOVED_ON_VARIANT, and VARIANT on top of that), made in memory.
+
+What these tests prove: that the sample is not_run, how PixelVyne routes, stops, blocks, converts and
+judges each of the 19 objects of the variants today, and that no object of this sample is reported passed without its golden tests
 passing. What they do not prove: that Oracle returns these answers (no live Oracle ran), or that any
 converted object behaves like the Oracle original beyond the cases listed. The sample's README.md says which
 object ends how and why; EXPECTED_OUTCOMES below holds the same table, so any change of outcome (a
@@ -56,7 +59,24 @@ NEEDS_GEMINI = "Needs the Gemini fallback."
 #: The names of the throwaway databases this module's runs created (test_db_no_database_is_left_behind).
 CREATED: list[str] = []
 
-#: Every object's outcome in PixelVyne today, and a phrase its reason must contain (README.md, "Outcome of every object").
+
+def changed(text: str, *replacements: tuple[str, str]) -> str:
+    """``text`` with each (old, new) replaced. Every replacement must really change it: a wrong version that is
+    silently the right one would prove nothing."""
+    for old, new in replacements:
+        assert old in text, f"nothing to replace: {old!r}"
+        after = text.replace(old, new)
+        assert after != text, f"the replacement changes nothing: {old!r}"
+        text = after
+    return text
+
+
+#: What ends the original sample's run today (ORD-F1): the moved_on column's DEFAULT SYSDATE.
+SYSDATE_PROBLEM = ("moved_on: the default SYSDATE is not a literal, so the prepared-target check cannot compare it "
+                   "(M3 creates such defaults)")
+
+#: Every object's outcome in the "moved_on" variant today, and a phrase its reason must contain (README.md,
+#: "Outcome of every object"). The original sample's outcome is not_run: ORIGINAL_OUTCOMES.
 EXPECTED_OUTCOMES: dict[str, tuple[ObjectStatus, str]] = {
     **{t: (ObjectStatus.PASSED, "prepared before the run, not migrated by it") for t in A.TABLE_IDS},
     A.SEQUENCE: (ObjectStatus.PASSED, "prepared before the run, not migrated by it"),
@@ -73,29 +93,47 @@ EXPECTED_OUTCOMES: dict[str, tuple[ObjectStatus, str]] = {
     A.CUSTOMER_SALES: (ObjectStatus.NOT_CONVERTED, f"depends on {A.LINE_AMOUNTS} (needs_human)"),
 }
 
-#: The variant upload (README.md, "Variant"): NVL2 written as CASE by hand, and sync_inventory_count's
-#: parameter declared CHAR, so the stacked views and the MERGE are reached. Labelled a variant: it is
-#: not the sample, and its passes say nothing about NVL2.
+#: The original sample, as committed on 9 Dec (ebb6abf): one table cannot be compared, so nothing
+#: is converted. The other tables and the sequence pass the schema check only.
+STOPPED_TABLE = A.TABLE_IDS[A.TABLES.index("stock_movements")]
+ORIGINAL_OUTCOMES: dict[str, ObjectStatus] = {
+    k: ObjectStatus.NEEDS_HUMAN if k == STOPPED_TABLE
+    else ObjectStatus.PASSED if k in A.TABLE_IDS or k == A.SEQUENCE else ObjectStatus.NOT_CONVERTED
+    for k in EXPECTED_OUTCOMES}
+
+#: The "moved_on" variant (README.md, "Two variants"): NOT the sample. The column loses its DEFAULT SYSDATE and
+#: becomes NOT NULL, and reserve_order inserts SYSDATE itself, so the run gets past the prepared-target check
+#: (ORD-F1). Everything below that says what an object ends as runs this variant.
+MOVED_ON_VARIANT = (
+    ("01_schema.sql", "  moved_on        DATE          DEFAULT SYSDATE\n", "  moved_on        DATE          NOT NULL\n"),
+    ("04_procedures.sql", "qty_delta, reason, order_id)\n", "qty_delta, reason, order_id, moved_on)\n"),
+    ("04_procedures.sql", "'RESERVE', p_order_id);", "'RESERVE', p_order_id, SYSDATE);"),
+)
+#: ... and the same edit of the hand-written target.
+MOVED_ON_TARGET = ("  moved_on        timestamp(0) DEFAULT date_trunc('second', LOCALTIMESTAMP)\n",
+                   "  moved_on        timestamp(0) NOT NULL\n")
+
+#: The "NVL2" variant (README.md, "Two variants"): the moved_on variant, with NVL2 written as CASE by hand and
+#: sync_inventory_count's parameter declared CHAR, so the stacked views and the MERGE are reached. Labelled a
+#: variant: it is not the sample, and its passes say nothing about NVL2.
 VARIANT = (
+    *MOVED_ON_VARIANT,
     ("06_views.sql", "NVL2(l.discount_pct, 'Y', 'N')", "CASE WHEN l.discount_pct IS NOT NULL THEN 'Y' ELSE 'N' END"),
     ("06_views.sql", "NVL2(l.discount_pct, l.discount_pct / 100, 0)",
      "CASE WHEN l.discount_pct IS NOT NULL THEN l.discount_pct / 100 ELSE 0 END"),
     ("04_procedures.sql", "sync_inventory_count (p_warehouse IN VARCHAR2)", "sync_inventory_count (p_warehouse IN CHAR)"),
 )
 
-#: The sample's table as committed on 9 Dec (ebb6abf), before ORD-F1 made this sample drop the default.
-ORIGINAL_MOVED_ON = (("01_schema.sql", "  moved_on        DATE          NOT NULL           -- set by reserve_order (SYSDATE)\n",
-                      "  moved_on        DATE          DEFAULT SYSDATE\n"),)
-
 
 def sources(substitutions=()) -> list[SourceFile]:
+    """The sample's files as committed, or a variant of them; every substitution must find its file and change it."""
     files = []
+    assert {name for name, _, _ in substitutions} <= {p.name for p in SAMPLE.glob("*.sql")}
     for path in sorted(SAMPLE.glob("*.sql")):
         text = path.read_text(encoding="utf-8")
         for name, old, new in substitutions:
             if name == path.name:
-                assert old in text, (name, old)
-                text = text.replace(old, new)
+                text = changed(text, (old, new))
         files.append(SourceFile.of(path.name, text))
     return files
 
@@ -158,14 +196,35 @@ def demo_run(substitutions=(), *, run_id: str, lend: bool = True, target: Path =
         return run_demo_migration(sources(substitutions), admin_url=ADMIN_URL, pv_env="development", run_id=run_id)
 
 
-@pytest.fixture(scope="module")
-def run() -> MigrationRun:
-    return demo_run(run_id="pv-orders-sample")
+def write_target(folder: Path, *replacements: tuple[str, str]) -> Path:
+    """The hand-written target in ``folder``, its schema edited."""
+    schema = (TARGET / "01_schema.sql").read_text(encoding="utf-8")
+    (folder / "01_schema.sql").write_text(changed(schema, *replacements), encoding="utf-8")
+    shutil.copy(TARGET / "02_seed_data.sql", folder / "02_seed_data.sql")
+    return folder
 
 
 @pytest.fixture(scope="module")
-def variant_run() -> MigrationRun:
-    return demo_run(VARIANT, run_id="pv-orders-variant")
+def original_run() -> MigrationRun:
+    """The sample exactly as committed, on the target that matches it."""
+    return demo_run(run_id="pv-orders-original")
+
+
+@pytest.fixture(scope="module")
+def moved_on_target(tmp_path_factory) -> Path:
+    return write_target(tmp_path_factory.mktemp("orders-target"), MOVED_ON_TARGET)
+
+
+@pytest.fixture(scope="module")
+def run(moved_on_target) -> MigrationRun:
+    """The moved_on variant."""
+    return demo_run(MOVED_ON_VARIANT, run_id="pv-orders-moved-on", target=moved_on_target)
+
+
+@pytest.fixture(scope="module")
+def variant_run(moved_on_target) -> MigrationRun:
+    """The NVL2 variant."""
+    return demo_run(VARIANT, run_id="pv-orders-variant", target=moved_on_target)
 
 
 def _tests(run: MigrationRun, object_id: str) -> list:
@@ -210,12 +269,13 @@ def test_the_postgresql_seed_holds_the_same_rows_as_the_oracle_seed():
                        "INSERT INTO orders VALUES (5003, 302, DATE '2026-10-07', 'NEW', 'DEL', NULL);")]
 
 
-def test_the_routes_before_any_database_is_touched():
+@pytest.mark.parametrize("substitutions", [(), MOVED_ON_VARIANT], ids=["original", "moved_on variant"])
+def test_the_routes_before_any_database_is_touched(substitutions):
     from app.contracts import Route
     from app.orchestration.oracle_dialect import ORACLE
     from app.orchestration.pipeline import analyse
 
-    analysis = analyse(sources(), ORACLE)
+    analysis = analyse(sources(substitutions), ORACLE)
     assert len(analysis.objects) == 19 and all(e.can_proceed for e in analysis.readiness.objects)
     routes = {k: v for k, v in analysis.routes.items() if not k.startswith(("table:", "sequence:"))}
     assert routes == {
@@ -225,7 +285,43 @@ def test_the_routes_before_any_database_is_touched():
         A.PRICE_TRIGGER: Route.RULES, A.ORDER_TOTALS: Route.RULES, A.CUSTOMER_SALES: Route.RULES}
 
 
-# ------------------------------------------------------------------ the sample through the demo engine
+def test_the_original_keeps_its_default_and_the_variant_changes_only_that():
+    """The sample is the 9 Dec one: moved_on has DEFAULT SYSDATE and reserve_order leaves it to the default. The
+    variant differs from it in those lines only."""
+    original, variant = ({f.name: f.text.splitlines() for f in sources(s)} for s in ((), MOVED_ON_VARIANT))
+    differ = {name: [(a.split(), b.split()) for a, b in zip(original[name], variant[name], strict=True) if a != b]
+              for name in original}
+    assert differ.pop("01_schema.sql") == [(["moved_on", "DATE", "DEFAULT", "SYSDATE"], ["moved_on", "DATE", "NOT", "NULL"])]
+    insert, values = differ.pop("04_procedures.sql")
+    assert "moved_on)" in insert[1] and "moved_on)" not in insert[0]
+    assert values[1][-2:] == ["p_order_id,", "SYSDATE);"] and values[0][-1] == "p_order_id);"
+    assert not any(differ.values())
+
+
+def test_a_replacement_that_changes_nothing_is_an_error():
+    assert changed("a b a", ("a", "c")) == "c b c"
+    for replacements in ([("x", "y")], [("a", "a")], [("a", "b"), ("a", "c")]):
+        with pytest.raises(AssertionError):
+            changed("a", *replacements)
+    with pytest.raises(AssertionError):
+        sources((("99_no_such_file.sql", "a", "b"),))
+
+
+# ------------------------------------------------------------------ the original sample: not_run (ORD-F1)
+
+def test_db_ord_f1_the_original_sample_is_not_run(original_run):
+    """ORD-F1: one table's DEFAULT SYSDATE cannot be compared by the prepared-target check, although the target has
+    the matching default, so the whole run is not_run and no object is converted (by design today)."""
+    assert original_run.status is RunStatus.NOT_RUN
+    assert original_run.problems == [f"{STOPPED_TABLE} is mismatch: {SYSDATE_PROBLEM}"]
+    assert {o.object_id: o.status for o in original_run.objects} == ORIGINAL_OUTCOMES
+    for object_id, status in ORIGINAL_OUTCOMES.items():
+        if status is ObjectStatus.PASSED:
+            assert "prepared before the run, not migrated by it" in original_run.outcome(object_id).reason
+    assert original_run.metrics.deployed == original_run.metrics.validated == 0
+
+
+# ------------------------------------------------------------------ the moved_on variant through the demo engine
 
 def test_db_the_run_completes_with_hand_written_answers_and_gemini_off(run):
     assert run.status is RunStatus.COMPLETED and run.problems == []
@@ -233,7 +329,7 @@ def test_db_the_run_completes_with_hand_written_answers_and_gemini_off(run):
     assert run.metrics.gemini_requests == 0 and run.metrics.source_objects == run.metrics.reported_objects == 19
 
 
-def test_db_every_object_ends_as_expected_md_says(run):
+def test_db_every_object_ends_as_the_readme_says(run):
     got = {o.object_id: o.status for o in run.objects}
     assert got == {k: status for k, (status, _) in EXPECTED_OUTCOMES.items()}
     for object_id, (_, phrase) in EXPECTED_OUTCOMES.items():
@@ -296,7 +392,7 @@ def test_db_every_stopped_object_gets_a_ticket_and_the_report_renders(run):
     assert page.count(">blocked</span>") == 2
 
 
-# ------------------------------------------------------------------ the variant: the views and the MERGE reached
+# ------------------------------------------------------------------ the NVL2 variant: the views and the MERGE reached
 
 def test_db_variant_the_stacked_views_pass_on_every_row_through_the_rules(variant_run):
     for object_id in (A.LINE_AMOUNTS, A.ORDER_TOTALS, A.CUSTOMER_SALES):
@@ -320,26 +416,7 @@ def test_db_variant_the_merge_is_stopped_not_converted(variant_run):
     assert {k: variant_run.outcome(k).status for k in others} == {k: s for k, (s, _) in others.items()}
 
 
-# ------------------------------------------------------------------ what stops the whole run
-
-def test_db_ord_f1_a_default_sysdate_column_stops_the_whole_run(tmp_path):
-    """ORD-F1: the sample as committed on 9 Dec, on a target with the matching PostgreSQL default. One
-    table's DEFAULT SYSDATE cannot be compared by the prepared-target check, so the whole run is not_run
-    and no object is converted (by design today)."""
-    schema = (TARGET / "01_schema.sql").read_text(encoding="utf-8")
-    old = "  moved_on        timestamp(0) NOT NULL\n"
-    assert old in schema
-    (tmp_path / "01_schema.sql").write_text(
-        schema.replace(old, "  moved_on        timestamp(0) DEFAULT LOCALTIMESTAMP(0)\n"), encoding="utf-8")
-    shutil.copy(TARGET / "02_seed_data.sql", tmp_path / "02_seed_data.sql")
-    run = demo_run(ORIGINAL_MOVED_ON, run_id="pv-orders-sysdate", target=tmp_path)
-    assert run.status is RunStatus.NOT_RUN
-    movements = A.TABLE_IDS[A.TABLES.index("stock_movements")]
-    assert run.problems == [f"{movements} is mismatch: moved_on: the default SYSDATE is not a "
-                            "literal, so the prepared-target check cannot compare it (M3 creates such defaults)"]
-    assert run.outcome(movements).status is ObjectStatus.NEEDS_HUMAN
-    assert all(run.outcome(k).status is ObjectStatus.NOT_CONVERTED for k in A.GOLDEN_TESTS)
-
+# ------------------------------------------------------------------ what else stops the whole run
 
 def test_db_the_demo_as_it_ships_refuses_this_sample_on_the_payroll_target():
     """Uploaded to the demo unchanged (the payroll sample's target, no answers lent), the run is not_run:
@@ -360,17 +437,15 @@ def test_db_the_demo_as_it_ships_refuses_this_sample_on_the_payroll_target():
     ("DEFAULT 'A' NOT NULL", "NOT NULL", "status has default none, but the Oracle DDL has 'A'"),
 ], ids=["composite-key-order", "ascending-sequence", "sequence-maxvalue", "char-as-varchar", "lost-default"])
 def test_db_a_target_that_drifts_from_the_oracle_ddl_is_refused(tmp_path, old, new, reason):
+    """On the moved_on variant, whose undrifted target is accepted, so the drift is the only reason."""
     from app.migration.prepared_target import PreparedTargetSchema
     from app.orchestration import demo_engine
     from app.orchestration.oracle_dialect import ORACLE
     from app.orchestration.pipeline import analyse
 
     _server_or_skip().close()
-    schema = (TARGET / "01_schema.sql").read_text(encoding="utf-8")
-    assert old in schema
-    (tmp_path / "01_schema.sql").write_text(schema.replace(old, new), encoding="utf-8")
-    shutil.copy(TARGET / "02_seed_data.sql", tmp_path / "02_seed_data.sql")
-    files = sources()
+    write_target(tmp_path, MOVED_ON_TARGET, (old, new))
+    files = sources(MOVED_ON_VARIANT)
     objects = analyse(files, ORACLE).objects
     with orders_answer_key(tmp_path), demo_engine.sample_target(ADMIN_URL) as env:
         result = PreparedTargetSchema().migrate(
@@ -436,8 +511,8 @@ BEGIN
   FOR r IN SELECT product_id, qty FROM order_lines WHERE order_id = p_order_id ORDER BY line_no LOOP
     UPDATE inventory SET qty_on_hand = qty_on_hand - r.qty
      WHERE warehouse_code = v_warehouse AND product_id = r.product_id;
-    INSERT INTO stock_movements (movement_id, warehouse_code, product_id, qty_delta, reason, order_id, moved_on)
-    VALUES (nextval('movement_seq'), v_warehouse, r.product_id, -r.qty, 'RESERVE', p_order_id, LOCALTIMESTAMP(0));
+    INSERT INTO stock_movements (movement_id, warehouse_code, product_id, qty_delta, reason, order_id)
+    VALUES (nextval('movement_seq'), v_warehouse, r.product_id, -r.qty, 'RESERVE', p_order_id);
     p_lines := p_lines + 1;
   END LOOP;
   UPDATE orders SET status = 'RESERVED' WHERE order_id = p_order_id;
@@ -459,19 +534,19 @@ SELECT category_id, parent_id, category_name, depth, category_path, root_name,
 }
 
 LITERAL = {
-    A.PRODUCT_LABEL: (CORRECT[A.PRODUCT_LABEL]
-                      .replace("DECLARE v_sku text;", "DECLARE v_sku products.sku%TYPE;")
-                      .replace("SELECT rpad(sku, 10),", "SELECT sku,")),
-    A.ORDER_STATUS_LABEL: (CORRECT[A.ORDER_STATUS_LABEL]
-                           .replace("CASE WHEN status IS NULL THEN 'Draft' WHEN status = 'NEW'",
-                                    "CASE status WHEN NULL THEN 'Draft' WHEN 'NEW'")
-                           .replace("WHEN status = 'RESERVED'", "WHEN 'RESERVED'")
-                           .replace("WHEN status = 'SHIPPED'", "WHEN 'SHIPPED'")
-                           .replace("INTO STRICT", "INTO")),
-    A.SYNC_INVENTORY_COUNT: (CORRECT[A.SYNC_INVENTORY_COUNT]
-                             .replace("  WHEN MATCHED AND c.counted_qty = 0 THEN DELETE\n", "")
-                             .replace("WHEN NOT MATCHED AND c.counted_qty > 0 THEN", "WHEN NOT MATCHED THEN")),
-    A.RESERVE_ORDER: CORRECT[A.RESERVE_ORDER].replace("INTO STRICT v_warehouse", "INTO v_warehouse"),
+    A.PRODUCT_LABEL: changed(CORRECT[A.PRODUCT_LABEL],
+                             ("DECLARE v_sku text;", "DECLARE v_sku products.sku%TYPE;"),
+                             ("SELECT rpad(sku, 10),", "SELECT sku,")),
+    A.ORDER_STATUS_LABEL: changed(CORRECT[A.ORDER_STATUS_LABEL],
+                                  ("CASE WHEN status IS NULL THEN 'Draft' WHEN status = 'NEW'",
+                                   "CASE status WHEN NULL THEN 'Draft' WHEN 'NEW'"),
+                                  ("WHEN status = 'RESERVED'", "WHEN 'RESERVED'"),
+                                  ("WHEN status = 'SHIPPED'", "WHEN 'SHIPPED'"),
+                                  ("INTO STRICT", "INTO")),
+    A.SYNC_INVENTORY_COUNT: changed(CORRECT[A.SYNC_INVENTORY_COUNT],
+                                    ("  WHEN MATCHED AND c.counted_qty = 0 THEN DELETE\n", ""),
+                                    ("WHEN NOT MATCHED AND c.counted_qty > 0 THEN", "WHEN NOT MATCHED THEN")),
+    A.RESERVE_ORDER: changed(CORRECT[A.RESERVE_ORDER], ("INTO STRICT v_warehouse", "INTO v_warehouse")),
 }
 
 #: The cases each literal version must fail (EXPECTED.md, "What a literal conversion gets wrong").
@@ -490,17 +565,17 @@ _MERGE, _RESERVE = CORRECT[A.SYNC_INVENTORY_COUNT], CORRECT[A.RESERVE_ORDER]
 #: error's message is not compared. ORD-F4: a function's rows are never fetched.
 WRONG_BUT_PASSED: dict[str, tuple[str, set[str] | None, str]] = {
     "ORD-F2 merge keeps the zero row (DELETE WHERE lost)": (
-        A.SYNC_INVENTORY_COUNT, None, _MERGE.replace("  WHEN MATCHED AND c.counted_qty = 0 THEN DELETE\n", "")),
+        A.SYNC_INVENTORY_COUNT, None, changed(_MERGE, ("  WHEN MATCHED AND c.counted_qty = 0 THEN DELETE\n", ""))),
     "ORD-F2 merge adds the count to the stock": (
-        A.SYNC_INVENTORY_COUNT, None, _MERGE.replace("UPDATE SET qty_on_hand = c.counted_qty,",
-                                                     "UPDATE SET qty_on_hand = i.qty_on_hand + c.counted_qty,")),
+        A.SYNC_INVENTORY_COUNT, None, changed(_MERGE, ("UPDATE SET qty_on_hand = c.counted_qty,",
+                                                     "UPDATE SET qty_on_hand = i.qty_on_hand + c.counted_qty,"))),
     "ORD-F2 reserve marks the order SHIPPED": (
-        A.RESERVE_ORDER, None, _RESERVE.replace("SET status = 'RESERVED'", "SET status = 'SHIPPED'")),
+        A.RESERVE_ORDER, None, changed(_RESERVE, ("SET status = 'RESERVED'", "SET status = 'SHIPPED'"))),
     "ORD-F2 reserve takes twice the stock": (
-        A.RESERVE_ORDER, None, _RESERVE.replace("SET qty_on_hand = qty_on_hand - r.qty", "SET qty_on_hand = qty_on_hand - 2 * r.qty")),
+        A.RESERVE_ORDER, None, changed(_RESERVE, ("SET qty_on_hand = qty_on_hand - r.qty", "SET qty_on_hand = qty_on_hand - 2 * r.qty"))),
     "ORD-F3 reserve raises the wrong application error": (
-        A.RESERVE_ORDER, None, _RESERVE.replace("RAISE EXCEPTION 'Not enough stock for product %', r.product_id",
-                                                "RAISE EXCEPTION 'Order % is not NEW', p_order_id")),
+        A.RESERVE_ORDER, None, changed(_RESERVE, ("RAISE EXCEPTION 'Not enough stock for product %', r.product_id",
+                                                "RAISE EXCEPTION 'Order % is not NEW', p_order_id"))),
     "ORD-F4 cursor over every order": (A.ORDERS_FOR_CUSTOMER, {"rc-04"}, """
 CREATE FUNCTION orders_for_customer(p_customer_id numeric) RETURNS refcursor LANGUAGE plpgsql AS $$
 DECLARE v_rc refcursor;

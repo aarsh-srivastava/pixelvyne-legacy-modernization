@@ -7,7 +7,14 @@ migration trap it carries.
 
 **Wired in, as a test only.** `backend/tests/test_orders_sample_demo.py` runs this folder through
 the demo engine; [README.md](README.md) says what every object ends as in PixelVyne today, why, and
-which findings the sample exposes. The demo as it ships (the web app) does not use this sample.
+which findings the sample exposes. Today the sample itself ends **not_run** (finding ORD-F1:
+`stock_movements.moved_on DEFAULT SYSDATE`); the test reaches the other objects through a labelled
+variant of that column. The demo as it ships (the web app) does not use this sample, and the sample
+stays out of it until the answer key is fixed (ORD-F2, ORD-F3) and reviewed.
+
+**Not verified.** The answer key cannot check an updated value or a deleted row. So UPDATE and DELETE
+work (`sync_inventory_count`, `reserve_order`) must not be called verified, whatever passes. INSERTs
+in procedures are checked only as far as the answer key goes: the new rows and their unmasked columns.
 
 **How the golden values were made: by hand, never on Oracle.** No Oracle database was available.
 The values were derived from Oracle semantics and the seed rows. The original commit (9 Dec) also
@@ -15,9 +22,9 @@ reports a cross-check with a hand-written, Oracle-like emulation on PostgreSQL 1
 in the repository and was not repeated. What was repeated (28 Dec), by the test above, on
 PostgreSQL 16: hand-written PostgreSQL versions of `product_label`, `order_status_label`,
 `sync_inventory_count`, `reserve_order` and `category_tree` match every answer of their 18 cases.
-PixelVyne's own conversion of the trigger matches its 4 cases in the sample run. The three stacked
-views match their 3 cases only in the labelled variant, where NVL2 is rewritten as CASE by hand
-(README.md); in the sample itself they are not converted. That shows the answers are consistent
+PixelVyne's own conversion of the trigger matches its 4 cases in the moved_on variant. The three
+stacked views match their 3 cases only in the NVL2 variant, where NVL2 is rewritten as CASE by hand
+(README.md). In the sample itself nothing is converted. That shows the answers are consistent
 with a faithful PostgreSQL translation. It does not show that Oracle returns them, and for the two
 procedures it does not show much: see "What the test can check" in sections 4 and 5. The machine-readable copy is `backend/tests/orders_sample_answers.py`, labelled
 hand-written. **The first real Oracle run is the authority:** if it disagrees with this file,
@@ -40,7 +47,7 @@ transaction that is rolled back afterwards.
 | 5 | `order_lines` | table | 01 | orders, products | **composite PK** (order_id, line_no) |
 | 6 | `inventory` | table | 01 | products | **composite PK** (warehouse_code, product_id) |
 | 7 | `inventory_counts` | table | 01 | | **composite PK**; MERGE source |
-| 8 | `stock_movements` | table | 01 | | `moved_on` NOT NULL, set to SYSDATE by reserve_order (no `DEFAULT SYSDATE`: finding ORD-F1) |
+| 8 | `stock_movements` | table | 01 | | `DEFAULT SYSDATE` (stops the whole run today: finding ORD-F1) |
 | 9 | `movement_seq` | sequence | 01 | | **descending** (INCREMENT BY -1), MAXVALUE, CACHE |
 | 10 | `product_label` | function | 03 | products | **CHAR(n)** padding in `\|\|` and `LENGTH` |
 | 11 | `order_status_label` | function | 03 | orders | **DECODE** with NULL, **NVL2**, `''` |
@@ -183,7 +190,7 @@ A status other than NEW (NULL included) → ORA-20010. Unknown order → ORA-014
 
 **Golden test ro-01:** `reserve_order(5002, p_lines)` → `p_lines = 2`, and:
 - `inventory` BLR 203: 2 → **1**; BLR 204: 5 → **2**; nothing else changes.
-- `stock_movements` +2 rows (`moved_on` = SYSDATE; in the test both `movement_id` and `moved_on` are
+- `stock_movements` +2 rows (`moved_on` = SYSDATE, from the column's default; in the test both `movement_id` and `moved_on` are
   masked, as the payroll sample masks its sequence ids, so which line got which id is not checked):
 
 | movement_id | warehouse_code | product_id | qty_delta | reason | order_id |
@@ -317,7 +324,7 @@ The seed inserts categories out of alphabetical order, so insert order cannot fa
 | CHAR(n) | `products.sku` stays `char(10)` with padding: `octet_length(sku) = 10` for every row; CHAR(1)/CHAR(3) keep their lengths |
 | `''` in seed | `orders.promo_code` for 5003 is **NULL** after copying (Oracle stored NULL) |
 | Self-FK | `product_categories.parent_id` FK to itself; rows need parents before children, or deferred/after-load constraints |
-| Defaults | `products.status DEFAULT 'A'`, `inventory.reorder_level DEFAULT 0`. (`stock_movements.moved_on DEFAULT SYSDATE` was removed on 28 Dec: finding ORD-F1) |
+| Defaults | `products.status DEFAULT 'A'`, `inventory.reorder_level DEFAULT 0`, `stock_movements.moved_on DEFAULT SYSDATE` (→ a PostgreSQL date/time default) |
 | Row counts | product_categories 10, products 7, customers 4, orders 5, order_lines 8, inventory 7, inventory_counts 5, stock_movements 2 |
 | `movement_seq` | descending: INCREMENT BY -1, MAXVALUE 900000, MINVALUE 1, NOCYCLE, CACHE 20. With the M3 descending rule (`min(LAST_NUMBER, lowest copied id + increment)` = `min(899998, 899999 − 1)`), the **next value must be 899998**. An ascending rule would give 900001, which is above MAXVALUE: the sequence would be exhausted. |
 
@@ -344,10 +351,10 @@ The seed inserts categories out of alphabetical order, so insert order cannot fa
 | Object | Failing tests | Root cause |
 | --- | --- | --- |
 | product_label | pl-01, pl-02 | CHAR(n) padding / LENGTH |
-| order_status_label | os-04 (os-03 with a hand-ported seed) | DECODE NULL; `''` (no `STRICT` is not caught: os-06 still returns NULL) |
+| order_status_label | os-04 (os-03 with a hand-ported seed) | DECODE NULL; `''` (the 9 Dec version also listed os-06 for a missing `STRICT`; it still returns NULL, so it does not fail) |
 | orders_for_customer | all, if the harness does not FETCH | REF cursor |
 | sync_inventory_count | si-01 | MERGE DELETE WHERE / insert WHERE |
-| reserve_order | ro-05 (no `STRICT`); ro-01 only if the target's sequence ascends, which the prepared-target check refuses first | descending sequence; collections; no `STRICT` |
+| reserve_order | ro-05 (no `STRICT`); ro-01 only if the target's sequence ascends, which the prepared-target check refuses first (the 9 Dec version listed ro-01 without this condition) | descending sequence; collections; no `STRICT` |
 | order_lines_price_trg | tp-03 | no `STRICT` |
 | v_customer_sales | vc-01 (row 303) | DECODE NULL |
 | v_order_line_amounts, v_order_totals | none expected if converted correctly | NVL2 rewrite only |
@@ -355,7 +362,7 @@ The seed inserts categories out of alphabetical order, so insert order cannot fa
 
 Two views deliberately have no hidden semantic trap, so a run shows clean passes too. Today they
 do not: NVL2 has no deterministic rule, so `v_order_line_amounts` waits for Gemini or a person and
-both views above it are blocked. They pass only in the labelled variant (README.md).
+both views above it are blocked. They pass only in the labelled NVL2 variant (README.md).
 
 `backend/tests/test_orders_sample_demo.py` holds a literal PostgreSQL version of product_label,
 order_status_label, sync_inventory_count and reserve_order, and checks that the answer key fails

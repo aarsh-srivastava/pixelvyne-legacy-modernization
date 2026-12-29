@@ -26,7 +26,7 @@ END sync_inventory_count;
 -- Reserve stock for a NEW order at its ship warehouse.
 -- All lines are checked first; if any line lacks stock, nothing changes and
 -- ORA-20011 is raised. Otherwise stock is reduced, one stock_movements row is written
--- per line (ids from the descending movement_seq, in line order; moved_on = SYSDATE), the order becomes
+-- per line (ids from the descending movement_seq, in line order), the order becomes
 -- RESERVED, and p_lines returns the number of lines.
 -- Not NEW (including a NULL/draft status) -> ORA-20010. Unknown order -> ORA-01403.
 CREATE OR REPLACE PROCEDURE reserve_order (
@@ -86,8 +86,8 @@ BEGIN
        AND product_id = v_product_ids(i);
 
   FORALL i IN 1 .. v_product_ids.COUNT
-    INSERT INTO stock_movements (movement_id, warehouse_code, product_id, qty_delta, reason, order_id, moved_on)
-    VALUES (movement_seq.NEXTVAL, v_warehouse, v_product_ids(i), -v_qtys(i), 'RESERVE', p_order_id, SYSDATE);
+    INSERT INTO stock_movements (movement_id, warehouse_code, product_id, qty_delta, reason, order_id)
+    VALUES (movement_seq.NEXTVAL, v_warehouse, v_product_ids(i), -v_qtys(i), 'RESERVE', p_order_id);
 
   UPDATE orders
      SET status = 'RESERVED'
