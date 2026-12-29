@@ -1134,9 +1134,12 @@ _CREATE_STATEMENT = re.compile(
     r"(?:PACKAGE\s+(BODY\s+)?)?((?:\"[^\"]*\"|[\w$#]+)(?:\s*\.\s*(?:\"[^\"]*\"|[\w$#]+))?))", re.I | re.M)
 
 
-def _hidden_create(statement: str) -> int | None:
+def _hidden_create(statement: str, earlier: set[bool]) -> int | None:
     """Offset of a CREATE hidden in a function, procedure or package statement, or None. Its object would
-    be lost. One package specification and one body with the same name may share a statement."""
+    be lost. One package specification and one body with the same name may share a statement.
+
+    ``earlier`` collects what the package has so far (False: specification, True: body), over all its
+    statements: a second one is hidden too."""
     try:
         masked = mask_oracle(statement, keep_positions=True)
     except ValueError:
@@ -1148,6 +1151,10 @@ def _hidden_create(statement: str) -> int | None:
         unit = (bool(create.group(2)), name) if package else None
         if seen and (unit is None or unit in seen or not any(other[1] == name for other in seen if other)):
             return create.start(1)
+        if unit is not None:
+            if unit[0] in earlier:
+                return create.start(1)
+            earlier.add(unit[0])
         seen.add(unit or ("other", create.start(1)))
     return None
 
@@ -1636,12 +1643,14 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
             )
         )
         if kind in {"PACKAGE", "PACKAGE BODY", "FUNCTION", "PROCEDURE"}:
+            earlier: set[bool] = set()
             for part, (filename, first_line) in zip(item["source_parts"], item["part_places"], strict=True):
-                hidden = _hidden_create(part)
+                hidden = _hidden_create(part, earlier)
                 if hidden is not None:
                     raise MigrationInputError(
                         f"{filename} line {_line_at(part, hidden, first_line)}: another CREATE follows {kind.lower()} {name} "
-                        'without a "/" on a line of its own between them, so its object would be lost. Nothing was migrated.')
+                        'without a "/" on a line of its own between them, or defines it a second time, so an object would '
+                        "be lost. Nothing was migrated.")
             # Extract implemented functions and procedures from package bodies.
         if kind in {"PACKAGE", "PACKAGE BODY"}:
             try:
