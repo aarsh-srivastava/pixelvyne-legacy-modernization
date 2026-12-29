@@ -45,6 +45,27 @@ function WaitHealth($s, $want, $seconds) {
 function PortInUse($port) {
   try { $c = New-Object Net.Sockets.TcpClient; $c.Connect("127.0.0.1", $port); $c.Close(); return $true } catch { return $false }
 }
+function TryConnect([string]$address, [int]$port) {  # "Connected", or why not (a .NET SocketError name)
+  $c = New-Object Net.Sockets.TcpClient
+  try {
+    if ($c.ConnectAsync($address, $port).Wait(5000)) { return "Connected" }
+    return "TimedOut"
+  } catch {
+    $e = $_.Exception.GetBaseException()
+    if ($e -is [Net.Sockets.SocketException]) { return "$($e.SocketErrorCode)" }
+    return $e.Message
+  } finally { $c.Close() }
+}
+function LanCheck($address, $port) {  # only a refused connection proves that the port is not open there
+  if (-not $address) { Say "SKIP  no network address found for the network check"; return }
+  $outcome = TryConnect $address $port
+  if ($outcome -eq "Connected") {
+    $code = Http "http://${address}:$port/api/v1/health"
+    if ($code -ne 0) { Fail "the API answered $code on $address" } else { Fail "port $port accepted a connection on $address" }
+  } elseif ($outcome -eq "ConnectionRefused") {
+    Pass "the API does not answer on the network address $address (connection refused)"
+  } else { Say "SKIP  the network address $address could not be checked: $outcome" }
+}
 
 try {
   Say "PixelVyne Compose smoke test  $(Get-Date)  commit $(git rev-parse --short HEAD 2>$null)"
@@ -85,10 +106,7 @@ try {
   $lan = (Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue |
           Where-Object { $_.IPAddress -notlike "127.*" -and $_.IPAddress -notlike "169.254.*" -and $_.InterfaceAlias -notlike "*vEthernet*" } |
           Select-Object -First 1).IPAddress
-  if ($lan) {
-    $code = Http "http://${lan}:$($Ports['api'])/api/v1/health"
-    if ($code -eq 0) { Pass "the API does not answer on the network address $lan" } else { Fail "the API answered $code on $lan" }
-  } else { Say "SKIP  no network address found for the network check" }
+  LanCheck $lan $Ports["api"]
 
   Say "3. health and readiness"
   if ((Http "$Api/api/v1/health") -eq 200) { Pass "/api/v1/health 200" } else { Fail "/api/v1/health" }
