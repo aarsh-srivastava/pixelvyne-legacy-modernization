@@ -83,7 +83,7 @@ _TOKEN = re.compile(
 _QUERY = re.compile(r"\s*(?:SELECT\s(?!\s*ON\s)|WITH\s+(?:(?:FUNCTION|PROCEDURE)\s|(?:\"[^\"]+\"|[\w$#]+)\s*(?:\([^()]*\)\s*)?AS\s*\())",
                     re.IGNORECASE)
 _STARTS = re.compile(
-    r"\s*(?:UPDATE\s+(?!(?:SET|OF|ON|AS|WAIT|NOWAIT|SKIP)(?![\w$#]))[\w\"(]"
+    r"\s*(?:UPDATE\s+(?!(?:SET|OF|ON|AS|WAIT|NOWAIT|SKIP|(?:(?:GLOBAL|LOCAL)\s+)?INDEXES|BLOCK\s+REFERENCES)(?![\w$#]))[\w\"(]"
     r"|DELETE\s+(?!(?:FROM|WHERE|ON|CASCADE|SET|ROWS|STATISTICS|SYSTEM)(?![\w$#]))[\w\"(]|INSERT\s+(?:ALL|FIRST)\s"
     r"|RENAME\s+(?!(?:TO|GLOBAL_NAME)\s)(?:\"[^\"]+\"|[\w$#]+)\s+TO\s"
     r"|CALL\s+(?!(?:IN|NOT)(?![\w$#]))[\w$#\".@]+\s*\(|LOCK\s+TABLE\s|PURGE\s+(?:TABLE|INDEX|TABLESPACE|RECYCLEBIN|DBA_RECYCLEBIN)(?![\w$#])"
@@ -97,10 +97,10 @@ _STARTS = re.compile(
     r"|MARK|NEWP|NUM|PAGES|PAU|SERVEROUT|SQL|SUF|TAB\s|TERM|TI(?:ME)?\s|TIMI|TRIM|UND|VER|WRA|XQUERY)\w*[ \t]+[^\s=]"
     r"|COL(?:UMN)?[ \t]+\S+[ \t]+(?:FOR(?:MAT)?|HEA(?:DING)?|JUS(?:TIFY)?|NEW_V\w*|OLD_V\w*|NOPRI(?:NT)?|PRI(?:NT)?|WRA\w*"
     r"|WOR\w*|TRU\w*|ON|OFF|CLE(?:AR)?|ALIAS|LIKE|NUL(?:L)?)(?![\w$#])"
-    r"|COMP(?:UTE)?\s(?![^\n]*STATISTICS)|STA(?:RT)?(?!\s+WITH\s)[ \t]+\S|CONN(?:ECT)?(?!\s+(?:BY|TO)\s)[ \t]+\S|!)", re.IGNORECASE)
+    r"|COMP(?:UTE)?[ \t]+(?![^\n]*STATISTICS)\S|STA(?:RT)?(?!\s+WITH\s)[ \t]+\S|CONN(?:ECT)?(?!\s+(?:BY|TO)\s)[ \t]+\S|!)", re.IGNORECASE)
 #: SQL*Plus words that are no part of a CREATE TABLE, SEQUENCE or INDEX; in a query they can be an alias.
 _PLUS = re.compile(
-    r"\s*(?:REM(?:ARK)?|PRO(?:MPT)?|SHO(?:W)?|SPO(?:OL)?|WHENEVER|EXIT|QUIT|COL|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|BRE(?:AK)?"
+    r"\s*(?:REM(?:ARK)?|PRO(?:MPT)?|SHO(?:W)?|SPO(?:OL)?|WHENEVER(?!\s+(?:NOT\s+)?SUCCESSFUL)|EXIT|QUIT|COL|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|BRE(?:AK)?"
     r"|PAU(?:SE)?|TIMI(?:NG)?|DESC(?:RIBE)?|DEF(?:INE)?|UNDEF(?:INE)?|ACC(?:EPT)?|HO(?:ST)?|VAR(?:IABLE)?|PRINT|DISC(?:ONNECT)?)"
     r"(?![\w$#])(?P<rest>[^\n]*)", re.IGNORECASE)
 _AFTER_ALIAS = re.compile(
