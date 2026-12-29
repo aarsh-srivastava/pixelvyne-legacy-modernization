@@ -39,7 +39,6 @@ from app.migration.allow_list import (
     SYNTAX_WORDS,
     UNRESOLVED,
 )
-from app.parsers.trigger_state import switched_off
 
 
 class Handling(str, Enum):
@@ -560,6 +559,8 @@ def detect_features(
         match = pattern.search(masked)
         if match:
             report.add(feature, Handling.REVIEW, detail, *where(match))
+
+    from app.parsers.trigger_state import switched_off
 
     if _CREATE_TRIGGER.match(masked) and switched_off(masked):
         report.add("DISABLED_TRIGGER", Handling.REVIEW,
