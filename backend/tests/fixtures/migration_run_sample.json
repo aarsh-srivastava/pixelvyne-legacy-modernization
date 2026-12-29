@@ -3281,6 +3281,26 @@
     "findings": [
       {
         "severity": "warning",
+        "code": "ANALYSIS_INCOMPLETE",
+        "object_id": "table:legacy.departments",
+        "source_file": "02_seed_data.sql",
+        "line": 4,
+        "text": "INSERT INTO departments ...",
+        "detail": "STATEMENT_NOT_READ: INSERT (4 statements, on lines 4, 5, 6, 7): PixelVyne does not read this statement, so nothing it does is migrated or checked",
+        "blocks": []
+      },
+      {
+        "severity": "warning",
+        "code": "ANALYSIS_INCOMPLETE",
+        "object_id": "table:legacy.employees",
+        "source_file": "02_seed_data.sql",
+        "line": 10,
+        "text": "INSERT INTO employees ...",
+        "detail": "STATEMENT_NOT_READ: INSERT (11 statements, on lines 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20): PixelVyne does not read this statement, so nothing it does is migrated or checked",
+        "blocks": []
+      },
+      {
+        "severity": "warning",
         "code": "SEMANTIC_RISK",
         "object_id": "procedure:legacy.monthly_payroll",
         "source_file": "05_procedures.sql",

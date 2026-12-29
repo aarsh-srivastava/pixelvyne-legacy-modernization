@@ -1,0 +1,242 @@
+"""Defect 6 of the 29 Dec report: a statement the parser does not know was skipped without a word.
+
+Every statement of an upload now either becomes an object, is a SQL*Plus display command or the end of a
+transaction, or gives a finding with its file and line. Offline: Oracle's answers are stood in.
+"""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+
+from app.contracts import MigrationInputError, SourceFile
+from app.contracts.readiness import FindingCode
+from app.orchestration.pipeline import analyse
+from app.parsers.oracle_parser import parse_sources_detailed
+from app.parsers.statements import source_statements
+from tests.test_foreign_key_isolation import FakeStages, files, passed, routine, run
+
+EMP = "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, n NUMBER(4));\n"
+F = "CREATE OR REPLACE FUNCTION f RETURN NUMBER IS\n  x NUMBER := 1;\nBEGIN\n  x := 2;\n  RETURN x;\nEND;\n/\n"
+
+
+def findings(*files: str):
+    """[(object, file, line, detail)] of the statements nobody read."""
+    sources = [SourceFile.of(f"{i}.sql", text) for i, text in enumerate(files, 1)]
+    return [f for f in analyse(sources).readiness.findings if f.detail.startswith("STATEMENT_NOT_READ")]
+
+
+def unread(text: str) -> list[tuple[str, int]]:
+    return [(u.what, u.lines[0]) for u in parse_sources_detailed({"1.sql": text}).unread]
+
+
+# ================================================================== 1. what the parser does not read
+
+@pytest.mark.parametrize("statement, what", [
+    ("CREATE TYPE t AS OBJECT (a NUMBER, b DATE);\n/", "CREATE TYPE"),
+    ("CREATE OR REPLACE TYPE BODY t AS\n MEMBER FUNCTION g RETURN NUMBER IS BEGIN RETURN 1; END;\nEND;\n/", "CREATE TYPE BODY"),
+    ("CREATE MATERIALIZED VIEW mv AS SELECT id FROM emp;", "CREATE MATERIALIZED VIEW"),
+    ("CREATE MATERIALIZED VIEW LOG ON emp;", "CREATE MATERIALIZED VIEW LOG"),
+    ("CREATE GLOBAL TEMPORARY TABLE tt (a NUMBER) ON COMMIT DELETE ROWS;", "CREATE GLOBAL TEMPORARY TABLE"),
+    ("CREATE PRIVATE TEMPORARY TABLE ora$ptt_x (a NUMBER);", "CREATE PRIVATE TEMPORARY TABLE"),
+    ("CREATE INDEX i ON emp (n);", "CREATE INDEX"),
+    ("CREATE UNIQUE INDEX i ON emp (n);", "CREATE UNIQUE INDEX"),
+    ("CREATE OR REPLACE PUBLIC SYNONYM s FOR emp;", "CREATE PUBLIC SYNONYM"),
+    ("CREATE EDITIONING VIEW ev AS SELECT id FROM emp;", "CREATE EDITIONING VIEW"),
+    ("CREATE SOMETHING NEW emp;", "CREATE SOMETHING"),
+    ("GRANT SELECT ON emp TO bob;", "GRANT"),
+    ("REVOKE SELECT ON emp FROM bob;", "REVOKE"),
+    ("ALTER TABLE emp ADD CONSTRAINT c CHECK (n > 0);", "ALTER TABLE"),
+    ("ALTER TRIGGER trg DISABLE;", "ALTER TRIGGER"),
+    ("ALTER SESSION SET CURRENT_SCHEMA = other;", "ALTER SESSION"),
+    ("COMMENT ON TABLE emp IS 'it''s; a test';", "COMMENT ON TABLE"),
+    ("DROP TABLE emp CASCADE CONSTRAINTS;", "DROP TABLE"),
+    ("TRUNCATE TABLE emp;", "TRUNCATE TABLE"),
+    ("INSERT INTO emp VALUES (1, 2);", "INSERT"),
+    ("UPDATE emp SET n = 1;", "UPDATE"),
+    ("DELETE FROM emp;", "DELETE"),
+    ("MERGE INTO emp USING dual ON (1 = 1) WHEN MATCHED THEN UPDATE SET n = 1;", "MERGE"),
+    ("SELECT * FROM emp;", "SELECT"),
+    ("BEGIN\n  EXECUTE IMMEDIATE 'CREATE TABLE zz (a NUMBER)';\n  NULL;\nEND;\n/", "anonymous block"),
+    ("DECLARE\n  a NUMBER;\nBEGIN\n  NULL;\nEND;\n/", "anonymous block"),
+    ("<<top>>\nBEGIN\n  NULL;\nEND;\n/", "anonymous block"),
+    ("CALL f();", "CALL"),
+    ("EXEC f", "EXEC"),
+    ("@other.sql", "@"),
+    ("@@ other.sql", "@@"),
+    ("START other.sql", "START"),
+    ("DEFINE x = 1", "DEFINE"),
+    ("CONNECT hr/hrpass@db", "CONNECT"),
+    ("SET ROLE admin;", "SET ROLE"),
+    ("FROBNICATE emp;", "FROBNICATE"),
+    ("(SELECT 1 FROM dual);", "("),
+])
+def test_a_statement_the_parser_does_not_read_is_listed_with_its_line(statement, what):
+    text = EMP + "\n" + statement + "\n" + F
+    parsed = parse_sources_detailed({"1.sql": text})
+    assert (what, 3) in [(u.what, u.lines[0]) for u in parsed.unread]
+    assert len(parsed.unread) == 1
+    assert {"table:legacy.emp", "function:legacy.f"} <= {o.object_id for o in parsed.objects}
+
+
+@pytest.mark.parametrize("command", [
+    "SET DEFINE OFF", "SET SERVEROUTPUT ON;", "PROMPT Don't panic; it's fine", "REM isn't it", "REMARK x", "SHOW ERRORS",
+    "SHOW ERRORS FUNCTION f;", "SPOOL out.log", "SPOOL OFF", "WHENEVER SQLERROR EXIT FAILURE", "COLUMN n FORMAT 999 -\n  HEADING 'N'",
+    "EXIT", "QUIT;", "CLEAR SCREEN", "COMMIT;", "COMMIT WORK;", "ROLLBACK;", "-- it's a comment", "/* it's\none */", ";", "/", "PAUSE",
+])
+def test_a_display_command_or_the_end_of_a_transaction_is_no_finding_and_hides_nothing(command):
+    parsed = parse_sources_detailed({"1.sql": EMP + command + "\n" + F + command + "\n" + EMP.replace("emp", "dept")})
+    assert parsed.unread == ()
+    assert {o.object_id for o in parsed.objects} == {"table:legacy.emp", "table:legacy.dept", "function:legacy.f"}
+
+
+def test_a_command_before_a_routine_does_not_cut_it_short():
+    """The line made the routine look like plain SQL, so it was cut at its first semicolon."""
+    parsed = parse_sources_detailed({"1.sql": "SET DEFINE OFF\nPROMPT f\n" + F})
+    [f] = parsed.objects
+    assert f.source_code.startswith("CREATE OR REPLACE FUNCTION f") and f.source_code.endswith("END;")
+    assert parsed.locations[f.object_id].line == 3
+
+
+# ================================================================== 2. FORCE VIEW is a view
+
+@pytest.mark.parametrize("head", ["CREATE FORCE VIEW", "CREATE OR REPLACE FORCE VIEW", "CREATE OR REPLACE NO FORCE VIEW",
+                                  "CREATE OR REPLACE NOFORCE VIEW", "CREATE OR REPLACE FORCE EDITIONABLE VIEW",
+                                  "CREATE OR REPLACE\nFORCE NONEDITIONABLE VIEW"])
+def test_a_force_view_is_read_as_the_view_it_is(head):
+    parsed = parse_sources_detailed({"1.sql": EMP + head + " v (a) AS SELECT id FROM emp;\n"})
+    view = next(o for o in parsed.objects if o.type.value == "view")
+    assert (view.object_id, view.depends_on, parsed.unread) == ("view:legacy.v", ["table:legacy.emp"], ())
+    assert "FORCE" not in view.source_code
+
+
+def test_force_belongs_to_views_only():
+    assert unread(EMP + "CREATE FORCE TABLE x (a NUMBER);") == [("CREATE FORCE", 2)]
+
+
+# ================================================================== 3. a statement hidden by another one
+
+@pytest.mark.parametrize("text, lost", [
+    ("CREATE TABLE a (x NUMBER); CREATE TABLE b (x NUMBER);", [("CREATE TABLE", 1)]),
+    ("CREATE TABLE a (x NUMBER)\n\nCREATE TABLE b (x NUMBER);", [("CREATE TABLE", 3)]),
+    (F.replace("/\n", "") + "CREATE TABLE b (x NUMBER);", [("CREATE TABLE", 7)]),
+    (F.replace("/\n", "") + "GRANT EXECUTE ON f TO bob;", [("GRANT", 7)]),
+    (EMP + "INSERT INTO emp VALUES (1, 1); CREATE TABLE b (x NUMBER);", [("INSERT", 2)]),
+])
+def test_a_statement_read_as_part_of_another_is_listed(text, lost):
+    assert unread(text) == lost
+
+
+def test_an_object_cut_short_is_listed():
+    """The parser ends a view at a line that ends in a semicolon, also inside a string."""
+    text = EMP + "CREATE VIEW v AS SELECT 'a;\nb' x FROM emp;\n"
+    parsed = parse_sources_detailed({"1.sql": text})
+    [found] = parsed.unread
+    assert (found.what, found.lines, found.partly) == ("CREATE VIEW", (2,), True)
+    [finding] = findings(text)
+    assert "only in part" in finding.detail
+
+
+def test_text_after_a_string_that_never_ends_is_listed():
+    text = EMP + "COMMENT ON TABLE emp IS 'oops;\nCREATE TABLE b (x NUMBER);\n"
+    assert unread(text) == [("COMMENT ON TABLE", 2)]
+    [finding] = findings(text)
+    assert "never closed" in finding.detail
+
+
+def test_a_comment_that_never_ends_is_listed():
+    text = EMP + "/* CREATE TABLE b (x NUMBER);\n"
+    assert unread(text) == [("unclosed comment", 2)] and "never closed" in findings(text)[0].detail
+
+
+def test_a_text_that_never_ends_inside_a_read_object_is_listed_too():
+    text = EMP + "CREATE VIEW v AS SELECT 'oops x FROM emp;\nGRANT SELECT ON v TO bob;\n"
+    assert "never closed" in findings(text)[0].detail
+
+
+# ================================================================== 4. the findings
+
+def test_each_finding_stands_on_the_statement_and_on_the_object_it_names():
+    found = findings(EMP + F, "\nCREATE INDEX i ON legacy.emp (n);\nALTER TABLE \"EMP\" ADD CONSTRAINT c UNIQUE (n);\n"
+                              "GRANT EXECUTE ON f TO bob;\nCOMMENT ON COLUMN emp.n IS 'x';\nCREATE TYPE t AS OBJECT (a NUMBER);\n/\n")
+    assert [(f.object_id, f.source_file, f.line, f.text) for f in found] == [
+        ("table:legacy.emp", "2.sql", 2, "CREATE INDEX i ON legacy.emp (n);"),
+        ("table:legacy.emp", "2.sql", 3, 'ALTER TABLE "EMP" ADD CONSTRAINT c UNIQUE (n);'),
+        ("function:legacy.f", "2.sql", 4, "GRANT EXECUTE ON f TO bob;"),
+        ("table:legacy.emp", "2.sql", 5, "COMMENT ON COLUMN emp.n IS '...';"),
+        ("table:legacy.emp", "2.sql", 6, "CREATE TYPE t AS OBJECT (a NUMBER);"),
+    ]
+    assert all(f.code is FindingCode.ANALYSIS_INCOMPLETE for f in found)
+    assert "names no object" in found[-1].detail and "names no object" not in found[0].detail
+
+
+def test_a_finding_without_an_object_of_its_own_stands_on_one_of_the_same_file():
+    [found] = findings(F, EMP + "CREATE TYPE t AS OBJECT (a NUMBER);\n/\n")
+    assert found.object_id == "table:legacy.emp"
+
+
+def test_seed_data_and_grants_are_counted_once_for_each_table():
+    rows = "".join(f"INSERT INTO emp VALUES ({i}, 0);\n" for i in range(500))
+    [found] = findings(EMP + rows + "COMMIT;\n")
+    assert found.line == 2 and "500 statements" in found.detail and len(found.detail) < 400
+
+
+def test_no_finding_shows_a_password_or_a_row():
+    found = findings(EMP + "CREATE USER u IDENTIFIED BY hunter2;\nCONNECT hr/hunter2@db\nDEFINE pw = hunter2\n"
+                     "ALTER USER u IDENTIFIED BY \"hunter2\";\nINSERT INTO emp VALUES (77, 'hunter2');\n"
+                     "CREATE DATABASE LINK l CONNECT TO u IDENTIFIED BY hunter2 USING 'x';\nEXEC p('hunter2')\n"
+                     "@hr/hunter2@db\nHOST sqlplus hr/hunter2\nSET ROLE r IDENTIFIED BY hunter2;\n")
+    assert len(found) == 10
+    assert not any("hunter2" in f"{f.text}{f.detail}" or "77" in f.text for f in found)
+
+
+def test_an_upload_of_statements_the_parser_does_not_read_is_refused_and_says_which():
+    """There is no object to put a finding on, and a run of nothing would look like a success."""
+    with pytest.raises(MigrationInputError, match=r"1\.sql line 2: CREATE TYPE.*1\.sql line 4: GRANT"):
+        analyse([SourceFile.of("1.sql", "\nCREATE TYPE t AS OBJECT (a NUMBER);\n/\nGRANT x TO y;\n")])
+    assert analyse([SourceFile.of("1.sql", "-- nothing here\n")]).parsed.objects == []
+
+
+def test_the_findings_stop_nothing_and_a_ticket_still_points_at_its_own_object():
+    """A ticket takes its line from the object's first finding; one about another statement is not it."""
+    ddl = EMP + "\n\n\n\n\n\nGRANT EXECUTE ON bad TO bob;\n"
+    result = run(files(ddl, routine("bad", "NULL;")), stages=FakeStages(fail={"function:legacy.bad"}))
+    assert all(o.can_proceed for o in result.readiness.objects)
+    [ticket] = [t for t in result.tickets if t.object_id == "function:legacy.bad"]
+    entry = result.readiness.entry("function:legacy.bad")
+    assert entry.line <= ticket.location.file_line <= entry.line + 3
+    assert 8 not in ticket.route_reason.finding_lines
+    passed(result, "table:legacy.emp")
+
+
+# ================================================================== 5. the scanner
+
+def test_statements_of_every_shape_are_told_apart():
+    text = ("CREATE TABLE a (x VARCHAR2(9) DEFAULT ';'); -- one; two\n" + F +
+            "CREATE VIEW w AS WITH FUNCTION g RETURN NUMBER IS BEGIN RETURN 1; END; SELECT g FROM dual;\n/\n"
+            "INSERT INTO a VALUES (q'[it's; fine]');\n/\n"
+            "SELECT 1\n/\nCREATE TRIGGER t BEFORE INSERT ON a BEGIN\n  comment := 1;\n  NULL;\nEND;\n/\nGRANT\nCREATE TABLE TO x;\n")
+    assert [(s.line, s.end) for s in source_statements(text)] == [
+        (1, 1), (2, 7), (9, 9), (11, 11), (13, 13), (15, 18), (20, 21)]
+
+
+def test_windows_line_ends_change_nothing():
+    text = EMP + F + "GRANT EXECUTE ON f TO bob;\n/\n/\n" + EMP.replace("emp", "dept")
+    parsed = parse_sources_detailed({"1.sql": text.replace("\n", "\r\n")})
+    assert [(u.what, u.lines) for u in parsed.unread] == [("GRANT", (9,))] and len(parsed.objects) == 3
+
+
+def test_a_large_upload_is_scanned_in_time():
+    import time
+
+    text = "".join(f"CREATE TABLE t{i} (a NUMBER, b VARCHAR2(10) DEFAULT 'x;y');\n" for i in range(20000)) + F * 2000
+    start = time.perf_counter()
+    assert len(list(source_statements(text))) == 22000
+    assert time.perf_counter() - start < 5
+
+
+def test_the_sample_reports_its_seed_data_and_nothing_else():
+    files = sorted((Path(__file__).parents[2] / "samples" / "oracle").glob("*.sql"))
+    unread_ = parse_sources_detailed({p.name: p.read_text() for p in files}).unread
+    assert {u.what for u in unread_} == {"INSERT"}

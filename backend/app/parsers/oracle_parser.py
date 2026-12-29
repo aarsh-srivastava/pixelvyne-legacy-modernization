@@ -10,7 +10,7 @@ from __future__ import annotations
 import functools
 import re
 from collections import defaultdict
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import Iterable
 
 from app.config import settings
@@ -27,6 +27,7 @@ from app.contracts import (
     parse_object_id,
     TriggerInfo,
 )
+from app.parsers.statements import SourceStatement, described, scan
 from app.migration.features import mask_oracle
 
 DEFAULT_SCHEMA = default_schema(settings.ORACLE_USER)
@@ -39,6 +40,7 @@ CREATE_PATTERN = re.compile(
     r"""
     \bCREATE\s+
     (?:OR\s+REPLACE\s+)?
+    (?P<force>(?:NO\s*)?FORCE\s+(?=(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?VIEW\b))?
     (?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?
     (?P<kind>
         PACKAGE\s+BODY |
@@ -61,11 +63,12 @@ CREATE_PATTERN = re.compile(
 
 def _plain_head(statement: str, match: re.Match) -> str:
     """The statement with its CREATE head written the usual way, so that every later reader finds the name:
-    a space before it, and IF NOT EXISTS (which changes nothing here) blanked. No line moves."""
+    a space before it, and IF NOT EXISTS and a view's FORCE (which change nothing here) blanked. No line moves."""
     start = match.start("schema") if match.group("schema") else match.start("name")
     head = statement[:start]
-    if match.group("guard"):
-        head = head[:match.start("guard")] + " " * len(match.group("guard"))
+    for word in ("force", "guard"):
+        if written := match.group(word):
+            head = head[:match.start(word)] + re.sub(r"[^\n]", " ", written) + head[match.end(word):]
     return head + ("" if head[-1].isspace() else " ") + statement[start:]
 
 
@@ -1322,6 +1325,48 @@ class ParseResult:
     reference_notes: dict[str, dict[str, tuple[str, str, str]]] = field(default_factory=dict)
     #: joined_words of every file: the words that are two words in the upload.
     joined_words: frozenset[str] = frozenset()
+    #: what the files hold and the parser did not read, in file order.
+    unread: tuple[UnreadStatement, ...] = ()
+
+
+@dataclass(frozen=True)
+class UnreadStatement:
+    """A statement of the upload that became no object, or did so only ``partly``. ``what``: its kind in words
+    (ALTER TABLE); ``names``: the name it is about, as written; ``text``: its first line without strings, rows
+    or passwords; ``lines``: where it starts, several for the grants, comments and rows of one table;
+    ``unclosed``: a string or comment in it runs to the end of the file."""
+
+    file: str
+    lines: tuple[int, ...]
+    what: str
+    names: tuple[str, ...]
+    text: str
+    partly: bool = False
+    unclosed: bool = False
+
+
+#: Listed once for each table, with every line: an upload can hold thousands.
+_COUNTED = re.compile(r"(?:INSERT|UPDATE|DELETE|MERGE|SELECT|GRANT|REVOKE|CALL|EXECUTE|EXEC|COMMENT ON .*)\Z")
+
+
+def _unread_statements(filename: str, statements: list[SourceStatement],
+                       read: dict[tuple[int, str, str], int]) -> list[UnreadStatement]:
+    """The statements that are no object of the parser. ``read``: (line, kind, name) of each CREATE it found
+    -> the last line it took for that object."""
+    found: dict[object, UnreadStatement] = {}
+    for number, statement in enumerate(statements):
+        match = CREATE_PATTERN.match(statement.code.lstrip()) if statement.command is None else None
+        end = read.get((statement.line, get_object_kind(match), oracle_canonical(match.group("name")))) if match else None
+        partly = end is not None and end < statement.end
+        if end is not None and not partly and not statement.unclosed:
+            continue
+        what, names, text = described(statement)
+        key = (what, names) if _COUNTED.match(what) and not statement.unclosed else number
+        if key in found:
+            found[key] = replace(found[key], lines=(*found[key].lines, statement.line))
+        else:
+            found[key] = UnreadStatement(filename, (statement.line,), what, names, text, partly, statement.unclosed)
+    return list(found.values())
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
@@ -1367,10 +1412,13 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
     discovered: list[dict] = []
     spellings: dict[str, SchemaSpelling] = {}       # canonical schema -> first CREATE naming it
     unusable: list[SchemaSpelling] = []
+    unread: list[UnreadStatement] = []
 
     # First pass: discover object declarations.
     for filename, content in sources.items():
+        statements, content = scan(content)      # without the SQL*Plus commands, which are no SQL
         cleaned = remove_comments(content)
+        read: dict[tuple[int, str, str], int] = {}
 
         for statement, first_line in split_statements_with_lines(cleaned):
             match = CREATE_PATTERN.search(statement)
@@ -1391,6 +1439,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                 unusable.append(spelling)
                 continue
             spellings.setdefault(canonical, spelling)
+            read[line, kind, oracle_canonical(match.group("name"))] = first_line + statement.count("\n")
 
             discovered.append(
                 {
@@ -1404,6 +1453,8 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                     "line": line,
                 }
             )
+
+        unread += _unread_statements(filename, statements, read)
 
     folded: dict[str, list[SchemaSpelling]] = defaultdict(list)
     for canonical, spelling in spellings.items():
@@ -1559,6 +1610,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         declared_schemas=declared_schemas,
         reference_notes=reference_notes,
         joined_words=frozenset().union(*map(joined_words, sources.values())),
+        unread=tuple(unread),
     )
 
 

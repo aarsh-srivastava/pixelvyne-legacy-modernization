@@ -121,7 +121,7 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   removing a comment joined two words (`d/*c*/ual`), which is read the wider way. Only this blocking uses these
   links: the conversion order and the impact analysis keep the parser's.
 * These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
-  yet, so it is neither checked nor reported. A run checks foreign keys in a prepared target; it creates none.
+  yet, so it is not checked; the statement is reported as `STATEMENT_NOT_READ` (below). A run checks foreign keys in a prepared target; it creates none.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
@@ -163,6 +163,13 @@ are written by hand there (no live Oracle runs are authorised).
   schema, which is not known. Single-schema projects are unchanged.
 * **D4** `GET /schema-map` returns the upload schema to viewers: it is metadata, not a credential.
   Changing the map stays engineer-only.
+* **No statement is skipped silently** (`app/parsers/statements.py`). Each statement of the upload becomes an
+  object, or is a SQL*Plus command that only shows or formats, or the end of a transaction, or gives a warning
+  `STATEMENT_NOT_READ` with its file and line: `CREATE TYPE`, materialized views, temporary tables, indexes,
+  `ALTER TABLE ... ADD CONSTRAINT`, `GRANT`, seed rows, anonymous blocks, `@script`, and anything PixelVyne has
+  never heard of. Rows, grants and comments of one table share one warning. It stands on the object the statement
+  names, else on the first of the file. It stops nothing, so a person has to judge what the missing statement
+  means. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
 * **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
   one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
 * **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is
