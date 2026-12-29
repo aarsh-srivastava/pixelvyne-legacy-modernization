@@ -119,11 +119,11 @@ def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     from app.schema.map_state import require_established
 
     project = db.get(Project, project_id)
-    require_established(project)              # first: whatever else is wrong, a blocked project says so
     try:
         dialect_for(project.source_dialect if project is not None else "oracle")
     except ValueError as exc:
         raise UnsupportedSourceDialect(f"This project's source language cannot be migrated yet: {exc}.") from None
+    require_established(project)              # before the files: a blocked project says so even when it is empty
     files = db.scalars(select(SourceFileRow).where(SourceFileRow.project_id == project_id)
                        .order_by(SourceFileRow.path)).all()
     if not files:
