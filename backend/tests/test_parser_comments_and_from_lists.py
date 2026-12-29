@@ -260,7 +260,7 @@ def test_malformed_text_adds_no_empty_or_stray_names(sql, reads):
     assert extract_table_references(sql)[0] == reads
 
 
-@pytest.mark.parametrize("name", ['"My Table"', '"Emp/*c*/"'])
+@pytest.mark.parametrize("name", ["tabl\u00e9", "1abc"])       # a quoted one: test_unsupported_names.py
 def test_a_later_table_whose_name_cannot_be_an_id_is_refused_with_the_reason(name):
     # leaving it out would hide a dependency; as the first table of the list it already stopped the parse
     from app.contracts import MigrationInputError
@@ -276,7 +276,7 @@ def test_the_refusal_names_the_file_line_and_object_but_not_the_name():
 
     body = ("CREATE OR REPLACE PACKAGE pk AS\n  PROCEDURE p;\nEND pk;\n/\n"
             "/* two\n lines */\nCREATE OR REPLACE PACKAGE BODY pk AS\n  PROCEDURE p IS\n    v NUMBER;\n  BEGIN\n"
-            "    SELECT 1 INTO v\n      FROM emp e,\n           \"pa55 word\" t;\n  END p;\nEND pk;\n/\n")
+            "    SELECT 1 INTO v\n      FROM emp e,\n           pa55\u00e9 t;\n  END p;\nEND pk;\n/\n")
     with pytest.raises(MigrationInputError) as info:
         parsed({"ok.sql": "CREATE TABLE emp (id NUMBER);\n", "code/pk.sql": body})
     assert "code/pk.sql line 13: a FROM list in package:legacy.pk" in str(info.value)

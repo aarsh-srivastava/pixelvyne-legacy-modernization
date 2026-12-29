@@ -163,6 +163,16 @@ What happens to each kind of object (checked again on 21 Dec):
 | an object that reaches it through others (a routine using a view of `"Emp"`) | `rules` | **blocked**: `not_converted`, `blocked_by` names it |
 | a routine that can run SQL given as text (`EXECUTE IMMEDIATE`, `OPEN rc FOR v_sql`, `DBMS_XMLGEN`, ...), or has a string naming it outside a message (see below) | REVIEW (`QUOTED_NAME`) | `needs_human` (never converted) |
 
+**A quoted name no object id can hold** (`"My Table"`, `"a-b"`: something other than letters, digits, `_`, `$` and
+`#`) is stricter than the table above. The upload is no longer refused as a whole. Every object that uses the name,
+or reaches it, ends `needs_human` with a reason that names the place and the name (`parsers/unsupported_names.py`).
+"Reaches" includes views, routines, `%TYPE`, synonyms, triggers fired by a change (also through a view or an
+`ON DELETE` action), a change to the parent of a stopped table, and SQL given as text. A name in the code of a package
+itself stops every member. A table, view or sequence declared with such a name is shown under a stand-in id
+(`unsupported_name_...`). The whole upload is still refused when the text does not say for certain who reaches the
+name: a statement the parser does not read uses it (`CREATE FORCE VIEW`, a materialized view), a "/" is missing
+between two objects, or a trigger's table cannot be told.
+
 Blocked objects are never converted or tested; REVIEW objects go to a person, so neither passes on its own
 (these rules apply only while the upload declares a quoted-case name; nothing changes for other uploads). In
 detail:

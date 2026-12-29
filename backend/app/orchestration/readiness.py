@@ -58,6 +58,7 @@ from app.migration.features import (
 )
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
+from app.parsers.unsupported_names import has_stand_in
 from app.contracts.readiness import redact
 
 #: Unresolved-reference kinds that stop an object, and their finding codes.
@@ -140,6 +141,8 @@ def build_readiness(
     # Missing and external references: each stops its object and everything downstream.
     stops: dict[str, list[str]] = {}       # object_id -> its own stopping references
     for unresolved in graph.unresolved:
+        if has_stand_in(unresolved.reference):
+            continue                           # "My Table": a QUOTED_NAME finding on each object it reaches
         code = _STOPPING_KINDS.get(unresolved.kind)
         if code is None:
             continue                           # system objects never block
@@ -175,6 +178,11 @@ def build_readiness(
                 findings.append(_finding(FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None,
                                          f"{QUOTED_NAME}: "
                                          + quoted_name_reason(obj.object_id, quoted[obj.object_id], own=True)))
+            for reached in obj.depends_on:
+                if reached in quoted.named_by and obj.object_id not in quoted:
+                    findings.append(_finding(
+                        FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None, f"{QUOTED_NAME}: "
+                        + quoted_name_reason(reached, quoted[reached], own=False, named_by=quoted.named_by[reached])))
 
     # Constructs, from the same feature report the converter routes by.
     for object_id, report in feature_reports(objects).items():

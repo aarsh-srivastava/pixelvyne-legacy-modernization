@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from app.contracts import IRObject, ObjectType, make_unresolved_id, parse_object_id
 from app.migration.features import line_of, mask_oracle
 from app.parsers.dependency_analyzer import DependencyGraph
+from app.parsers.unsupported_names import has_stand_in
 from app.parsers.oracle_parser import DEFAULT_SCHEMA, NameResolver, normalize_name, split_reference
 
 _WRITE_BEFORE = re.compile(r"(?:\bUPDATE|\bINSERT\s+INTO|\bDELETE\s+FROM|\bDELETE|\bMERGE\s+INTO)\s+$", re.I)
@@ -167,7 +168,9 @@ def _for_object(obj, links, triggers_on, unresolved_kind, location, resolver, no
                 if _points_to(resolver, m.group(0), dependency, obj.package, resolver.current(obj))]
         for match in hits:
             add(line_of(masked, match.start()), dependency, kind, match.group(0))
-        if kind != "system":
+        if has_stand_in(dependency):
+            reasons.append("it uses or reaches a quoted name PixelVyne does not support")
+        elif kind != "system":
             path = dependency.split(":", 1)[1]
             reason = f"refers to {path}, which is not in the upload ({kind})"
             # Object ids are lower-case, so "Employees" is kept as legacy.employees: say

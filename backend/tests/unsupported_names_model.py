@@ -1,0 +1,289 @@
+"""Random uploads that use names no object id can hold ("My Table"), and what in them reaches such a name.
+
+``upload(seed)`` first draws objects and the relations between them (who reads, changes, calls or references
+whom), then writes them as Oracle source in one of many spellings. ``Upload.reached`` follows the relations it
+drew, never the text, and shares no code with app.parsers.unsupported_names.
+"""
+
+from __future__ import annotations
+
+import random
+from dataclasses import dataclass, field
+
+BAD_NAMES = ("My Table", "ORDER LINES", "a-b", "Emp.Old", "50% off", "É t", "it's", "My  Table")
+
+
+@dataclass
+class Item:
+    kind: str                                   # table, view, sequence, function, procedure, trigger, package
+    name: str
+    package: str | None = None
+    bad: bool = False
+    uses: list[Item] = field(default_factory=list)       # read, called, typed by: enough to be reached
+    changes: list[tuple[Item, str]] = field(default_factory=list)       # (table or view, verb)
+    parents: list[tuple[Item, str]] = field(default_factory=list)       # (table, "" / CASCADE / SET NULL)
+    altered: list[tuple[Item, str]] = field(default_factory=list)       # the same, added by ALTER TABLE
+    on: Item | None = None                      # a trigger's table or view
+    dynamic: bool = False                       # runs SQL given as text
+    members: list[Item] = field(default_factory=list)
+    end_name: bool = True
+    synonym: str = ""
+    declared: bool = True                       # False: the upload only uses it
+
+    @property
+    def id(self) -> str:
+        return f"{self.kind}:legacy.{f'{self.package}.' if self.package else ''}{self.name}".lower()
+
+
+@dataclass
+class Upload:
+    files: dict[str, str]
+    items: list[Item]                           # members included
+    reached: set[str]                           # ids of what must not pass (bad names have none)
+    missed_members: set[str]                    # members the parser does not find (END without a name)
+
+
+def _spelled(rng: random.Random, item: Item, *, own: bool = False) -> str:
+    if item.synonym and not own and rng.random() < 0.3:
+        return rng.choice((item.synonym, item.synonym.lower()))
+    if item.bad:
+        return f'"{item.name}"'
+    return rng.choice((item.name.lower(), item.name, item.name.capitalize(), f'"{item.name}"', f"legacy.{item.name}",
+                       item.name.lower()))
+
+
+def _reached(items: list[Item]) -> set[int]:
+    """The relations followed to a fixed point: positions of the items that use or reach a bad name."""
+    named = {id(x) for i in items for x in (*i.uses, *(t for t, _ in i.changes), i.on, *(p for p, _ in i.parents + i.altered))}
+    found = {id(i) for i in items if i.bad and (i.declared or id(i) in named)}       # the others are not in the text
+    if found:
+        found |= {id(i) for i in items if i.dynamic}
+    while True:
+        # tables whose change reaches a bad name
+        hot: set[int] = set()
+        before = -1
+        while before != len(hot):
+            before = len(hot)
+            for item in items:
+                if item.kind == "trigger" and id(item) in found:
+                    hot.add(id(item.on))
+                if item.kind == "table":
+                    for parent, action in item.parents + item.altered:
+                        if id(item) in found or (action and id(item) in hot):
+                            hot.add(id(parent))
+                if item.kind == "view" and any(id(u) in hot for u in item.uses):
+                    hot.add(id(item))
+        more = set()
+        for item in items:
+            linked = [*item.uses, *(t for t, _ in item.changes), *(p for p, _ in item.parents + item.altered)]
+            if item.on is not None:
+                linked.append(item.on)
+            if any(id(x) in found for x in linked) or any(id(t) in hot for t, _ in item.changes):
+                more.add(id(item))
+            if item.kind == "package" and id(item) in found:           # its own code: every member runs it
+                more |= {id(m) for m in item.members}
+        if more <= found:
+            return found
+        found |= more
+
+
+def _query(rng, item: Item, target: str = "") -> str:
+    name, into = _spelled(rng, item), f" INTO {target}" if target else ""
+    other = "dual d"
+    return rng.choice((
+        f"SELECT 1{into} FROM {name}", f"SELECT 1{into} FROM {other}, {name} t", f"SELECT 1{into} FROM/*c*/{name} x",
+        f"SELECT 1{into}\n  FROM {other}\n  JOIN {name} ON 1 = 1", f"SELECT 1{into} FROM ({other} CROSS JOIN {name})",
+        f"WITH w AS (SELECT 1 c FROM {name}) SELECT 1{into} FROM w", f"SELECT 1{into} FROM (SELECT 1 c FROM {name})"))
+
+
+def _change(rng, item: Item, verb: str) -> str:
+    name = _spelled(rng, item)
+    return {"INSERT": rng.choice((f"INSERT INTO {name} (id) VALUES (1);", f"INSERT /*+ append */ INTO {name} SELECT 1 FROM dual;",
+                                  f"INSERT ALL INTO {name} (id) VALUES (1) SELECT 1 FROM dual;")),
+            "UPDATE": rng.choice((f"UPDATE {name} SET id = 1;", f"UPDATE {name} u SET u.id = 1 WHERE u.id = 2;",
+                                  f"UPDATE (SELECT id FROM {name}) SET id = 1;")),
+            "DELETE": rng.choice((f"DELETE FROM {name};", f"DELETE {name};", f"delete\n  {name} WHERE id = 1;")),
+            "MERGE": f"MERGE INTO {name} m USING dual d ON (m.id = 1) WHEN MATCHED THEN UPDATE SET m.x = 1;"}[verb]
+
+
+def _use(rng, item: Item) -> tuple[str, str]:
+    """(a declaration, a statement) that use ``item``; one of them is empty."""
+    name = _spelled(rng, item)
+    if item.kind in ("table", "view"):
+        return rng.choice((("", _query(rng, item, "v") + ";"), (f"r{rng.randrange(10**6)} {name}%ROWTYPE;", ""),
+                           (f"r{rng.randrange(10**6)} {name}.id%TYPE;", ""), ("", f"LOCK TABLE {name} IN SHARE MODE;"),
+                           (f"CURSOR c{rng.randrange(10**6)} IS {_query(rng, item)};", ""),
+                           ("", f"FOR r IN ({_query(rng, item)}) LOOP NULL; END LOOP;")))
+    if item.kind == "sequence":
+        return "", rng.choice((f"v := {name}.NEXTVAL;", f"SELECT {name}.CURRVAL INTO v FROM dual;"))
+    full = f"{item.package}." if item.package else ""
+    if item.package and rng.random() < 0.3:
+        full = full.lower()
+    if item.kind == "function":
+        return "", rng.choice((f"v := {full}{item.name}();", f"SELECT {full}{item.name.lower()} INTO v FROM dual;",
+                               f"IF {full}{item.name}(1) > 0 THEN NULL; END IF;"))
+    return "", rng.choice((f"{full}{item.name};", f"{full.lower()}{item.name.lower()}(1);"))
+
+
+def _routine(rng, item: Item, head: str, pad: str = "") -> str:
+    declarations, statements = ["v NUMBER;"], []
+    for used in item.uses:
+        declaration, statement = _use(rng, used)
+        declarations += [declaration] * bool(declaration)
+        statements += [statement] * bool(statement)
+    statements += [_change(rng, table, verb) for table, verb in item.changes]
+    if item.dynamic:
+        statements.append(rng.choice(("EXECUTE IMMEDIATE 'DELETE FROM ' || v;", "OPEN rc FOR v_sql;", "DBMS_SQL.PARSE(1, v, 1);")))
+    rng.shuffle(statements)
+    statements = [f"IF v = 1 THEN {s} ELSE NULL; END IF;" if rng.random() < 0.2 else
+                  f"BEGIN {s} EXCEPTION WHEN OTHERS THEN NULL; END;" if rng.random() < 0.2 else s for s in statements]
+    if item.kind == "function":
+        statements.append("RETURN CASE WHEN v = 1 THEN 1 ELSE 2 END;")
+    local = f"{pad}  PROCEDURE inner_{rng.randrange(10**6)} IS BEGIN NULL; END;\n" if rng.random() < 0.15 else ""
+    end = f"END {item.name.lower()};" if item.end_name else "END;"
+    body = "\n".join(pad + "  " + s for s in statements or ["NULL;"])
+    return (f"{head}\n" + "\n".join(pad + "  " + d for d in declarations) + f"\n{local}{pad}BEGIN\n{body}\n{pad}{end}")
+
+
+def _header(item: Item, name: str) -> str:
+    return f"{item.kind.upper()} {name}" + (" RETURN NUMBER" if item.kind == "function" else "")
+
+
+def upload(seed: int) -> Upload:
+    rng = random.Random(seed)
+    items: list[Item] = []
+    bads: list[Item] = []
+    alters: list[str] = []
+    synonyms: list[str] = []
+    odds = rng.choice((0.1, 0.25, 0.5))
+
+    def pick(kinds: tuple[str, ...]) -> Item | None:
+        """An earlier item of these kinds: a bad one with ``odds``."""
+        bad = [b for b in bads if b.kind in kinds]
+        if bad and rng.random() < odds:
+            return rng.choice(bad)
+        found = [i for i in items if i.kind in kinds and not i.bad]
+        return rng.choice(found) if found else None
+
+    def some(kinds, most: int) -> list[Item]:
+        return [i for _ in range(rng.randrange(most + 1)) if (i := pick(kinds)) is not None]
+
+    for name in rng.sample(BAD_NAMES, rng.choice((1, 1, 2))):
+        kind = rng.choice(("table", "table", "table", "view", "sequence"))
+        bad = Item(kind, name, bad=True, declared=rng.random() < 0.5)
+        bads.append(bad)
+    for i in range(rng.randrange(3, 6)):
+        items.append(Item("table", f"T{i}"))
+    items += [Item("sequence", "SQ1")]
+    items += [b for b in bads]
+    tables = [i for i in items if i.kind == "table" and i.declared]
+    for table in tables:
+        others = [t for t in tables if t is not table]
+        for _ in range(rng.randrange(2)):
+            parent = pick(("table",))
+            if parent is None or parent is table:
+                parent = rng.choice(others) if others else None
+            if parent is not None:
+                action = rng.choice(("", "CASCADE", "SET NULL"))
+                (table.altered if rng.random() < 0.3 and not table.bad else table.parents).append((parent, action))
+
+    def fill(item: Item) -> Item:
+        item.uses = some(("table", "view", "sequence", "function", "procedure"), 2)
+        item.changes = [(t, rng.choice(("INSERT", "UPDATE", "DELETE", "MERGE"))) for t in some(("table", "view"), 1)]
+        return item
+
+    for b in bads:
+        if b.kind == "view" and b.declared:
+            b.uses = some(("table",), 1) or [items[0]]
+    for i in range(rng.randrange(6, 14)):
+        roll = rng.random()
+        if roll < 0.2:
+            items.append(Item("view", f"V{i}", uses=some(("table", "view", "function"), 2) or [items[0]]))
+        elif roll < 0.4:
+            target = pick(("table", "table", "view"))
+            items.append(fill(Item("trigger", f"TR{i}", on=target)))
+        elif roll < 0.6:
+            package = Item("package", f"PK{i}")
+            if rng.random() < 0.3:                 # code of the package itself
+                package.uses = some(("table", "view", "function"), 1)
+            package.members = []
+            for m in range(rng.randrange(1, 4)):
+                member = fill(Item(rng.choice(("function", "procedure")), f"M{i}_{m}", package=package.name))
+                member.end_name = rng.random() < 0.85
+                earlier = [x for x in package.members if rng.random() < 0.3]
+                member.uses += earlier
+                package.members.append(member)
+            items.append(package)
+            items += package.members
+        else:
+            routine = fill(Item(rng.choice(("function", "procedure")), f"R{i}"))
+            routine.dynamic = rng.random() < 0.05
+            items.append(routine)
+
+    for n, item in enumerate(i for i in items if i.kind in ("table", "view", "sequence")):
+        if rng.random() < 0.15:
+            item.synonym = f"SY{n}"
+            synonyms.append(f"CREATE {rng.choice(('', 'OR REPLACE ', 'PUBLIC '))}SYNONYM sy{n} FOR "
+                            f"{_spelled(rng, item, own=True)};")
+    # A call into a package also runs its own code; a member can be reached only that way.
+    reached = _reached(items)
+    source: list[str] = []
+    missed: set[str] = set()
+    for item in items:
+        if not item.declared or item.package:          # a member is written with its package
+            continue
+        name = _spelled(rng, item, own=True)
+        create = rng.choice(("CREATE", "CREATE OR REPLACE", "create"))
+        if item.kind == "table":
+            lines = ["id NUMBER(6)", "x VARCHAR2(10) DEFAULT 'a, b'"]
+            for n, (parent, action) in enumerate(item.parents):
+                lines.append(f"p{n} NUMBER {rng.choice(('', 'CONSTRAINT k%d ' % rng.randrange(10**6)))}REFERENCES "
+                             f"{_spelled(rng, parent, own=True)} (id)" + (f" ON DELETE {action}" if action else ""))
+            source.append(f"CREATE TABLE {name} (\n  " + ",\n  ".join(lines) + "\n);")
+            for n, (parent, action) in enumerate(item.altered):
+                alters.append(f"ALTER TABLE {_spelled(rng, item, own=True)} ADD CONSTRAINT a{rng.randrange(10**6)} FOREIGN KEY (id)\n"
+                              f"  REFERENCES {_spelled(rng, parent, own=True)} (id)" + (f" ON DELETE {action}" if action else "") + ";")
+        elif item.kind == "sequence":
+            source.append(f"CREATE SEQUENCE {name};")
+        elif item.kind == "view":
+            parts = [_query(rng, u) if u.kind != "function" else f"SELECT {u.package + '.' if u.package else ''}{u.name}() c FROM dual"
+                     for u in item.uses]
+            source.append(f"{create} VIEW {name} AS\n" + "\nUNION ALL\n".join(parts) + ";")
+        elif item.kind == "trigger":
+            time = "INSTEAD OF" if item.on.kind == "view" else rng.choice(("BEFORE", "AFTER"))
+            head = (f"{create} TRIGGER {name}\n{time} {rng.choice(('INSERT', 'UPDATE OR DELETE', 'INSERT OR UPDATE'))} ON "
+                    f"{_spelled(rng, item.on, own=True)} FOR EACH ROW\nDECLARE")
+            source.append(_routine(rng, item, head) + "\n/")
+        elif item.kind == "package":
+            own = [u for u in item.uses]
+            place = rng.choice(("spec", "body", "init"))
+            in_spec, in_body, init = "", "", ""
+            for used in own:
+                if used.kind == "function":
+                    text = f"  g{rng.randrange(10**6)} NUMBER := {used.package + '.' if used.package else ''}{used.name}();\n"
+                else:
+                    text = f"  CURSOR c{rng.randrange(10**6)} IS {_query(rng, used)};\n"
+                if place == "spec":
+                    in_spec += text
+                elif place == "body":
+                    in_body += text
+                else:
+                    init += "  " + _use(rng, used)[1].replace("INTO v", "INTO g_v") + "\n"
+            if place == "init" and own and not init.strip():
+                in_body = f"  g_r {_spelled(rng, own[0])}%ROWTYPE;\n"
+            spec = "".join(f"  {_header(m, m.name)};\n" for m in item.members)
+            body = "\n".join(_routine(rng, m, f"  {_header(m, m.name)} IS", "  ") for m in item.members)
+            source.append(f"{create} PACKAGE {name} AS\n{in_spec}{spec}END {item.name};\n/\n"
+                          f"{create} PACKAGE BODY {name} AS\n  g_v NUMBER;\n{in_body}{body}\n"
+                          + (f"BEGIN\n{init}" if init.strip() else "") + f"END {item.name};\n/")
+            missed |= {m.id for m in item.members if not m.end_name}
+        else:
+            source.append(_routine(rng, item, f"{create} {_header(item, name)} IS") + "\n/")
+    source += alters + synonyms
+    if rng.random() < 0.5:
+        rng.shuffle(source)
+    cut = rng.randrange(len(source) + 1)
+    # In front of a routine such a line makes the parser cut the routine at its semicolons.
+    setting = "SET DEFINE OFF\n" if source[0].startswith("CREATE TABLE") else ""
+    files = {"01.sql": setting + "\n".join(source[:cut]) + "\n", "02.sql": "\n".join(source[cut:]) + "\n"}
+    return Upload(files, items, {i.id for i in items if id(i) in reached and not i.bad}, missed)
