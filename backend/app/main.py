@@ -13,6 +13,7 @@ from app.api.projects import router as projects_router
 from app.api.fixes import router as fixes_router
 from app.api.runs import router as runs_router
 from app.config import settings
+from app.database import revision
 from app.database.session import engine
 from app.orchestration.router import router as jobs_router
 from app.observability import setup_logging
@@ -27,6 +28,7 @@ app = FastAPI(
 )
 
 app.add_middleware(BodyLimit)      # added first, so it runs inside CORS: a 413 still carries CORS headers
+app.add_middleware(revision.SchemaGuard, engine=lambda: engine)   # inside CORS too
 app.add_middleware(
     CORSMiddleware,
     allow_origins=settings.CORS_ORIGINS,
@@ -47,15 +49,16 @@ app.include_router(jobs_router, dependencies=_signed_in)
 
 @app.get("/api/v1/health", tags=["health"])
 def health() -> dict:
-    """Liveness plus a quick check of the two services the API needs. Always 200 while the API
+    """Liveness plus a quick check of what the API needs. Always 200 while the API
     answers ("status" says ok or degraded); readiness, for healthchecks, is /api/v1/health/ready."""
     return _health()
 
 
 @app.get("/api/v1/health/ready", tags=["health"])
 def ready() -> JSONResponse:
-    """Readiness: the same checks, but 503 unless the app database and Redis both answer, so a
-    container healthcheck (docker-compose) never calls the API healthy while its database is down."""
+    """Readiness: the same checks, but 503 unless the app database and Redis both answer and the
+    database is at this code's revision, so a container healthcheck (docker-compose) never calls the
+    API healthy while its database is down or needs a migration (app/database/revision.py)."""
     body = _health()
     return JSONResponse(body, status_code=200 if body["status"] == "ok" else 503)
 
@@ -68,6 +71,9 @@ def _health() -> dict:
         checks["app_db"] = "ok"
     except Exception as exc:  # noqa: BLE001
         checks["app_db"] = f"error: {exc.__class__.__name__}"
+        checks["schema"] = "not checked"      # a second try would double the wait for an answer
+    else:
+        checks["schema"] = revision.check(engine).message
     try:
         redis.Redis.from_url(settings.REDIS_URL, socket_connect_timeout=2).ping()
         checks["redis"] = "ok"
