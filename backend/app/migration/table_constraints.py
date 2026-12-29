@@ -1,0 +1,396 @@
+"""The constraints an upload gives its tables, and nothing left out without a word (D3 PR D: FK-1, FK-8, OC-01, OC-02).
+
+SQLGlot reads the columns. The constraints are read here, from the statement's own text, because SQLGlot loses a
+whole table over a state such as NOT NULL ENABLE or USING INDEX, and because half of them stand outside the CREATE TABLE:
+
+* inside it, on a column or on their own, named or not: PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, NOT NULL;
+* ALTER TABLE ... ADD [CONSTRAINT k] ..., also several or in brackets, and MODIFY (id NOT NULL);
+* CREATE UNIQUE INDEX, which refuses a second row like a constraint does.
+
+What cannot be read, or has a state with no rule (DISABLE, NOVALIDATE, DEFERRABLE), is a ``problem``: the table
+needs a person (table_support). ALTER TABLE statements that say nothing about constraints are not judged here.
+"""
+
+from __future__ import annotations
+
+import re
+from collections.abc import Iterable, Iterator
+from dataclasses import dataclass, field
+
+_ID = r'(?:"[^"]+"|[\w$#]+)'
+_NAME = rf"(?P<name>{_ID}(?:\s*\.\s*{_ID})?)"
+_AFTER = r'(?:\s+|(?="))'
+_CREATE_TABLE = re.compile(rf"\bCREATE\s+(?:[A-Z]+\s+){{0,3}}?TABLE{_AFTER}(?:IF\s+NOT\s+EXISTS{_AFTER})?{_NAME}\s*(?=\()", re.I)
+_ALTER_TABLE = re.compile(rf"\bALTER\s+TABLE{_AFTER}{_NAME}", re.I)
+_UNIQUE_INDEX = re.compile(rf"\bCREATE\s+UNIQUE\s+INDEX{_AFTER}{_ID}(?:\s*\.\s*{_ID})?\s*\bON{_AFTER}{_NAME}\s*{_ID}?\s*(?=\()", re.I)
+_END = re.compile(r";|^[ \t]*/[ \t]*$", re.M)
+_TOKEN = re.compile(r"\"[^\"]*\"|'[^']*'|[\w$#]+|[^\s\w$#]")
+#: An ALTER TABLE that names one of these changes a constraint.
+_ABOUT_CONSTRAINTS = re.compile(r"\b(?:CONSTRAINTS?|PRIMARY|UNIQUE|FOREIGN|REFERENCES|CHECK|NULL)\b", re.I)
+_STATES = frozenset("ENABLE DISABLE VALIDATE NOVALIDATE RELY NORELY NOT DEFERRABLE INITIALLY USING EXCEPTIONS".split())
+#: What a further clause of the same ALTER TABLE can start with.
+_CLAUSES = frozenset("ADD MODIFY DROP ENABLE DISABLE RENAME".split())
+_STARTS = frozenset("CONSTRAINT PRIMARY UNIQUE FOREIGN CHECK REFERENCES".split())
+
+
+@dataclass(frozen=True, slots=True)
+class Token:
+    start: int
+    end: int
+    word: str                              # upper case; "()" for a group in brackets
+    inside: tuple["Token", ...] = ()
+
+
+@dataclass(frozen=True, slots=True)
+class Constraint:
+    kind: str                              # "primary" | "unique" | "foreign" | "check" | "not_null" | "index"
+    columns: tuple[str, ...] = ()          # as written; empty: the column it stands on is filled in by the reader
+    target: tuple[str, ...] = ()           # foreign: the referenced name's parts, as written
+    ref_columns: tuple[str, ...] = ()
+    on_delete: str = "no_action"
+    text: str = ""                         # check: the expression
+    not_validated: bool = False
+
+
+@dataclass(slots=True)
+class Item:
+    """One column of a CREATE TABLE: its name as written and its declaration without the constraints."""
+
+    name: str
+    text: str
+
+
+@dataclass(slots=True)
+class Statement:
+    """A CREATE TABLE, an ALTER TABLE or a CREATE UNIQUE INDEX, with the constraints it gives ``table``."""
+
+    kind: str                              # "table" | "alter" | "index"
+    table: tuple[str, ...]                 # the name's parts, as written
+    start: int
+    end: int
+    items: list[Item] = field(default_factory=list)
+    constraints: list[Constraint] = field(default_factory=list)
+    problems: list[str] = field(default_factory=list)
+    head: str = ""                         # CREATE TABLE name
+    tail: str = ""                         # what follows its closing bracket
+
+
+def without_comments(source: str) -> str:
+    """``source`` with every comment blanked in place, strings kept."""
+    from app.migration.features import mask_oracle
+
+    try:
+        masked = mask_oracle(source, keep_positions=True)
+    except ValueError:
+        return source
+    return "".join(" " if m == " " and not c.isspace() else c for c, m in zip(source, masked, strict=True))
+
+
+def _flat(source: str) -> str:
+    """Same length: strings and comments blanked, quoted names of name characters only."""
+    from app.parsers.oracle_parser import _blank_strings
+
+    masked = _blank_strings(source)
+    if len(masked) != len(source):                      # unreadable (an open string): positions are lost
+        masked = source
+    return re.sub(r'"([^"]+)"', lambda m: '"' + re.sub(r"[^\w$#]", "_", m.group(1)) + '"', masked)
+
+
+def _tokens(flat: str, start: int, end: int, *, group: bool = False) -> list[Token]:
+    """The tokens of ``flat[start:end]``; with ``group``, only up to the end of the first group in brackets."""
+    stack: list[tuple[int, list[Token]]] = [(start, [])]
+    for match in _TOKEN.finditer(flat, start, end):
+        text = match.group(0)
+        if text == "(":
+            stack.append((match.start(), []))
+        elif text == ")":
+            if len(stack) == 1:
+                break
+            opened, inside = stack.pop()
+            stack[-1][1].append(Token(opened, match.end(), "()", tuple(inside)))
+            if group and len(stack) == 1:
+                break
+        else:
+            stack[-1][1].append(Token(match.start(), match.end(), text.upper()))
+    while len(stack) > 1:                               # an open bracket: the rest belongs to it
+        opened, inside = stack.pop()
+        stack[-1][1].append(Token(opened, end, "()", tuple(inside)))
+    return stack[0][1]
+
+
+def _split(tokens: tuple[Token, ...] | list[Token]) -> list[list[Token]]:
+    parts: list[list[Token]] = [[]]
+    for token in tokens:
+        if token.word == ",":
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    return [p for p in parts if p]
+
+
+def _is_name(token: Token) -> bool:
+    return token.word != "()" and re.match(r'["\w$#]', token.word) is not None
+
+
+class _Reader:
+    def __init__(self, source: str):
+        self.source, self.flat = source, _flat(source)
+
+    def raw(self, tokens: list[Token] | tuple[Token, ...]) -> str:
+        return self.source[tokens[0].start:tokens[-1].end] if tokens else ""
+
+    def shown(self, tokens: list[Token] | tuple[Token, ...]) -> str:
+        return " ".join(without_comments(self.raw(tokens)).split())[:120]
+
+    def names(self, group: Token) -> tuple[str, ...] | None:
+        """The columns in brackets as written; None when one is not a plain column."""
+        parts = _split(group.inside)
+        if not parts or any(len(p) != 1 or not _is_name(p[0]) for p in parts):
+            return None
+        return tuple(self.raw(p) for p in parts)
+
+    # --- one constraint -----------------------------------------------------------------
+
+    def constraint(self, tokens: list[Token], at: int) -> tuple[Constraint, int, list[str]] | None:
+        """(the constraint that starts at ``at``, the index after it, its problems); None when none starts there
+        or it is not read."""
+        words = [t.word for t in tokens]
+        first = at
+        if words[at] == "CONSTRAINT":
+            at += 2
+        pair = words[at:at + 2]
+        columns: tuple[str, ...] | None = ()
+        if pair == ["PRIMARY", "KEY"] or words[at:at + 1] == ["UNIQUE"]:
+            kind = "primary" if pair[0] == "PRIMARY" else "unique"
+            at += 2 if kind == "primary" else 1
+            if words[at:at + 1] == ["()"]:
+                columns, at = self.names(tokens[at]), at + 1
+            made = Constraint(kind, columns or ())
+        elif pair == ["NOT", "NULL"]:
+            made, at = Constraint("not_null"), at + 2
+        elif pair == ["CHECK", "()"]:
+            made, at = Constraint("check", text=without_comments(self.raw(tokens[at + 1:at + 2]))[1:-1].strip()), at + 2
+        elif pair == ["FOREIGN", "KEY"] or words[at:at + 1] == ["REFERENCES"]:
+            if pair[0] == "FOREIGN":
+                if words[at + 2:at + 4] != ["()", "REFERENCES"]:
+                    return None
+                columns, at = self.names(tokens[at + 2]), at + 3
+            at += 1
+            if at >= len(tokens) or not _is_name(tokens[at]):
+                return None
+            target, at = [self.raw(tokens[at:at + 1])], at + 1
+            if words[at:at + 1] == ["."] and at + 1 < len(tokens):
+                target, at = [*target, self.raw(tokens[at + 1:at + 2])], at + 2
+            ref_columns: tuple[str, ...] | None = ()
+            if words[at:at + 1] == ["()"]:
+                ref_columns, at = self.names(tokens[at]), at + 1
+            on_delete = "no_action"
+            if words[at:at + 3] == ["ON", "DELETE", "CASCADE"]:
+                on_delete, at = "cascade", at + 3
+            elif words[at:at + 4] == ["ON", "DELETE", "SET", "NULL"]:
+                on_delete, at = "set_null", at + 4
+            if ref_columns is None:
+                columns = None
+            made = Constraint("foreign", columns or (), tuple(target), ref_columns or (), on_delete)
+        else:
+            return None
+        at, problems, not_validated = self._state(tokens, at)
+        if columns is None:
+            problems = ["names something other than columns", *problems]
+        if not_validated:
+            made = Constraint(made.kind, made.columns, made.target, made.ref_columns, made.on_delete, made.text, True)
+        text = self.shown(tokens[first:at])
+        return made, at, [f"its constraint {text} {why}" for why in problems]
+
+    def _state(self, tokens: list[Token], at: int) -> tuple[int, list[str], bool]:
+        """Reads the states after a constraint: (the index after them, what has no rule, NOVALIDATE)."""
+        words = [t.word for t in tokens]
+        problems, not_validated = [], False
+        while at < len(tokens):
+            word, following = words[at], words[at + 1] if at + 1 < len(words) else ""
+            if word in ("ENABLE", "VALIDATE", "RELY", "NORELY"):
+                at += 1
+            elif word == "NOT" and following == "DEFERRABLE":
+                at += 2
+            elif word == "INITIALLY" and following in ("IMMEDIATE", "DEFERRED"):
+                if following == "DEFERRED":
+                    problems.append("is checked at the end of the transaction (INITIALLY DEFERRED), which has no rule yet")
+                at += 2
+            elif word == "DEFERRABLE":
+                problems.append("is DEFERRABLE, which has no rule yet")
+                at += 1
+            elif word == "DISABLE":
+                problems.append("is DISABLE (not enforced at all), which has no rule yet, because PostgreSQL would enforce it")
+                at += 1
+            elif word == "NOVALIDATE":
+                not_validated = True
+                at += 1
+            elif word == "USING" and following == "INDEX":        # how Oracle stores it: no difference in what is allowed
+                at += 2
+                while at < len(tokens) and words[at] not in _STATES | _STARTS | {"ADD", "MODIFY", "DROP", "NULL"}:
+                    at += 1
+            else:
+                break
+        return at, problems, not_validated
+
+    # --- the statements -----------------------------------------------------------------
+
+    def column(self, tokens: list[Token], statement: Statement) -> str:
+        """Adds a column's own constraints to ``statement`` and returns its declaration without them."""
+        name, kept, at = (self.raw(tokens[:1]),), [], 1
+        while at < len(tokens):
+            found = (self.constraint(tokens, at) if tokens[at].word in _STARTS or tokens[at].word == "NOT" else None)
+            if found is None:
+                kept.append(tokens[at])
+                at += 1
+                continue
+            made, at, problems = found
+            statement.constraints.append(Constraint(made.kind, name, made.target, made.ref_columns, made.on_delete,
+                                                    made.text, made.not_validated))
+            statement.problems += problems
+        text, last = name[0], tokens[0].end
+        for token in kept:
+            text += " " * (token.start > last or token.start != last) + without_comments(self.source[token.start:token.end])
+            last = token.end
+        return text
+
+    def item(self, tokens: list[Token], statement: Statement) -> bool:
+        """Reads a constraint that stands on its own; False when ``tokens`` is a column."""
+        if tokens[0].word not in _STARTS:
+            return False
+        found = self.constraint(tokens, 0)
+        if found is not None and found[0].kind != "check" and not (found[0].columns or found[2]):
+            found = None                    # a column called CONSTRAINT or PRIMARY, which Oracle allows
+        if found is None or found[1] < len(tokens):
+            statement.problems.append(f"its constraint {self.shown(tokens)} is in a form PixelVyne does not read")
+        if found is not None:
+            statement.constraints.append(found[0])
+            statement.problems += found[2]
+        return True
+
+    def table(self, match: re.Match) -> Statement:
+        group = _tokens(self.flat, match.end(), len(self.flat), group=True)[0]
+        end = _END.search(self.flat, group.end)
+        end = end.start() if end else len(self.flat)
+        made = Statement("table", self.parts(match), match.start(), end,
+                         head=without_comments(self.source[match.start():match.end()]),
+                         tail=without_comments(self.source[group.end:end]))
+        for tokens in _split(group.inside):
+            if [t.word for t in tokens[:2]] == ["SUPPLEMENTAL", "LOG"]:      # what Oracle writes to its redo log
+                continue
+            if not self.item(tokens, made):
+                made.items.append(Item(self.raw(tokens[:1]), self.column(tokens, made)))
+        return made
+
+    def parts(self, match: re.Match) -> tuple[str, ...]:
+        """The table's name as written: from the source, since ``flat`` changes odd quoted names."""
+        return tuple(self.source[m.start():m.end()] for m in re.compile(_ID).finditer(self.flat, *match.span("name")))
+
+    def index(self, match: re.Match) -> Statement:
+        group = _tokens(self.flat, match.end(), len(self.flat), group=True)[0]
+        made = Statement("index", self.parts(match), match.start(), group.end)
+        columns = []
+        for part in _split(group.inside):
+            if not _is_name(part[0]) or [t.word for t in part[1:]] not in ([], ["ASC"], ["DESC"]):
+                made.problems.append(f"its unique index on {self.shown([group])} is not on plain columns, which has no rule yet")
+                return made
+            columns.append(self.raw(part[:1]))
+        made.constraints.append(Constraint("index", tuple(columns)))
+        return made
+
+    def alter(self, match: re.Match) -> Statement:
+        end = _END.search(self.flat, match.end())
+        made = Statement("alter", self.parts(match), match.start(), end.start() if end else len(self.flat))
+        tokens = _tokens(self.flat, match.end(), made.end)
+        at = 0
+        while at < len(tokens):
+            word = tokens[at].word
+            following = tokens[at + 1] if at + 1 < len(tokens) else None
+            if word == "ADD" and following is not None and following.word == "()":
+                for part in _split(following.inside):
+                    if not self.item(part, made):
+                        self._new_column(part, made)
+                at += 2
+            elif word == "ADD" and following is not None and following.word in _STARTS:
+                found = self.constraint(tokens, at + 1)
+                if found is None:
+                    self._unread(tokens[at:], made)
+                    break
+                made.constraints.append(found[0])
+                made.problems += found[2]
+                at = found[1]
+                if at < len(tokens) and tokens[at].word not in _CLAUSES:
+                    made.problems.append(f"ALTER TABLE ... {self.shown(tokens[at:])} is in a form PixelVyne does not read")
+                    break
+            elif word == "ADD":
+                self._new_column(tokens[at + 1:], made)
+                break
+            elif word == "MODIFY" and following is not None:
+                parts = _split(following.inside) if following.word == "()" else [tokens[at + 1:]]
+                if not all(self._not_null(part, made) for part in parts):
+                    self._unread(tokens[at:], made)
+                if following.word != "()":
+                    break
+                at += 2
+            elif word in ("ENABLE", "RENAME") and not any(t.word in ("NOVALIDATE", "DISABLE") for t in tokens[at:]):
+                break                                    # what is declared enforced stays so; a name decides nothing
+            else:
+                self._unread(tokens[at:], made)
+                break
+        return made
+
+    def _new_column(self, tokens: list[Token], made: Statement) -> None:
+        """A column added later: its constraints are read, but the column itself is not (yet)."""
+        before = len(made.constraints)
+        if tokens:
+            self.column(tokens, made)
+        if len(made.constraints) > before:
+            self._unread(tokens, made)
+
+    def _not_null(self, tokens: list[Token], made: Statement) -> bool:
+        if len(tokens) < 3 or not _is_name(tokens[0]):
+            return False
+        found = self.constraint(tokens, 1)
+        if found is None or found[0].kind != "not_null" or found[1] < len(tokens):
+            return False
+        made.constraints.append(Constraint("not_null", (self.raw(tokens[:1]),), not_validated=found[0].not_validated))
+        made.problems += found[2]
+        return True
+
+    def _unread(self, tokens: list[Token], made: Statement) -> None:
+        if _ABOUT_CONSTRAINTS.search(self.flat[tokens[0].start:tokens[-1].end]):
+            made.problems.append(f"ALTER TABLE ... {self.shown(tokens)} changes its constraints in a way PixelVyne does not read")
+
+
+def statements(source: str) -> Iterator[Statement]:
+    """Every CREATE TABLE with a column list, ALTER TABLE and CREATE UNIQUE INDEX of ``source``, in order."""
+    reader = _Reader(source)
+    found = [(m.start(), read, m) for pattern, read in ((_CREATE_TABLE, reader.table), (_ALTER_TABLE, reader.alter),
+                                                       (_UNIQUE_INDEX, reader.index)) for m in pattern.finditer(reader.flat)]
+    for _, read, match in sorted(found, key=lambda f: f[0]):
+        yield read(match)
+
+
+def definitions(source: str) -> Iterator[tuple[Statement, str]]:
+    """(statement, its text without comments) for each ALTER TABLE and CREATE UNIQUE INDEX of ``source`` that says
+    something about its table's constraints."""
+    text = without_comments(source)
+    if not re.search(r"\b(?:ALTER\s+TABLE|UNIQUE\s+INDEX)\b", text, re.I):
+        return
+    for statement in statements(source):
+        if statement.kind != "table" and (statement.constraints or statement.problems):
+            yield statement, text[statement.start:statement.end].strip().rstrip(";") + ";"
+
+
+def tables_meant(statement: Statement, tables: Iterable[tuple[str, str]]) -> list[tuple[str, str]]:
+    """Which of ``tables`` ((schema, name) as Oracle stores them) an ALTER TABLE or CREATE UNIQUE INDEX is about. A
+    name without a schema is the upload schema's table; when that has none, any other schema's may be meant."""
+    from app.parsers.oracle_parser import oracle_canonical
+    from app.schema.schema_map import upload_schema
+
+    name = tuple(oracle_canonical(part) for part in statement.table)
+    tables = list(tables)
+    own = name if len(name) == 2 else (oracle_canonical(upload_schema()), *name)
+    if own in tables or len(name) == 2:
+        return [own] if own in tables else []
+    return [t for t in tables if t[1] == name[0]]

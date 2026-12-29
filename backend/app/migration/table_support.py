@@ -5,6 +5,8 @@ test harness (stages), so they can never disagree. A table is in it when:
 
 * it is declared with a quoted, case-sensitive name (features.quoted_case_names);
 * a column has an Oracle type, a clause (identity, computed) or a quoted name with no rule;
+* a constraint has a state with no rule (DISABLE, NOVALIDATE, DEFERRABLE), or a CHECK or a unique index one that is
+  not read (check_rules, table_constraints), or an ALTER TABLE changes its constraints in a way that is not read;
 * a foreign key names its table without a schema, in a table of another schema than the upload's: it may mean
   either schema's (table_reach.possible_targets), so both are named and neither is assumed;
 * a foreign key names a quoted, case-sensitive table or schema ("Hr".dept), which is not hr.dept, or a quoted
@@ -55,19 +57,18 @@ def outside_schema_map(object_ids: Iterable[str]) -> frozenset[str]:
 
 
 def unsupported_types(objects: Iterable) -> dict[str, str]:
-    """{table id: why} for each table with a column that no rule covers (OracleColumn.problems): its type, an
-    identity or another clause, a quoted name. The plan refuses it and the target check cannot compare it."""
+    """{table id: why} for each table that holds something no rule covers (OracleTable.problems): a column's type,
+    an identity or another clause, a quoted name, a constraint that is DISABLE, a CHECK that is not read. The plan
+    refuses it and the target check cannot compare it."""
     from app.migration.prepared_target import oracle_tables_by_schema
 
     found = {}
     for obj in objects:
         if not _is_table(obj):
             continue
-        columns = []
-        for table in oracle_tables_by_schema([obj.source_code]).values():
-            columns += [problem for column in table.columns.values() for problem in column.problems()]
-        if columns:
-            found[obj.object_id] = "; ".join(columns) + ", so PixelVyne cannot create or check this table"
+        problems = [p for table in oracle_tables_by_schema([obj.source_code]).values() for p in table.problems()]
+        if problems:
+            found[obj.object_id] = "; ".join(problems) + ", so PixelVyne cannot create or check this table"
     return found
 
 

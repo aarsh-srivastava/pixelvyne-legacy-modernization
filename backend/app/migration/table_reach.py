@@ -30,6 +30,7 @@ from dataclasses import dataclass, replace
 
 from app.contracts import IRObject, ObjectType
 from app.contracts.object_ids import IDENTIFIER_PATTERN, make_unresolved_id, parse_object_id
+from app.migration.table_constraints import Constraint, statements
 from app.parsers.dependency_analyzer import DependencyGraph, Link
 
 _ID = r'(?:"[^"]+"|[\w$#]+)'
@@ -157,9 +158,14 @@ def _part_of_a_name(item: str, match: re.Match) -> bool:
 
 
 def foreign_keys(table: IRObject) -> list[ForeignKey]:
-    """Every foreign key inside the CREATE TABLE, named or not (ALTER TABLE keys are not read yet)."""
+    """Every foreign key of the CREATE TABLE, named or not, and of the ALTER TABLE statements the parser added to it."""
+    return keys_of(table.source_code)
+
+
+def keys_of(source: str) -> list[ForeignKey]:
+    """``foreign_keys``, of a table's source."""
     found, written = [], {}
-    code = _masked(table.source_code, written=written)
+    code = _masked(source, written=written)
 
     def columns(text: str | None) -> tuple[str, ...]:
         return tuple(_name_characters(written.get(c, c)).lower() for c in _columns(text))
@@ -174,7 +180,17 @@ def foreign_keys(table: IRObject) -> list[ForeignKey]:
             target = re.sub(r'"(\$\d+)"', lambda m: f'"{written[m.group(1)]}"', re.sub(r"\s+", "", match.group(1)))
             found.append(ForeignKey(columns(listed.group(1) if listed else ",".join(_first_name(item))),
                                     target, columns(match.group(2)), on_delete))
+    for key in _added(source, "foreign"):
+        found.append(ForeignKey(tuple(_name_characters(_fold(c)) for c in key.columns), ".".join(key.target),
+                                tuple(_name_characters(_fold(c)) for c in key.ref_columns), key.on_delete))
     return found
+
+
+def _added(source: str, kind: str) -> list[Constraint]:
+    """The constraints of one kind that ALTER TABLE statements give the table."""
+    if not re.search(r"\bALTER\b", source, re.I):
+        return []
+    return [c for s in statements(source) if s.kind == "alter" for c in s.constraints if c.kind == kind]
 
 
 def key_target(table: IRObject, key: ForeignKey) -> str | None:
@@ -232,7 +248,7 @@ def _primary_key(table: IRObject) -> tuple[str, ...]:
     for item in _items(_masked(table.source_code)):
         if match := _PRIMARY_KEY.search(item):
             return _columns(match.group(1)) or _first_name(item)
-    return ()
+    return next((tuple(map(_fold, key.columns)) for key in _added(table.source_code, "primary")), ())
 
 
 @dataclass(frozen=True, slots=True)
