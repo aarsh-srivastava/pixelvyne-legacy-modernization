@@ -13,6 +13,7 @@ import functools
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 from collections import Counter
@@ -21,7 +22,7 @@ from pathlib import Path
 import pytest
 
 from tests.randomised import harness
-from tests.randomised.generator import VARIANTS, Name, Package, Table, Upload, generate
+from tests.randomised.generator import ENDINGS, VARIANTS, Name, Package, Table, Upload, generate
 
 BACKEND = Path(__file__).resolve().parents[1]
 #: Seeds every CI run checks; every property holds for them on this code. 19 and 53 have OPEN ... FOR '...';
@@ -178,6 +179,102 @@ def test_the_analysis_is_the_same_in_any_file_order(seed):
     assert {o.object_id: sorted(o.depends_on) for o in forward.objects} == \
         {o.object_id: sorted(o.depends_on) for o in backward.objects}
     assert forward.routes == backward.routes
+
+
+# --------------------------------------------------------------------------- the order of independent objects
+
+#: Many objects no other object orders: 12 tables, 12 functions, and 12 views that all read tab_00.
+INDEPENDENT = "".join(
+    [f"CREATE TABLE tab_{i:02} (id NUMBER(6) PRIMARY KEY);\n" for i in range(12)]
+    + [f"CREATE OR REPLACE VIEW vw_{i:02} AS SELECT id FROM tab_00;\n" for i in range(12)]
+    + [f"CREATE OR REPLACE FUNCTION fn_{i:02} (p_n IN NUMBER) RETURN NUMBER AS\nBEGIN\n  RETURN p_n;\nEND fn_{i:02};\n/\n"
+       for i in range(12)])
+ORDER_HASH_SEEDS = ("0", "1", "2", "3", "12345")
+
+
+def test_independent_objects_have_one_order_under_every_hash_seed():
+    """The dependency order itself, read in fresh interpreters: what comes first when nothing decides must not
+    come from the order of a set of strings. The properties cannot see this (no result changes on the CI seeds)."""
+    script = ("import json, sys; from app.contracts import SourceFile; from app.orchestration.pipeline import analyse\n"
+              "from tests.randomised.generator import generate; from app.schema.active import schema_map_in_use\n"
+              "orders = [analyse([SourceFile.of('a.sql', sys.stdin.read())]).graph.execution_order]\n"
+              "for seed in (3, 19, 144):\n"
+              "    upload = generate(seed)\n"
+              "    with schema_map_in_use(upload.map):\n"
+              "        orders.append(analyse(upload.sources()).graph.execution_order)\n"
+              "print(json.dumps(orders))")
+    results = {}
+    for hash_seed in ORDER_HASH_SEEDS:
+        env = {**os.environ, "PYTHONHASHSEED": hash_seed, "PV_ENV": "development"}
+        out = subprocess.run([sys.executable, "-c", script], cwd=BACKEND, env=env, input=INDEPENDENT,
+                             capture_output=True, text=True, timeout=120)
+        assert out.returncode == 0, out.stderr[-2000:]
+        results[hash_seed] = json.loads(out.stdout.splitlines()[-1])
+    assert all(orders == results["0"] for orders in results.values()), results
+    # ... and it is the documented one: by name, first what uses nothing, then what became ready
+    order = results["0"][0]
+    ready = sorted([f"table:legacy.tab_{i:02}" for i in range(12)] + [f"function:legacy.fn_{i:02}" for i in range(12)])
+    assert order == ready + [f"view:legacy.vw_{i:02}" for i in range(12)]
+
+
+# --------------------------------------------------------------------------- routine endings (off until #68)
+
+
+def _as_named(text: str) -> str:
+    """The code without its layout and without the name after a routine's END."""
+    return re.sub(r"\b(END) (?!pkg)[a-z]+\d+;", r"\1;", " ".join(text.split()), flags=re.I)
+
+
+def test_the_seeds_mean_what_they_meant_when_the_findings_were_written():
+    """Seeds 1 to 560, byte for byte. If the generator must change, rerun the seeds and update the findings."""
+    files = [generate(seed).files() for seed in range(1, 561)]
+    assert hashlib.sha256(json.dumps(files).encode()).hexdigest() == \
+        "c33f7fb4d6482494312d5b5f6e636ff7085c985ef5d6ebda44ca946316e9e90f"
+
+
+def test_routine_endings_change_only_how_a_routine_is_written():
+    """Every way of ENDINGS, for standalone routines, members and triggers, is the same code to Oracle: only
+    line breaks and the optional name after END differ, and every block still has its END."""
+    seen = set()
+    for seed in range(1, 201):
+        plain, ended = generate(seed), generate(seed, routine_endings=True)
+        assert digest(ended) == digest(generate(seed, routine_endings=True))
+        assert ended.uploaded() == plain.uploaded() and ended.must_not_pass() == plain.must_not_pass()
+        for (name, before), (other, after) in zip(plain.files(), ended.files(), strict=True):
+            assert name == other and _as_named(before) == _as_named(after)
+            assert "--" not in after                      # a line comment would swallow the rest of one line
+            assert len(re.findall(r"\bBEGIN\b", after, re.I)) == len(re.findall(r"\bBEGIN\b", before, re.I))
+        for r in ended.routines():
+            if r.name.kind == "view":
+                continue
+            seen.add((r.name.kind, r.name.package is not None, r.ending))
+            tail = r"END;" if r.ending.endswith("plain") else rf"END {r.name.name};"
+            text = "\n".join(text for _, text in ended.files())
+            if r.ending.startswith("one_line"):
+                assert re.search(rf"^.*\b{r.name.kind} (?:\w+\.)?{r.name.name}\b.*\bBEGIN\b.*{tail}$", text, re.I | re.M), r
+    kinds = {("function", False), ("function", True), ("procedure", False), ("procedure", True), ("trigger", False)}
+    assert seen == {(*kind, ending) for kind in kinds for ending in ENDINGS}
+
+
+@known("OC-33: a package member closed by a plain END; or written on one line is lost with no finding (#68)")
+def test_the_real_analysis_finds_routines_however_they_end():
+    """Strict: fails once #68 is merged; then follow docs/randomised-testing.md, "After #68 is merged"."""
+    from app.orchestration.pipeline import analyse
+    from app.schema.active import schema_map_in_use
+
+    lost = {}
+    for seed in CI_SEEDS:
+        upload = generate(seed, routine_endings=True)
+        with schema_map_in_use(upload.map):
+            found = {o.object_id for o in analyse(upload.sources()).objects}
+        wanted = {n.object_id for n in upload.uploaded()}
+        assert found <= wanted
+        package_members = {r.name.object_id for r in upload.routines() if r.name.package}
+        assert wanted - found <= package_members, "something other than a package member is lost"
+        if wanted != found:
+            lost[seed] = sorted(wanted - found)
+    if lost:
+        raise KnownDefect(str(lost))
 
 
 # --------------------------------------------------------------------------- the checks and the shrinker

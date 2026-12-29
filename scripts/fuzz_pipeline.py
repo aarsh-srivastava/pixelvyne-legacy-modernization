@@ -62,6 +62,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--no-shrink", action="store_true", help="report failures without minimising them")
     parser.add_argument("--shrink-budget", type=int, default=300, help="most checks spent shrinking one failure")
     parser.add_argument("--show", action="store_true", help="print each generated upload")
+    parser.add_argument("--routine-endings", action="store_true",
+                        help="also write routines with a plain END; or on one line (loses package members until #68)")
     parser.add_argument("--json", type=Path, help="write every result to this file")
     args = parser.parse_args(argv)
     try:
@@ -87,7 +89,7 @@ def main(argv: list[str] | None = None) -> int:
     siblings: dict[int, list[str]] = {}         # an observation, not a property (see uncompilable_siblings)
     first_by_cause: dict[tuple[str, str], int] = {}
     for seed in seeds:
-        upload = generate(seed)
+        upload = generate(seed, routine_endings=args.routine_endings)
         if args.show:
             print(f"===== seed {seed}")
             for name, text in upload.files():

@@ -73,6 +73,17 @@ The grammar is small on purpose, so that every upload is valid Oracle by constru
 Each routine gets one test. Functions are called with `p_n = 3` and procedures with `p_n = 2`. Views
 are queried in `id` order. Triggers are fired by one INSERT or UPDATE on their table.
 
+### Routine endings (off by default)
+
+`generate(seed, routine_endings=True)` gives the same upload with each function, procedure, member and trigger
+closed by `END name;` or by a plain `END;`, over several lines or on one line. The choices use random numbers of their
+own, so nothing else in the upload changes, and without the flag every seed is byte for byte what it was (a test
+pins seeds 1 to 560). Offline tests check that only line breaks and the optional name after `END` differ.
+
+The flag is off because of OC-33: today the parser loses package members written that way, with no finding (122 of
+seeds 1 to 300 analyse differently). A strict expected failure shows it. With the code of PR #68 (171a263), all 300
+analyse the same with and without the flag. The pipeline on PostgreSQL has not been run with the flag.
+
 ### Faults
 
 A fault breaks exactly one reference.
@@ -189,9 +200,31 @@ These changes were made to a copy of the app to check that the tests notice them
 | objects with a database link dropped | offline analysis test only | also `every_object_reported` |
 | triggers dropped | offline analysis test and one known case | also 9 CI seeds |
 | dynamic SQL statements dropped | seed 5 | seeds 5, 19, 53 |
-| **`_topological_order` without its two `sorted()` calls** | one known case, by chance | **not caught** |
+| `_topological_order` without its two `sorted()` calls (either one, or both) | one known case, by chance | the direct order test |
 
-The last one changes only the order of independent objects. No property failed on the CI seeds.
+The last one changes only the order of independent objects, so no property fails on the CI seeds. It has a test of
+its own, `test_independent_objects_have_one_order_under_every_hash_seed`: an upload with 24 objects that use nothing
+and 12 views of one table, and three generated seeds, are analysed in five interpreters with different
+`PYTHONHASHSEED` values. Every order must be the same, and the hand-written upload's must be the expected one.
+
+## Steps after other pull requests are merged
+
+Do not do these earlier: the markers are strict, so the suite says when they are due.
+
+**After #64 is merged**
+
+1. Remove the seven markers it makes obsolete: seeds 15, 20 and 26 in `KNOWN_FAILURES`, `RZ-1` and `RZ-2` in
+   `test_db_valid_uploads_do_not_crash_the_run`, and the two RZ-4 trigger tests. Keep the tests themselves, as
+   ordinary tests. Seed 93 (RZ-3) stays a known failure.
+2. Move seeds 15, 20 and 26 to `CI_SEEDS`.
+3. Run seeds 1 to 500 again and update the findings below.
+
+**After #68 is merged**
+
+1. Remove the OC-33 marker of `test_the_real_analysis_finds_routines_however_they_end`.
+2. Also generate routines that end in a plain `END;`, and one-line routines: turn `routine_endings` on for a second
+   run of the CI seeds on PostgreSQL. Keep the runs without it, so the seeds in the findings keep their meaning.
+3. Run a larger set with `scripts/fuzz_pipeline.py --routine-endings` and record what it finds.
 
 ## Findings (seeds 1 to 500, 29 Dec 2026, base 233623f)
 

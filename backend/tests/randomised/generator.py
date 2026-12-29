@@ -59,6 +59,9 @@ SECOND_SCHEMA = "hr"
 SECOND_TARGET = "hr_target"
 LABELS = (None, "alpha", "beta", "gamma", "delta")
 FAULTS = ("missing", "wrong", "unchecked")
+#: How a routine is written: closed by END <name>; or END; and over several lines or on one. All are the same
+#: code to Oracle. generate() uses only the first unless routine_endings is set.
+ENDINGS = ("named", "plain", "one_line", "one_line_plain")
 #: Every fault variant the generator can make, by fault class (the report groups by these).
 VARIANTS = {
     "missing": ("missing_table", "missing_view", "missing_function", "missing_procedure", "missing_sequence",
@@ -132,6 +135,7 @@ class Routine:
     timing: str = ""                # a trigger's BEFORE or AFTER
     events: tuple[str, ...] = ()    # a trigger's INSERT and/or UPDATE
     private: bool = False           # a package member only in the body, not in the spec
+    ending: str = "named"           # one of ENDINGS (not for a view)
 
 
 @dataclass(frozen=True)
@@ -428,6 +432,14 @@ def _body(r: Routine, *, here: str | None, indent: str) -> tuple[list[str], list
     return decls, stmts
 
 
+def _closed(lines: list[str], r: Routine, indent: str = "") -> str:
+    """The routine's text with its END, as ``r.ending`` says."""
+    lines = [*lines, f"{indent}END;" if r.ending in ("plain", "one_line_plain") else f"{indent}END {r.name.name};"]
+    if r.ending.startswith("one_line"):
+        return indent + " ".join(line.strip() for line in lines) + "\n"
+    return "\n".join(lines) + "\n"
+
+
 def _render_routine(r: Routine, *, here: str | None = None, indent: str = "") -> str:
     kind = r.name.kind.upper()
     head = f"{indent}{kind} {r.name.name if here else r.name.written()} (p_n IN NUMBER)"
@@ -438,8 +450,7 @@ def _render_routine(r: Routine, *, here: str | None = None, indent: str = "") ->
     lines += [f"{indent}  {d}" for d in decls]
     lines.append(f"{indent}BEGIN")
     lines += [f"{indent}  {s}" for s in stmts]
-    lines.append(f"{indent}END {r.name.name};")
-    return "\n".join(lines) + "\n"
+    return _closed(lines, r, indent)
 
 
 def _render_trigger(t: Routine) -> str:
@@ -449,8 +460,7 @@ def _render_trigger(t: Routine) -> str:
     lines += [f"  {d}" for d in decls]
     lines.append("BEGIN")
     lines += [f"  {s}" for s in stmts]
-    lines.append(f"END {t.name.name};")
-    return "\n".join(lines) + "\n/\n"
+    return _closed(lines, t) + "/\n"
 
 
 def _render_package(p: Package) -> str:
@@ -786,6 +796,19 @@ def _replace_routine(upload: Upload, old: Routine, new: Routine) -> Upload:
     return replace(upload, code=tuple(code))
 
 
-def generate(seed: int) -> Upload:
-    """The upload for ``seed``: always the same one."""
-    return _Builder(seed).build()
+def generate(seed: int, *, routine_endings: bool = False) -> Upload:
+    """The upload for ``seed``: always the same one.
+
+    ``routine_endings=True`` gives the same upload with its routines written in every way of ENDINGS. The
+    choice has its own random numbers, so it changes nothing else. It is off by default: the parser loses
+    package members written that way (OC-33) until #68 is merged (docs/randomised-testing.md)."""
+    upload = _Builder(seed).build()
+    if not routine_endings:
+        return upload
+    rng = random.Random(f"routine endings {seed}")
+
+    def ended(item):
+        if isinstance(item, Package):
+            return replace(item, members=tuple(ended(m) for m in item.members))
+        return item if item.name.kind == "view" else replace(item, ending=rng.choice(ENDINGS))
+    return replace(upload, code=tuple(ended(item) for item in upload.code))
