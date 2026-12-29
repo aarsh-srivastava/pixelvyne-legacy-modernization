@@ -198,8 +198,9 @@ def preflight(deployer, runner, *, database: str, tables: list, sequences: list)
 # ---------------------------------------------------------------- the Oracle DDL's definitions
 
 #: Types translate_type maps for a variable, but a stored column loses something in the mapping: bytea has no
-#: length limit, timestamptz keeps no time zone. Each needs its own rule (decided 29 Dec).
-_NOT_FOR_A_COLUMN = re.compile(r"RAW\b|TIMESTAMP\s*(?:\(\s*\d\s*\))?\s+WITH\s+TIME\s+ZONE", re.I)
+#: length limit, timestamptz keeps no time zone, and a converted WHERE f = 0.1 finds no row of a real column that
+#: holds 0.1 (nothing wrong was shown for BINARY_DOUBLE; it waits with it). Each needs its own rule (29 Dec).
+_NOT_FOR_A_COLUMN = re.compile(r"RAW\b|BINARY_(?:FLOAT|DOUBLE)\b|TIMESTAMP\s*(?:\(\s*\d\s*\))?\s+WITH\s+TIME\s+ZONE", re.I)
 #: What a column may declare beside its type; anything else has no rule. CHECK is not compared yet (D3 PR D).
 _KNOWN_CLAUSES = (exp.NotNullColumnConstraint, exp.PrimaryKeyColumnConstraint, exp.UniqueColumnConstraint,
                   exp.DefaultColumnConstraint, exp.CheckColumnConstraint, exp.Reference)
@@ -210,7 +211,7 @@ _ON_DELETE_ORACLE = {"CASCADE": "cascade", "SET NULL": "set_null"}
 @dataclass(frozen=True)
 class OracleColumn:
     name: str
-    oracle_type: str
+    oracle_type: str             # "" when the declaration gives none
     not_null: bool
     default: str | None          # the Oracle default as written, e.g. "'ACTIVE'" or "SYSDATE"
     #: what the declaration holds that no rule covers, one phrase each: identity, a quoted "Amount", ...
@@ -220,7 +221,8 @@ class OracleColumn:
         """Why PixelVyne cannot create or check this column; empty when it can."""
         found = list(self.without_rule)
         try:
-            translate_type(self.oracle_type)
+            if self.oracle_type:         # else without_rule says it
+                translate_type(self.oracle_type)
         except ValueError:
             found.append(f"Oracle type {self.oracle_type} has no type rule")
         else:
@@ -299,8 +301,10 @@ def _quoted_case(identifier) -> bool:
 
 
 def _without_rule(item: exp.ColumnDef) -> tuple[str, ...]:
-    """What the column's declaration holds that nothing downstream can create or compare."""
+    """What the column's declaration holds, or lacks, that nothing downstream can create or compare."""
     found = []
+    if item.args.get("kind") is None:
+        found.append("it is declared without a type (Oracle takes it from the key it references or from its expression)")
     if _quoted_case(item.this) or not IDENTIFIER_PATTERN.match(item.name.lower()):
         found.append(f"its name is declared as {item.this.sql(dialect='oracle')}, a quoted name that PixelVyne does not "
                      "support yet: Oracle keeps its exact spelling")
@@ -349,7 +353,9 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
             quoted_case = _quoted_case(stmt.this.this.this) or _quoted_case(owner)
             table = tables.setdefault(key, OracleTable(key[1], quoted_case=quoted_case))
             for item in stmt.this.expressions:
-                if isinstance(item, exp.ColumnDef) and item.args.get("kind") is not None:
+                if isinstance(item, exp.Identifier):            # a column of which only the name is given
+                    item = exp.ColumnDef(this=item)
+                if isinstance(item, exp.ColumnDef):
                     name, not_null, default = item.name.lower(), False, None
                     for constraint in item.args.get("constraints") or []:
                         kind = constraint.args.get("kind")
@@ -365,7 +371,8 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
                             table.foreign_keys.add(_foreign_key((name,), kind))
                     # "Name" and NAME are two columns to Oracle and one here: neither's problem may hide the other's
                     twin = table.columns.get(name)
-                    table.columns[name] = OracleColumn(name, column_type_as_written(item, text), not_null, default,
+                    table.columns[name] = OracleColumn(name, column_type_as_written(item, text) if item.args.get("kind") else "",
+                                                       not_null, default,
                                                        (twin.without_rule if twin else ()) + _without_rule(item))
                 elif isinstance(item, exp.Constraint):
                     for part in item.expressions:

@@ -174,7 +174,7 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
 
 
 #: SQLGlot reads LONG as a whole number and the binary types as other ones: these are taken from the text.
-_AS_WRITTEN = re.compile(r"\s*(LONG|BINARY_DOUBLE|BINARY_FLOAT)(?![\w$#.])", re.I)
+_AS_WRITTEN = re.compile(r'\s*"?(LONG|BINARY_DOUBLE|BINARY_FLOAT)"?(?![\w$#.])', re.I)
 
 
 def text_for_types(source: str) -> str:
