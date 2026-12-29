@@ -1130,7 +1130,7 @@ _MAX_NESTED_ROUTINES = 50
 
 #: CREATE at the start of a statement. PL/SQL has no such statement, so inside a unit a "/" is missing.
 _CREATE_STATEMENT = re.compile(
-    r"(?:^|;)\s*(CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?"
+    r"(?:^[ \t]*|;\s*)(CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?"
     r"(?:PACKAGE\s+(BODY\s+)?)?((?:\"[^\"]*\"|[\w$#]+)(?:\s*\.\s*(?:\"[^\"]*\"|[\w$#]+))?))", re.I | re.M)
 
 
