@@ -56,6 +56,7 @@ from app.migration.features import (
     schema_map_findings,
     semantic_risks,
 )
+from app.migration.package_checks import check_packages, unresolved_id
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
 from app.contracts.readiness import redact
@@ -122,6 +123,27 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
+def incomplete_package(name: str, broken_by: Iterable[str]) -> str:
+    """Why no routine of a package can pass, naming the routines that break it."""
+    which = ", ".join(i.split(":", 1)[0] + " " + i.split(".", 1)[1] for i in broken_by) or "its own declarations"
+    return (f"package {name} is incomplete: Oracle compiles a package body as one unit, and {which} cannot be shown to "
+            "compile, so no routine of the package can pass")
+
+
+def _root_causes(stops: Mapping[str, list[str]], downstream: Mapping[str, list[str]]) -> dict[str, list[str]]:
+    """{object id: the root objects that stop it}. A root is never itself stopped by another object (the run's
+    contract refuses it): a stopped object that another one reaches gives way to that one, and objects that stop
+    each other are named by their own references only."""
+    reached = {root: set(ids) for root, ids in downstream.items()}
+    roots = [r for r in stops if all(r not in reached[other] or other in reached[r] for other in stops if other != r)]
+    causes: dict[str, list[str]] = {}
+    for root in roots:
+        for object_id in reached[root]:
+            if object_id not in roots:
+                causes.setdefault(object_id, []).append(root)
+    return {object_id: sorted(found) for object_id, found in causes.items()}
+
+
 def build_readiness(
     objects: Iterable[IRObject],
     routes: Mapping[str, Route],
@@ -145,11 +167,24 @@ def build_readiness(
             continue                           # system objects never block
         for object_id in unresolved.referenced_by:
             stops.setdefault(object_id, []).append(unresolved.reference)
-    downstream = {root: sorted(set(graph.downstream(root)) - {root}) for root in stops}
+    # Oracle compiles a package body as one unit: what breaks one routine stops the whole package.
+    checks = check_packages(objects, graph, stops)
+    for problem in checks.problems:
+        obj = by_id[problem.object_id]
+        package = obj.package or obj.name
+        reference = unresolved_id(problem, package, parse_object_id(obj.object_id).schema)
+        owners = {obj.object_id, *(p for p, ids in checks.members.items() if obj.object_id in ids)}
+        for owner in sorted(owners):
+            if reference not in stops.setdefault(owner, []):
+                stops[owner].append(reference)
+    downstream = {root: sorted(checks.reach(graph, root)) for root in stops}
+    root_causes = _root_causes(stops, downstream)
     for root, refs in stops.items():
         obj, location = by_id[root], locations.get(root)
         kinds = {u.reference: u.kind for u in graph.unresolved}
         for ref in sorted(refs):
+            if ref not in kinds:
+                continue                       # a problem of a package, reported below
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
             note = (reference_notes or {}).get(root, {}).get(ref)
@@ -162,6 +197,17 @@ def build_readiness(
                       else f"requires a decision: refers to {path}, in another schema ({_map_note(path)})")
             findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
                                      hit.text if hit else None, detail, [root, *downstream[root]]))
+
+    for problem in checks.problems:
+        obj = by_id[problem.object_id]
+        owners = {problem.object_id, *(p for p, ids in checks.members.items() if problem.object_id in ids)}
+        blocks = owners.union(*(downstream[owner] for owner in owners))
+        findings.append(_finding(FindingCode.UNRESOLVED_REFERENCE, obj, locations.get(problem.object_id), problem.line,
+                                 problem.text, problem.detail, sorted(blocks)))
+    for package_id, broken_by in sorted(checks.broken.items()):
+        findings.append(_finding(
+            FindingCode.ANALYSIS_INCOMPLETE, by_id[package_id], locations.get(package_id), None, None,
+            incomplete_package(by_id[package_id].name, [i for i in broken_by if i != package_id])))
 
     # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3);
     # and those declared with a quoted, case-sensitive name, which nothing downstream can check safely.
@@ -217,8 +263,7 @@ def build_readiness(
 
     entries = []
     for obj in objects:
-        roots = sorted(r for r in stops if r != obj.object_id and obj.object_id in downstream[r])
-        blocked_by = sorted(stops.get(obj.object_id, [])) + roots
+        blocked_by = sorted(stops.get(obj.object_id, [])) + root_causes.get(obj.object_id, [])
         location = locations.get(obj.object_id)
         entries.append(ReadinessObject(
             object_id=obj.object_id, type=obj.type, route=routes[obj.object_id],

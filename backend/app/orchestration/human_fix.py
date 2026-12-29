@@ -44,6 +44,7 @@ from app.contracts import (
     RepairRun,
     SourceFile,
     TargetEnvironment,
+    parse_object_id,
     status_for_repair,
 )
 from app.contracts.readiness import RepairTicket, TicketStatus, redact
@@ -200,12 +201,28 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
 
         status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE
         reason = f"{reason}; needs sign-off: {INVOKER_RIGHTS_REVIEW}"
+    others = _broken_siblings(run, objects, obj)
+    if status is TicketStatus.VERIFIED and others:
+        status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE
+        reason = (f"{reason}; its package cannot be used yet: Oracle compiles a package body as one unit, and "
+                  f"{', '.join(others)} failed in the run")
     # The record is shown and stored: no credential from the human's code in it (as for the run).
     from app.orchestration.run_result import _redact_strings
 
     fix = RepairRun.model_validate(_redact_strings(fix.model_dump(mode="python")))
     return FixVerification(ticket=ticket.model_copy(update={"status": status}), status=status,
                            reason=redact(reason), fix=fix, retested=retested, submitted_by=submitted_by)
+
+
+def _broken_siblings(run: MigrationRun, objects, obj: IRObject) -> list[str]:
+    """The other routines of ``obj``'s package that failed in the run and may make its body invalid in Oracle."""
+    from app.orchestration.package_unit import may_be_invalid
+
+    schema = parse_object_id(obj.object_id).schema
+    siblings = {o.object_id for o in objects if obj.package is not None and o.package == obj.package
+                and o.object_id != obj.object_id and parse_object_id(o.object_id).schema == schema}
+    return sorted(o.object_id for o in run.objects if o.object_id in siblings and (
+        o.status is ObjectStatus.ERROR or o.status is ObjectStatus.NEEDS_HUMAN and may_be_invalid(o.repair)))
 
 
 def _quoted_reach(objects) -> dict[str, str]:

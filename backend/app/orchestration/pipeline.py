@@ -50,12 +50,14 @@ from app.contracts import (
     SourceFile,
     Stage,
     TargetEnvironment,
+    make_object_id,
     parse_object_id,
     status_for_repair,
 )
 from app.orchestration.dialect import SourceDialect
 from app.orchestration.oracle_dialect import ORACLE
-from app.orchestration.readiness import build_tickets
+from app.orchestration.package_unit import PackageUnits, incomplete_note, may_be_invalid, withdrawn
+from app.orchestration.readiness import build_tickets, incomplete_package
 from app.orchestration.repair_loop import RepairDeps, run_repair_loop
 from app.orchestration.run_order import in_test_order
 from app.orchestration.run_result import build_migration_run, gemini_calls
@@ -346,6 +348,8 @@ class PipelineEngine:
                 if not entry.can_proceed and entry.type not in SCHEMA_KINDS:
                     not_converted[entry.object_id] = _stopped_reason(entry, readiness)
                     blocked_by[entry.object_id] = list(entry.blocked_by)
+            units = PackageUnits(objects, graph, failure_paths)
+            broken: dict[str, list[str]] = {}       # package -> the failed objects that may make it invalid
             wanted = set(options.objects) if options.objects else None
             plan = plan_order(objects, graph, lambda object_id: tests[object_id])
             budget = GeminiBudget(options.gemini_request_budget) if options.gemini else None
@@ -373,8 +377,24 @@ class PipelineEngine:
                         continue
                     status = self._attempt(deps, obj, tests[obj.object_id], budget, repairs, calls, errors)
                     if status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR):
-                        failed[obj.object_id] = (status, failure_paths(graph, obj.object_id))
+                        paths = failure_paths(graph, obj.object_id)
+                        if status is ObjectStatus.ERROR or may_be_invalid(repairs.get(obj.object_id)):
+                            more, packages = units.reach(obj.object_id)
+                            paths = {**more, **paths}
+                            for package in packages:
+                                broken.setdefault(package, []).append(obj.object_id)
+                        failed[obj.object_id] = (status, paths)
                 tell(Stage.OBJECTS, None, len(plan), len(plan))
+            # A routine can pass before another one of its package fails: then its pass does not count.
+            for object_id in sorted(repairs.keys() - failed.keys() - errors.keys()):
+                roots = sorted(r for r, (_, paths) in failed.items() if object_id in paths)
+                if roots:
+                    unit = sorted(p for p, by in broken.items() if p == units.package_of.get(object_id)
+                                  and set(by) & set(roots))
+                    repairs[object_id] = withdrawn(repairs[object_id], roots, unit)
+            names = {o.object_id: o.name for o in objects}
+            for package, by in broken.items():
+                not_converted.setdefault(package, incomplete_package(names[package], sorted(by)))
 
         # 7, 8: tickets and the run
         run = build_migration_run(
@@ -494,9 +514,21 @@ def _covering(result: SchemaMigrationResult, expected: list[str]) -> tuple[Schem
     return result.model_copy(update={"objects": filled}), problems
 
 
+def _package_id(entry) -> str | None:
+    """The package a readiness entry is, or belongs to."""
+    if entry.type is ObjectType.PACKAGE:
+        return entry.object_id
+    ref = parse_object_id(entry.object_id)
+    return make_object_id("package", ref.package, schema=ref.schema) if ref.package else None
+
+
 def _stopped_reason(entry, readiness) -> str:
     """Why the readiness report stops it, naming each finding or root."""
     own = [f.detail for f in readiness.findings_for(entry.object_id) if entry.object_id in f.blocks]
     roots = [b for b in entry.blocked_by if not b.startswith("unresolved:")]
     parts = own + [f"depends on {root}, which cannot proceed" for root in roots]
+    package = _package_id(entry)
+    note = incomplete_note(readiness, package) if package is not None else None
+    if note is not None:
+        parts.append(note)
     return "Not converted: " + "; ".join(parts) + "."
