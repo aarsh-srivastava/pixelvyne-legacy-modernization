@@ -212,6 +212,7 @@ class _Reader:
         self.tokens = _tokens(masked, source or masked)
         self.pos = 0
         self.routines, self.package = routines, package
+        self.own_names = _declared_names(masked)
         self.caught: list[CaughtChange] = []
         self.sections = 0            # EXCEPTION sections read
 
@@ -663,6 +664,12 @@ class _Reader:
             changes = at if effect.changes is not None else changes
         return Effect(changes, None, kinds, late)
 
+    def shadowed(self, name: str) -> bool:
+        """Whether a declaration of this code or of its package has the name, so that it may not be the table or
+        type it looks like (``CURSOR emp``, ``SUBTYPE number``)."""
+        package = self.routines.package_names(self.package)
+        return package is None or name in package or name in self.own_names
+
     def one_row(self, code: list[_Token], scope: _Scope) -> bool:
         """Whether an INSERT, UPDATE or DELETE changes at most one row for certain: INSERT INTO ... VALUES with
         one list, or a WHERE that sets every column of the table's primary key equal to one value, with AND."""
@@ -707,7 +714,7 @@ class _Reader:
             return False
         declared = scope.names[name[0]]
         words = [t.text for t in declared]
-        if any(self.masked[t.at] == '"' for t in declared):
+        if any(self.masked[t.at] == '"' for t in declared) or not declared or self.shadowed(words[0]):
             return False
         chain = _chain(declared, 0) if declared and declared[0].kind == "word" else []
         after = words[2 * len(chain) - 1:]
@@ -728,6 +735,8 @@ class _Reader:
         table, aliases = _changed_table(code)
         if not table or len(expressions) != len(targets):
             return False
+        if self.routines.altered(table) or any(self.shadowed(part) for part in table):
+            return False
         if table[0] in scope.names or table[0] in scope.cursors:      # table.column%TYPE would mean the variable
             return False
         if any(self.masked[t.at] == '"' for t in code):               # "Name" and NAME are two names
@@ -742,6 +751,8 @@ class _Reader:
             if any(self.masked[t.at] == '"' for t in scope.names[name[0]]):
                 return False
             declared = [t.text for t in scope.names[name[0]]]
+            if declared and self.shadowed(declared[0]):
+                return False
             anchor = [p for part in table for p in (part, ".")]
             parameter = name[0] in scope.params
             if len(name) == 2:                # record.column. A parameter's sizes can come from the caller
@@ -828,6 +839,17 @@ def _chain(code: list[_Token], i: int) -> list[str]:
 
 def _locks(code: list[_Token]) -> bool:
     return any(a.text == "for" and b.text == "update" for a, b in zip(code, code[1:]))
+
+
+_DECLARATION = re.compile(
+    r"(?:;|\b(?:IS|AS|DECLARE))(?=\s*(\"[^\"]+\"|[^\W\d][\w$#]*)\s+[\"\w])"
+    r"|\b(?:CURSOR|SUBTYPE|TYPE|FUNCTION|PROCEDURE)(?=\s*(\"[^\"]+\"|[^\W\d][\w$#]*))", re.I)
+
+
+def _declared_names(masked: str) -> set[str]:
+    """Every name a declaration of the code may give, in any block, in lower case. A name too many only sends a
+    routine to a person."""
+    return {(m.group(1) or m.group(2)).strip('"').lower() for m in _DECLARATION.finditer(masked)}
 
 
 def _split(code: list[_Token]) -> list[list[_Token]]:
@@ -1099,16 +1121,28 @@ class RoutineEffects:
 
     def __init__(self, objects: Iterable = ()):
         from app.migration.features import mask_oracle
+        from app.parsers.oracle_parser import ALTERED_TABLE
 
         self._by_name: dict[tuple[str | None, str], list[_Routine]] = {}
         self._triggers: dict[str, list[_Routine]] = {}
         self._views: set[str] = set()
+        self._packages: dict[str, set[str] | None] = {}      # name -> what it declares; None: it cannot be read
+        self._altered: set[str] = set()
         self._tables: dict[str, list] = {}            # name -> the tables, views and others with it
         routines = []
         for obj in objects:
             kind = getattr(obj.type, "value", obj.type)
             if kind == "view":
                 self._views.add(obj.name.lower())
+            if kind == "table" and ALTERED_TABLE in obj.oracle_features:
+                self._altered.add(obj.name.lower())
+            if kind == "package":
+                try:
+                    declared = _declared_names(mask_oracle(obj.source_code))
+                except ValueError:
+                    declared = None
+                known = self._packages.get(obj.name.lower(), set())
+                self._packages[obj.name.lower()] = None if None in (known, declared) else known | declared
             if kind in ("table", "view", "sequence", "package"):
                 self._tables.setdefault(obj.name.lower(), []).append((kind, obj))
             if kind not in ("function", "procedure", "trigger"):
@@ -1187,12 +1221,19 @@ class RoutineEffects:
         return any(r.has_out for r in self._by_name.get((chain[-2] if len(chain) > 1 else None, chain[-1]), [])) \
             or any(r.has_out for (_, name), rs in self._by_name.items() if name == chain[-1] for r in rs)
 
+    def altered(self, table: list[str]) -> bool:
+        """Whether the upload changes the table after its CREATE TABLE."""
+        return table[-1] in self._altered
+
+    def package_names(self, package: str | None) -> set[str] | None:
+        return self._packages.get(package, set()) if package else set()
+
     def column_type(self, table: list[str], column: str) -> str | None:
         """The type a column has in the uploaded DDL, when only one object can be meant."""
         from app.migration.plsql_translator import column_types_from_ddl
 
         found = self._tables.get(table[-1], [])
-        if len(found) != 1 or found[0][0] != "table":
+        if len(found) != 1 or found[0][0] != "table" or self.altered(table):
             return None
         obj = found[0][1]
         schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()
@@ -1208,7 +1249,7 @@ class RoutineEffects:
         from sqlglot import exp
 
         found = self._tables.get(table[-1], [])
-        if len(found) != 1 or found[0][0] != "table":
+        if len(found) != 1 or found[0][0] != "table" or self.altered(table):
             return set(), set()
         obj = found[0][1]
         schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()

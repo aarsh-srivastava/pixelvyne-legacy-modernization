@@ -527,3 +527,88 @@ def test_returning_at_most_one_row_still_converts(statement):
 def test_returning_perhaps_several_rows_goes_to_review(statement):
     assert one_row_stops(statement) and one_row_stops(statement, "OTHERS")
     assert not one_row_stops(statement, "NO_DATA_FOUND")
+
+
+# --- the uploaded text says something else than the CREATE TABLE or the usual names ----------------
+
+SAFE = "UPDATE emp SET salary = 1 WHERE emp_id = p_id RETURNING salary INTO v;"
+
+
+def p_stops(extra: str, statement: str = SAFE, decls: str = "v NUMBER;") -> bool:
+    return bool(findings_in_p(parse_sources({"01.sql": TABLES, "02.sql": returning(statement, decls), "03.sql": extra})))
+
+
+@pytest.mark.parametrize("change", [
+    "DROP PRIMARY KEY", "DISABLE PRIMARY KEY", "DISABLE CONSTRAINT emp_pk", "ADD CONSTRAINT k PRIMARY KEY (ename)",
+    "ADD UNIQUE (ename)", "MODIFY salary NUMBER(20,2)", "MODIFY (salary NUMBER(20,2))", "ADD (p_id NUMBER)", "DROP COLUMN salary",
+    "RENAME COLUMN salary TO pay", "SET UNUSED (salary)",
+])
+def test_an_altered_table_is_not_certain(change):
+    assert not p_stops("")
+    for statement in (f"ALTER TABLE emp {change};",
+                      f'alter/* a */table legacy . "EMP" {change};', f"PROMPT x\nALTER TABLE\n  Emp {change}\n/",
+                      f"BEGIN\n  EXECUTE IMMEDIATE 'ALTER TABLE emp {change}';\nEND;\n/"):
+        assert p_stops(statement + "\n"), statement
+        for decls in ("v emp.salary%TYPE;", "v NUMBER(10,2);"):
+            assert p_stops(statement + "\n", decls=decls)
+    assert not p_stops(f"ALTER TABLE log_t {change};\nCOMMENT ON TABLE emp IS 'x';\n")
+    assert not p_stops("-- ALTER TABLE emp " + change + "\n")
+
+
+@pytest.mark.parametrize("declared, decls", [
+    ("CURSOR emp IS SELECT 'a' salary FROM log_t;", "r emp%ROWTYPE; v NUMBER;"),
+    ("SUBTYPE number IS PLS_INTEGER RANGE 0..5;", "v NUMBER;"),
+    ("TYPE emp IS RECORD (salary VARCHAR2(1));", "v emp.salary%TYPE;"), ('SUBTYPE "NUMBER" IS PLS_INTEGER;', "v NUMBER;"),
+    ("TYPE t_r IS RECORD (salary VARCHAR2(1));\n  emp t_r;", "v emp.salary%TYPE;"),
+    ("SUBTYPE/* a */number IS PLS_INTEGER;", "v NUMBER;"),
+])
+@pytest.mark.parametrize("place", ["spec", "body", "local"])
+def test_a_declaration_with_the_name_of_the_table_or_type_is_not_certain(declared, decls, place):
+    def package(spec: str = "", body: str = "", local: str = "") -> str:
+        target = "r.salary" if "r emp%" in decls else "v"
+        return f"""CREATE OR REPLACE PACKAGE k AS
+  {spec}
+  PROCEDURE p(p_id IN NUMBER);
+END k;
+/
+CREATE OR REPLACE PACKAGE BODY k AS
+  {body}
+  PROCEDURE p(p_id IN NUMBER) IS
+    {local}
+    {decls}
+  BEGIN
+    UPDATE emp SET salary = 1 WHERE emp_id = 5 RETURNING salary INTO {target};
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END p;
+END k;
+/
+"""
+
+    def found(text: str):
+        objects = parse_sources({"01.sql": TABLES, "02.sql": text})
+        member = next(o for o in objects if o.name == "p")
+        return caught_changes(mask_oracle(member.source_code, keep_positions=True), RoutineEffects(objects), "k",
+                              member.source_code)
+    assert found(package()) == []
+    assert found(package(**{place: declared}))
+
+
+def test_a_type_of_the_package_that_a_key_value_uses_is_not_certain():
+    code = """CREATE OR REPLACE PACKAGE BODY k AS
+  SUBTYPE number IS BINARY_DOUBLE;
+  PROCEDURE p IS
+    x NUMBER; v emp.salary%TYPE;
+  BEGIN
+    DELETE FROM emp WHERE emp_id = x RETURNING salary INTO v;
+  EXCEPTION WHEN TOO_MANY_ROWS THEN NULL;
+  END p;
+END k;
+/
+"""
+    assert findings_of(code) and not findings_of(code.replace("SUBTYPE number IS BINARY_DOUBLE;", ""))
+
+
+def findings_of(code: str):
+    objects = parse_sources({"01.sql": TABLES, "02.sql": code})
+    member = next(o for o in objects if o.name == "p")
+    return caught_changes(mask_oracle(member.source_code, keep_positions=True), RoutineEffects(objects), "k", member.source_code)
