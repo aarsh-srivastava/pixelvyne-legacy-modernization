@@ -386,7 +386,7 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
     for made in upload_statements(sources):
         for statement in made:
             if statement.kind != "table":
-                changes += [statement] if statement.kind != "drop" else []
+                changes += [statement] if statement.kind in ("alter", "index") else []
                 continue
             owner, name = statement.table if len(statement.table) == 2 else (upload, statement.table[0])
             key = (_plain(owner), _plain(name))

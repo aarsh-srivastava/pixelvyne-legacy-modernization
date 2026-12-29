@@ -6,7 +6,7 @@ whole table over a state such as NOT NULL ENABLE or USING INDEX, and because hal
 * inside it, on a column or on their own, named or not: PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, NOT NULL;
 * ALTER TABLE ... ADD [CONSTRAINT k] ..., also several or in brackets, and MODIFY (id NOT NULL);
 * CREATE UNIQUE INDEX, which refuses a second row like a constraint does; one that a DROP INDEX names later, or in
-  another file, is a problem, because what the upload ends with cannot be told.
+  another file, also after ALTER INDEX ... RENAME TO, is a problem, because what the upload ends with cannot be told.
 
 An ALTER TABLE that gives a constraint and also does something that is not read is a problem too. SQL*Plus commands
 between the statements (REM, PROMPT, SET, ...) are no SQL (``sql_text``).
@@ -31,6 +31,7 @@ _UNIQUE_INDEX = re.compile(rf"\bCREATE\s+UNIQUE\s+INDEX{_AFTER}(?:IF\s+NOT\s+EXI
                            rf"\bON{_AFTER}{_NAME}\s*{_ID}?\s*(?=\()",
                            re.I)
 _DROP_INDEX = re.compile(rf"\bDROP\s+INDEX{_AFTER}(?:IF\s+EXISTS{_AFTER})?{_INDEX}", re.I)
+_RENAME_INDEX = re.compile(rf"\bALTER\s+INDEX{_AFTER}(?:IF\s+EXISTS{_AFTER})?{_INDEX}\s*\bRENAME\s+TO{_AFTER}(?P<new>{_ID})", re.I)
 _END = re.compile(r";|^[ \t]*/[ \t]*$", re.M)
 _TOKEN = re.compile(r"\"[^\"]*\"|'[^']*'|[\w$#]+|[^\s\w$#]")
 #: An ALTER TABLE that names one of these changes a constraint.
@@ -72,7 +73,7 @@ class Item:
 class Statement:
     """A CREATE TABLE, an ALTER TABLE or a CREATE UNIQUE INDEX, with the constraints it gives ``table``."""
 
-    kind: str                              # "table" | "alter" | "index"
+    kind: str                              # "table" | "alter" | "index" | "drop" | "rename" (the last two of an index)
     table: tuple[str, ...]                 # the name's parts, as written
     start: int
     end: int
@@ -81,7 +82,8 @@ class Statement:
     problems: list[str] = field(default_factory=list)
     head: str = ""                         # CREATE TABLE name
     tail: str = ""                         # what follows its closing bracket
-    index: str = ""                        # the name of the index created or dropped, as Oracle stores it
+    index: str = ""                        # the name of the index created, dropped or renamed, as Oracle stores it
+    new: str = ""                          # the name ALTER INDEX ... RENAME TO gives it
     dropped: bool = False                  # a DROP INDEX names it
     unread: list[str] = field(default_factory=list)      # the clauses of an ALTER TABLE that change no constraint
 
@@ -377,13 +379,16 @@ class _Reader:
         made.constraints.append(Constraint("index", tuple(columns)))
         return made
 
-    def index_name(self, match: re.Match) -> str:
+    def index_name(self, match: re.Match, group: str = "index") -> str:
         from app.parsers.oracle_parser import oracle_canonical
 
-        return oracle_canonical([self.source[m.start():m.end()] for m in re.compile(_ID).finditer(self.flat, *match.span("index"))][-1])
+        return oracle_canonical([self.source[m.start():m.end()] for m in re.compile(_ID).finditer(self.flat, *match.span(group))][-1])
 
     def dropped_index(self, match: re.Match) -> Statement:
         return Statement("drop", (), match.start(), match.end(), index=self.index_name(match))
+
+    def renamed_index(self, match: re.Match) -> Statement:
+        return Statement("rename", (), match.start(), match.end(), index=self.index_name(match), new=self.index_name(match, "new"))
 
     def alter(self, match: re.Match) -> Statement:
         end = _END.search(self.flat, match.end())
@@ -469,15 +474,19 @@ class _Reader:
 
 
 def statements(source: str) -> list[Statement]:
-    """Every CREATE TABLE with a column list, ALTER TABLE, CREATE UNIQUE INDEX and DROP INDEX of ``source``, in order."""
+    """Every CREATE TABLE with a column list, ALTER TABLE, CREATE UNIQUE INDEX, DROP INDEX and ALTER INDEX ... RENAME of
+    ``source``, in order."""
     reader = _Reader(sql_text(source))
     found = [(m.start(), read, m) for pattern, read in ((_CREATE_TABLE, reader.table), (_ALTER_TABLE, reader.alter),
-                                                       (_UNIQUE_INDEX, reader.index), (_DROP_INDEX, reader.dropped_index))
+                                                       (_UNIQUE_INDEX, reader.index), (_DROP_INDEX, reader.dropped_index),
+                                                       (_RENAME_INDEX, reader.renamed_index))
              for m in pattern.finditer(reader.flat)]
     made = [read(match) for _, read, match in sorted(found, key=lambda f: f[0])]
     dropped: set[str] = set()
     for statement in reversed(made):                      # DROP INDEX i before CREATE UNIQUE INDEX i only makes room for it
         if statement.kind == "drop":
+            dropped.add(statement.index)
+        elif statement.kind == "rename" and statement.new in dropped:
             dropped.add(statement.index)
         elif statement.kind == "index" and statement.index in dropped:
             statement.drop()
@@ -493,6 +502,14 @@ def upload_statements(sources: Iterable[str]) -> list[list[Statement]]:
         for statement in made:
             if statement.kind == "drop":
                 places.setdefault(statement.index, set()).add(number)
+    renames = [(number, s) for number, made in enumerate(files) for s in made if s.kind == "rename"]
+    more = bool(renames)
+    while more:                                           # a chain of names, in any order of the files
+        more = False
+        for number, rename in renames:
+            known, found = places.get(rename.index, set()), places.get(rename.new, set())
+            if found and not (found | {number}) <= known:
+                places[rename.index], more = known | found | {number}, True
     for number, made in enumerate(files):
         for statement in made:
             if statement.kind == "index" and places.get(statement.index, set()) - {number}:
@@ -504,7 +521,7 @@ def definitions(sources: Iterable[str]) -> list[list[tuple[Statement, str]]]:
     """For each source, (statement, its text without comments) for each ALTER TABLE and CREATE UNIQUE INDEX that says
     something about its table's constraints. ``Statement.complete`` tells whether every clause of it was read."""
     sources = list(sources)
-    if not any(re.search(r"\b(?:ALTER\s|UNIQUE\s)", without_comments(s), re.I) for s in sources):
+    if not any(re.search(r"\b(?:ALTER\s|UNIQUE\s)", without_comments(sql_text(s)), re.I) for s in sources):
         return [[] for _ in sources]
     found = []
     for source, made in zip(sources, upload_statements(sources), strict=True):

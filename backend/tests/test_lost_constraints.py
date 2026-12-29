@@ -236,6 +236,16 @@ def test_a_sqlplus_command_is_no_sql_and_hides_none(line, ends):
     assert keys(emp.source_code) == ({("v",)}, [])
 
 
+def test_a_comment_opened_in_a_sqlplus_line_hides_no_key_from_what_it_blocks():
+    """emp needs a person (LONG RAW) and loses rows when par does: what deletes from par must wait for emp."""
+    ddl = ("CREATE TABLE par (id NUMBER(4) PRIMARY KEY);\nCREATE TABLE emp (id NUMBER(4), w LONG RAW);\nREM a /* b\n"
+           "ALTER TABLE emp ADD CONSTRAINT k FOREIGN KEY (id) REFERENCES par (id) ON DELETE CASCADE;\n/* note */\n")
+    code = "CREATE OR REPLACE FUNCTION del RETURN NUMBER AS BEGIN DELETE FROM par WHERE id = 1; RETURN 0; END;\n/\n"
+    result = offline(ddl, code)
+    assert result.outcome(EMP).status is ObjectStatus.NEEDS_HUMAN
+    assert result.outcome("function:legacy.del").status is ObjectStatus.NOT_CONVERTED
+
+
 def test_a_sqlplus_word_inside_a_statement_is_a_name():
     ddl = "CREATE TABLE emp (\nid NUMBER(4),\nrem VARCHAR2(9) DEFAULT 'a;\nPROMPT b',\nset_ NUMBER\n);\n"
     ddl += "ALTER TABLE emp ADD UNIQUE\n(\nrem\n);\n"
@@ -251,6 +261,19 @@ def test_a_dropped_index_is_not_demanded_and_one_made_again_is():
         assert "also dropped" in keys(*sources)[1][0]
     emp = {o.object_id: o for o in parse_sources({"1.sql": PLAIN + create, "2.sql": drop})}[EMP]
     assert "also dropped" in keys(emp.source_code)[1][0]
+
+
+def test_an_index_dropped_under_a_later_name_is_not_demanded():
+    create, rename, drop = "CREATE UNIQUE INDEX i ON emp (d);\n", 'ALTER INDEX legacy.i RENAME TO "J";\n', "DROP INDEX j;\n"
+    assert keys(PLAIN + create + rename) == ({("d",)}, [])
+    assert keys(PLAIN + rename + drop + create) == ({("d",)}, [])
+    again = "ALTER INDEX j RENAME TO k;\nDROP INDEX k;\n"
+    for sources in [(PLAIN + create + rename + drop,), (PLAIN + create + rename, drop), (PLAIN + create, rename + drop),
+                    (PLAIN + create + drop, rename), (PLAIN + create + rename + again,), (PLAIN, create, rename, again)]:
+        assert any("also dropped" in p for p in keys(*sources)[1]), sources
+        files = {f"{n}.sql": s for n, s in enumerate(sources)}
+        emp = {o.object_id: o for o in parse_sources(files)}[EMP]
+        assert any("also dropped" in p for p in keys(emp.source_code)[1]), sources
 
 
 def test_only_a_statement_read_to_its_end_is_complete():
