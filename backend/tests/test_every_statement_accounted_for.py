@@ -446,3 +446,74 @@ def test_the_sample_reports_its_seed_data_and_nothing_else():
     files = sorted((Path(__file__).parents[2] / "samples" / "oracle").glob("*.sql"))
     unread_ = parse_sources_detailed({p.name: p.read_text() for p in files}).unread
     assert {u.what for u in unread_} == {"INSERT"}
+
+
+# ================================================================== SQL without its semicolon, and any statement after it
+
+NEXT = "CREATE TABLE z (b NUMBER);\n"
+
+
+@pytest.mark.parametrize("before", [
+    "CREATE TABLE t (a NUMBER)", "CREATE VIEW v AS SELECT 1 a FROM dual", "CREATE SEQUENCE s\nSTART WITH 1",
+    "CREATE VIEW v AS WITH q AS (SELECT 1 a FROM dual) SELECT a FROM q", "CREATE INDEX i ON t (a)", "ALTER TABLE x ADD a NUMBER",
+    "INSERT INTO t VALUES (1)", "UPDATE t SET a = 1", "GRANT SELECT ON a TO b", "COMMENT ON TABLE t IS 'x'", "ALTER USER u LOCK",
+    "EXPLAIN PLAN FOR SELECT 1 FROM dual", "AUDIT SELECT ON t", "CREATE VIEW v AS SELECT 1 a FROM t WITH CHECK OPTION",
+    "CREATE TYPE ty AS OBJECT (a NUMBER)",
+])
+@pytest.mark.parametrize("after", [
+    "UPDATE t SET a = 1;", "SELECT 1 FROM dual;", "WITH q AS (SELECT 1 a FROM dual) SELECT a FROM q;", "RENAME t TO u;", "CALL p();",
+    "LOCK TABLE t IN SHARE MODE;", "PURGE RECYCLEBIN;", "ANALYZE TABLE t COMPUTE STATISTICS;", "DELETE t;", "DELETE t WHERE a = 1;",
+    "INSERT ALL INTO t VALUES (1) SELECT 1 FROM dual;", "SHOW ERRORS", "SET DEFINE OFF", "PROMPT it's", "REM don't", "SPOOL x.log",
+    "WHENEVER SQLERROR EXIT 1", "SAVEPOINT a;", "SET ROLE x;", "SET CONSTRAINTS ALL DEFERRED;", "NOAUDIT SELECT ON t;",
+    "EXPLAIN PLAN FOR SELECT 1 FROM dual;", "FLASHBACK TABLE t TO BEFORE DROP;", "COMMIT", "DROP MATERIALIZED VIEW m;",
+    "ALTER SYSTEM SET a = 1;", "DEFINE x = 1", "COLUMN a FORMAT a10", "EXEC p", "@x.sql", "START x.sql", "HOST ls", "!ls",
+])
+def test_any_statement_after_sql_without_its_semicolon_refuses_the_upload(before, after):
+    assert f"line {before.count(chr(10)) + 2}: " in refused(f"{before}\n{after}\n{NEXT}")
+
+
+@pytest.mark.parametrize("lines", [
+    "PROMPT it's ready\nCREATE SEQUENCE s;\nPROMPT that's all\n", "REM don't\nCREATE TABLE z (a NUMBER);\nREM can't\n",
+    "REM don't\nCREATE TABLE z (a VARCHAR2(9) DEFAULT 'x');\nREM can't\n", "PROMPT a /* b\nCREATE TABLE z (a NUMBER);\n/* note */\n",
+])
+def test_a_command_with_an_open_quote_hides_no_object_behind_sql_without_its_semicolon(lines):
+    assert "line 2: " in refused("CREATE TABLE t (a NUMBER)\n" + lines)
+
+
+@pytest.mark.parametrize("statement", [
+    "CREATE VIEW v AS\nSELECT a,\n  show,\n  prompt,\n  comment\nFROM t\nORDER BY a\nDESC;",
+    "CREATE VIEW v AS\nSELECT a\n show FROM t\nrem\nWHERE rem.a = 1;", "CREATE VIEW v AS SELECT * FROM t\nWITH READ ONLY;",
+    "CREATE VIEW v (a)\nAS\n/* x */\nSELECT 1 FROM dual\nUNION ALL -- y\nSELECT 2 FROM dual\nMINUS\nSELECT 3 FROM dual;",
+    "CREATE VIEW v AS SELECT * FROM t\nWITH CHECK OPTION;", "CREATE TABLE t AS\nWITH q AS (SELECT 1 a FROM dual),\nr (b) AS (\n"
+    "SELECT 2 FROM dual)\nSEARCH DEPTH FIRST BY b SET o\nSELECT * FROM q;", "SELECT * FROM t FOR\nUPDATE OF a\nNOWAIT;",
+    "SELECT * FROM t\nFOR\nUPDATE;", "MERGE INTO t USING u ON (t.a = u.a)\nWHEN MATCHED THEN\nUPDATE\nSET b = 1\nDELETE\nWHERE b = 2\n"
+    "WHEN NOT MATCHED THEN\nINSERT (a)\nVALUES (1);", "CREATE TABLE t (a NUMBER)\nPARTITION BY HASH (a)\nPARTITIONS 4\nSTORE IN (x, y)\n"
+    "COLUMN STORE COMPRESS;", "CREATE INDEX i ON t (a)\nCOMPUTE STATISTICS;", "ANALYZE TABLE t\nCOMPUTE STATISTICS;",
+    "ANALYZE TABLE t\nDELETE STATISTICS;", "ALTER TABLE t\nRENAME TO u;", "ALTER TABLE t ADD\nshow NUMBER;",
+    "ALTER TABLE t\nSET UNUSED\nCOLUMN a;", "UPDATE t\nSET echo = 1,\ntiming = 2\nWHERE a = 1;",
+    "CREATE GLOBAL TEMPORARY TABLE g (a NUMBER)\nON COMMIT\nDELETE ROWS;",
+    "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u ON DELETE\nCASCADE;",
+    "ALTER TABLE t ADD FOREIGN KEY (a) REFERENCES u ON DELETE\nSET NULL;", "CREATE MATERIALIZED VIEW m\nREFRESH COMPLETE\n"
+    "START WITH SYSDATE\nNEXT SYSDATE + 1\nWITH PRIMARY KEY\nAS\nSELECT 1 FROM dual;", "INSERT INTO t\nSELECT 1 FROM dual;",
+    "CREATE MATERIALIZED VIEW LOG ON t\nWITH ROWID\nPURGE IMMEDIATE;", "INSERT ALL\nINTO t VALUES (1)\nSELECT 1 FROM dual;",
+    "INSERT INTO t (a)\nWITH q AS (SELECT 1 a FROM dual)\nSELECT a FROM q;", "DROP TABLE t\nPURGE;", "TRUNCATE TABLE t\nDROP STORAGE;",
+    "ALTER DATABASE\nRENAME GLOBAL_NAME TO a.b;", "ALTER SYSTEM\nSET open_cursors = 9;", "ALTER SESSION\nSET nls_date_format = 'x';",
+    "SELECT level FROM t\nSTART WITH a = 1\nCONNECT BY PRIOR a = b;", "SELECT a FROM t\nSTART\nWITH a = 1\nCONNECT\nBY PRIOR a = b;",
+    "ALTER USER u\nGRANT CONNECT THROUGH x;", "AUDIT SELECT,\nINSERT,\nUPDATE\nON t\nBY ACCESS;",
+    "GRANT SELECT,\nUPDATE,\nDELETE\nON t\nTO u;",
+    "REVOKE\nUPDATE\nON t FROM u;", "EXPLAIN PLAN FOR\nUPDATE t SET a = 1;", "CREATE TYPE ty AS OBJECT (a NUMBER)\nNOT FINAL;\n/",
+    "EXPLAIN PLAN\nSET STATEMENT_ID = 'x'\nFOR\nINSERT INTO t\nSELECT 1 FROM dual;",
+    "CREATE DATABASE LINK l\nCONNECT TO u IDENTIFIED BY p;",
+    "SELECT a FROM t\nWHERE a IN\n(\nSELECT 1 FROM dual)\nINTERSECT\nSELECT 2 FROM dual;", "DELETE t\nWHERE a = 1;", "DELETE\nFROM t;",
+    "SELECT x FROM t\nPIVOT (SUM(a) FOR b IN (1))\nORDER BY 1\nFETCH FIRST 5 ROWS\nWITH TIES;", "LOCK TABLE t IN\nSHARE MODE;",
+    "WITH FUNCTION f RETURN NUMBER IS\nBEGIN\n RETURN 1;\nEND;\nSELECT f FROM dual\n/", "COMMENT ON TABLE t IS\n'x';",
+    "CALL f(1)\nINTO :x;",
+    "CREATE TABLE t AS SELECT 1 a FROM dual\nUNION ALL\n(SELECT 2 FROM dual)\nUNION\nSELECT 3 FROM dual;",
+])
+def test_these_words_at_the_start_of_a_line_belong_to_their_statement(statement):
+    statements = [s for s in source_statements(statement + "\n" + NEXT)]
+    assert [s.line for s in statements] == [1, statement.count("\n") + 2] and not any(s.behind for s in statements)
+
+
+def test_a_block_after_a_type_specification_without_its_slash_is_listed():
+    assert "anonymous block follows" in refused("CREATE TYPE ty AS OBJECT (a NUMBER);\nBEGIN\n  NULL;\nEND;\n/\n" + NEXT)

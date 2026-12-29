@@ -70,13 +70,61 @@ _TOKEN = re.compile(
     r"|SYNONYM|USER|ROLE)\s+[\w\"]|ALTER\s+SESSION\s|(?:GRANT|REVOKE)\s+[\w\"]|COMMENT\s+ON\s|(?:INSERT|MERGE)\s+INTO\s"
     r"|DELETE\s+FROM\s|(?:COMMIT|ROLLBACK)\s*;"
     r"|(?P<bare>(?:BEGIN|DECLARE)\s|EXEC(?:UTE)?\s+[\w\"]|@)))"         # starts a statement, whatever SQL stands before it
+    r"|(?P<may>(?<=\n)[ \t]*(?=(?:SELECT|WITH|UPDATE|DELETE|INSERT|RENAME|CALL|LOCK|PURGE|ANALYZE|AUDIT|NOAUDIT|EXPLAIN"
+    r"|FLASHBACK|SAVEPOINT|COMMIT|ROLLBACK|TRUNCATE|ALTER|DROP|(?:DIS)?ASSOCIATE|SET|REM(?:ARK)?|PRO(?:MPT)?|SHO(?:W)?|SPO(?:OL)?"
+    r"|WHENEVER|EXIT|QUIT|COL(?:UMN)?|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|BRE(?:AK)?|COMP(?:UTE)?|PAU(?:SE)?|TIMI(?:NG)?"
+    r"|DESC(?:RIBE)?|DEF(?:INE)?|UNDEF(?:INE)?|ACC(?:EPT)?|HO(?:ST)?|VAR(?:IABLE)?|PRINT|DISC(?:ONNECT)?|STA(?:RT)?"
+    r"|CONN(?:ECT)?)(?![\w$#])|!(?!=)))"                               # may start a statement: _Sql.may_end_before says
     r"|(?P<end>;)", re.DOTALL | re.IGNORECASE)
+
+# What stands at the start of a line, outside every bracket, behind SQL that no semicolon ended. Each pattern leaves out
+# what the word means inside a statement: MERGE ... UPDATE SET, FOR UPDATE OF, ON DELETE CASCADE, ALTER TABLE ... RENAME
+# TO, STORE IN, START WITH, CONNECT BY, ON COMMIT DELETE ROWS, WITH CHECK OPTION, ANALYZE ... COMPUTE STATISTICS.
+_QUERY = re.compile(r"\s*(?:SELECT\s(?!\s*ON\s)|WITH\s+(?:(?:FUNCTION|PROCEDURE)\s|(?:\"[^\"]+\"|[\w$#]+)\s*(?:\([^()]*\)\s*)?AS\s*\())",
+                    re.IGNORECASE)
+_STARTS = re.compile(
+    r"\s*(?:UPDATE\s+(?!(?:SET|OF|ON|AS|WAIT|NOWAIT|SKIP)(?![\w$#]))[\w\"(]"
+    r"|DELETE\s+(?!(?:FROM|WHERE|ON|CASCADE|SET|ROWS|STATISTICS|SYSTEM)(?![\w$#]))[\w\"(]|INSERT\s+(?:ALL|FIRST)\s"
+    r"|RENAME\s+(?!(?:TO|GLOBAL_NAME)\s)(?:\"[^\"]+\"|[\w$#]+)\s+TO\s"
+    r"|CALL\s+(?!(?:IN|NOT)(?![\w$#]))[\w$#\".@]+\s*\(|LOCK\s+TABLE\s|PURGE\s+(?:TABLE|INDEX|TABLESPACE|RECYCLEBIN|DBA_RECYCLEBIN)(?![\w$#])"
+    r"|ANALYZE\s+(?:TABLE|INDEX|CLUSTER)\s|(?:NO)?AUDIT\s+\w|EXPLAIN\s+PLAN\s|FLASHBACK\s+(?:TABLE|DATABASE|PLUGGABLE)\s"
+    r"|SAVEPOINT\s+[\w\"]|(?:COMMIT|ROLLBACK)(?:\s+WORK|\s+TO\s+[\w\"]+)*[ \t\r]*(?:\n|\Z)|TRUNCATE\s+CLUSTER\s"
+    r"|(?:DIS)?ASSOCIATE\s+STATISTICS\s"
+    r"|(?:ALTER|DROP)\s+(?:MATERIALIZED|PUBLIC|DATABASE|PLUGGABLE|SYSTEM|TABLESPACE|DIRECTORY|CONTEXT|PROFILE|CLUSTER|LIBRARY"
+    r"|OPERATOR|INDEXTYPE|DIMENSION|JAVA)\s+[\w\"]"
+    r"|SET\s+(?:TRANSACTION|ROLE|CONSTRAINTS?)\s"
+    r"|SET\s+(?:APPI|ARRAY|AUTO|BLO|CMDS|COLSEP|CON(?:CAT)?\s|COPYC|DEF|ECHO|EDITF|EMB|ESC|EXITC|FEED|FLU|HEA|LIN|LOBOF|LONG"
+    r"|MARK|NEWP|NUM|PAGES|PAU|SERVEROUT|SQL|SUF|TAB\s|TERM|TI(?:ME)?\s|TIMI|TRIM|UND|VER|WRA|XQUERY)\w*[ \t]+[^\s=]"
+    r"|COL(?:UMN)?[ \t]+\S+[ \t]+(?:FOR(?:MAT)?|HEA(?:DING)?|JUS(?:TIFY)?|NEW_V\w*|OLD_V\w*|NOPRI(?:NT)?|PRI(?:NT)?|WRA\w*"
+    r"|WOR\w*|TRU\w*|ON|OFF|CLE(?:AR)?|ALIAS|LIKE|NUL(?:L)?)(?![\w$#])"
+    r"|COMP(?:UTE)?\s(?![^\n]*STATISTICS)|STA(?:RT)?(?!\s+WITH\s)[ \t]+\S|CONN(?:ECT)?(?!\s+(?:BY|TO)\s)[ \t]+\S|!)", re.IGNORECASE)
+#: SQL*Plus words that are no part of a CREATE TABLE, SEQUENCE or INDEX; in a query they can be an alias.
+_PLUS = re.compile(
+    r"\s*(?:REM(?:ARK)?|PRO(?:MPT)?|SHO(?:W)?|SPO(?:OL)?|WHENEVER|EXIT|QUIT|COL|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|BRE(?:AK)?"
+    r"|PAU(?:SE)?|TIMI(?:NG)?|DESC(?:RIBE)?|DEF(?:INE)?|UNDEF(?:INE)?|ACC(?:EPT)?|HO(?:ST)?|VAR(?:IABLE)?|PRINT|DISC(?:ONNECT)?)"
+    r"(?![\w$#])(?P<rest>[^\n]*)", re.IGNORECASE)
+_AFTER_ALIAS = re.compile(
+    r"\s*(?:\Z|[,;.)(=<>|+*/-]|(?:FROM|WHERE|ON|JOIN|INNER|LEFT|RIGHT|FULL|CROSS|NATURAL|OUTER|GROUP|ORDER|HAVING|CONNECT|START"
+    r"|UNION|MINUS|INTERSECT|EXCEPT|FETCH|OFFSET|SET|USING|WITH|NULLS|FOR|MODEL|WINDOW|AS|PIVOT|UNPIVOT|WHEN|VALUES|SELECT|IS|IN"
+    r"|NOT|AND|OR|LIKE|BETWEEN)(?![\w$#]))", re.IGNORECASE)
+#: The statement so far cannot end here: the word on the next line belongs to it.
+_GOES_ON = re.compile(
+    r"(?:[,(=<>|+*/.-]|(?<![\w$#])(?:AS|ON|BY|FROM|WHERE|AND|OR|NOT|SELECT|DISTINCT|UNIQUE|SET|INTO|FOR|IN|IS|LIKE|BETWEEN|JOIN"
+    r"|USING|WHEN|THEN|ELSE|HAVING|UNION|ALL|MINUS|INTERSECT|EXCEPT|TO|ADD|MODIFY|COLUMN|DROP|RENAME|TABLE|VIEW))\Z",
+    re.IGNORECASE)
+_WANTS_QUERY = re.compile(r"(?<![\w$#])(?:AS|UNION|ALL|MINUS|INTERSECT|EXCEPT|FOR|DISTINCT)\Z", re.IGNORECASE)
+_WITH_QUERY = re.compile(
+    r"\s*(?!(?:ROWID|OBJECT|SEQUENCE)(?![\w$#]))(?:(?:FUNCTION|PROCEDURE)\s|(?:\"[^\"]+\"|[\w$#]+)\s*(?:\(|AS(?![\w$#])))", re.IGNORECASE)
+_DEPTH = re.compile(r"[()]|(?<![\w$#\"])(?:SELECT|WITH|VALUES)(?![\w$#\"])", re.IGNORECASE)
+_DML = re.compile(r"\s*(?:(?P<insert>INSERT(?:\s+INTO)?)|UPDATE|DELETE|MERGE|SELECT|WITH|\()", re.IGNORECASE)
 
 _MODIFIERS = r"(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?"
 _PLSQL = re.compile(
     rf"\s*(?:CREATE\s+{_MODIFIERS}(?:PACKAGE|FUNCTION|PROCEDURE|TRIGGER|TYPE\s+BODY|TYPE|LIBRARY)(?![\w$#])"
     rf"|CREATE\s+{_MODIFIERS}(?:AND\s+(?:RESOLVE|COMPILE)\s+)?(?:NOFORCE\s+)?JAVA(?![\w$#])"
     r"|DECLARE(?![\w$#])|BEGIN(?![\w$#])|<<)", re.IGNORECASE)
+#: A type specification holds no PL/SQL outside its brackets.
+_TYPE = re.compile(rf"\s*CREATE\s+{_MODIFIERS}TYPE(?!\s+BODY\s)(?![\w$#])", re.IGNORECASE)
 #: WITH FUNCTION in a query holds PL/SQL, so the tools end the query at a slash too.
 _WITH_PLSQL = re.compile(r"(?<![\w$#])WITH\s+(?:FUNCTION|PROCEDURE)\s", re.IGNORECASE)
 _NEW_STATEMENT = re.compile(
@@ -90,9 +138,12 @@ _BLOCK_WORD = re.compile(
     r"\"[^\"]*\"|(?<![\w$#.])(?:(?P<skip>END\s+(?:IF|LOOP))|(?P<close>END(?:\s+CASE)?)|(?P<open>BEGIN|CASE)"
     r"|(?P<routine>FUNCTION|PROCEDURE)|(?P<compound>COMPOUND\s+TRIGGER))(?![\w$#])", re.IGNORECASE)
 _BODY = re.compile(r"(?<![\w$#])(?:IS|AS)(?![\w$#])", re.IGNORECASE)
-#: These may hold the words a statement starts with: ALTER USER u GRANT CONNECT, EXPLAIN PLAN FOR INSERT INTO, and
-#: privileges up to the TO or FROM that ends their list.
-_HOLDS_STATEMENTS = re.compile(r"(?:(?P<list>GRANT|REVOKE)|AUDIT|NOAUDIT|ALTER\s+USER|EXPLAIN)(?![\w$#])", re.IGNORECASE)
+#: These may hold the words a statement starts with: privileges up to the TO or FROM that ends their list, AUDIT
+#: SELECT, INSERT ON t, EXPLAIN PLAN FOR INSERT INTO, and ALTER USER u GRANT CONNECT.
+_HOLDS_STATEMENTS = re.compile(
+    r"(?:(?P<list>GRANT|REVOKE)|(?P<some>(?:NO)?AUDIT|EXPLAIN)|(?P<user>ALTER\s+USER))(?![\w$#])", re.IGNORECASE)
+_HELD = {"list": re.compile(""), "some": re.compile(r"(?:,|(?<![\w$#])(?:FOR|AUDIT|ANY))\Z", re.IGNORECASE)}
+_PROXY = re.compile(r"\s*(?:GRANT|REVOKE)\s+CONNECT\s", re.IGNORECASE)
 _LIST_ENDS = re.compile(r"\s(?:TO|FROM)\s", re.IGNORECASE)
 
 
@@ -208,7 +259,8 @@ class _Blocks:
 
     def __init__(self, head: str):
         self.depth = self.closed = 0
-        self.begin = self.ended = self.sections = False
+        self.begin = self.sections = False
+        self.ended = bool(_TYPE.match(head))              # a type specification is over at its first semicolon
         self.routines = 0 if re.match(rf"\s*CREATE\s+{_MODIFIERS}(?:FUNCTION|PROCEDURE)\b", head, re.IGNORECASE) else 1
         self.holds = bool(_HOLDS_ROUTINES.match(head))
 
@@ -243,18 +295,66 @@ class _Sql:
     def __init__(self, text: str, start: int, out: list[str]):
         self.out, self.read, self.depth, self.unit = out, 0, 0, None
         first = _HOLDS_STATEMENTS.match(text, start)
-        self.holds, self.privileges = bool(first), bool(first and first.group("list"))
+        self.holds = first.lastgroup if first else None
+        head = _DML.match(text, start)
+        explains = self.holds == "some"
+        self.query = bool(head) or explains                             # a query or DML: a name can be an alias
+        self.insert = head.group("insert") if head else "EXPLAIN" if explains else None     # an INSERT that has no query yet
+        self.tail = ""                                                  # its last characters
+        self.behind_with: str | None = None                             # what follows a WITH that has no SELECT yet
 
-    def ends_before(self, token: re.Match) -> bool:
+    def _take(self) -> None:
+        """Read what was added since the last call."""
         new, self.read = "".join(self.out[self.read:]), len(self.out)
-        self.depth += new.count("(") - new.count(")")
+        at = 0
+        for word in _DEPTH.finditer(new):
+            kind = word.group().upper()
+            if kind in "()":
+                self.depth += 1 if kind == "(" else -1
+            elif self.depth > 0:
+                continue
+            elif kind == "WITH":
+                self.behind_with, at = "", word.end()
+            elif kind == "SELECT":
+                self.query, self.insert, self.behind_with = True, None, None
+            elif self.insert and self.insert.upper().endswith("INTO"):       # INSERT ALL ... VALUES still has a query
+                self.insert = None
+        if self.behind_with is not None and len(self.behind_with) < 40:
+            self.behind_with += new[at:at + 200]
+        self.tail = (self.tail + new).rstrip()[-40:]
         if self.unit is None:
-            self.unit = bool(_PLSQL.match(new) or _WITH_PLSQL.search(new))
-        if self.privileges and _LIST_ENDS.search(new):
-            self.holds = False
-        if self.holds or token.group("create"):
-            return not self.holds
+            self.unit = bool(_PLSQL.match(new) and not _TYPE.match(new))
+        self.unit |= bool(_WITH_PLSQL.search(new))
+        if self.holds == "list" and _LIST_ENDS.search(new):
+            self.holds = None
+
+    def _holds(self, text: str, start: int) -> bool:
+        """Whether the statement so far takes the word at ``start`` as one of its own."""
+        if self.holds == "user":
+            return bool(_PROXY.match(text, start))
+        return bool(self.holds and _HELD[self.holds].search(self.tail))
+
+    def ends_before(self, token: re.Match, text: str) -> bool:
+        """Whether a CREATE or a ``next`` word starts a new statement."""
+        self._take()
+        if self._holds(text, token.start()):
+            return False
+        if token.group("create"):
+            return True
         return not (self.unit or token.group("bare") and self.depth > 0)
+
+    def may_end_before(self, text: str, start: int) -> bool:
+        """The same for a word that can also be a part of the statement so far."""
+        self._take()
+        if self.unit or self.depth > 0 or self._holds(text, start):
+            return False
+        if _QUERY.match(text, start):
+            return not (self.insert or _WANTS_QUERY.search(self.tail)
+                        or _WITH_QUERY.match(self.behind_with or ""))
+        if _GOES_ON.search(self.tail):
+            return False
+        plus = _PLUS.match(text, start)
+        return bool(_STARTS.match(text, start) or plus and not (self.query and _AFTER_ALIAS.match(plus.group("rest"))))
 
 
 def _one(text: str, start: int) -> tuple[int, str, bool, bool]:
@@ -271,11 +371,12 @@ def _one(text: str, start: int) -> tuple[int, str, bool, bool]:
         if token.group("slash") and token.start() > start:
             return token.start(), "".join(out), unclosed, False
         if token.group("create"):
-            if token.start() > start and (plsql or sql.ends_before(token)):
+            if token.start() > start and (plsql or sql.ends_before(token, text)):
                 return token.start(), "".join(out), unclosed, False
             out.append(written)
-        elif token.group("next"):
-            if token.start() > start and not plsql and sql.ends_before(token):
+        elif token.group("next") or token.group("may") is not None:
+            if token.start() > start and not plsql and (
+                    sql.ends_before(token, text) if token.group("next") else sql.may_end_before(text, token.start())):
                 return token.start(), "".join(out), unclosed, True
             end = token.start() + len(written) - len(written.lstrip())     # no more than its indentation
             end = _WORD.match(text, end).end()     # an @ is one character
@@ -317,7 +418,7 @@ def _one(text: str, start: int) -> tuple[int, str, bool, bool]:
     return size, "".join(out), unclosed, False
 
 
-_WORD = re.compile(r"\w+|@")
+_WORD = re.compile(r"\w+|@|!")
 _SLASH_LINE = re.compile(r"\s*/[ \t\r]*(?:\n|\Z)")
 _GAP_ONLY = re.compile(r"(?:\s+|--[^\n]*|/\*.*?\*/)*", re.DOTALL)
 
