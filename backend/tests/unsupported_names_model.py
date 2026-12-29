@@ -43,6 +43,28 @@ DECOYS = ("DECLARE {n} NUMBER; BEGIN {n} := 1; END;", "FOR {n} IN 1..2 LOOP v :=
           "SELECT {n}.id INTO v FROM t0 {n};", "<<{n}>> LOOP EXIT {n}; END LOOP {n};",
           "DECLARE CURSOR a({n} NUMBER) IS SELECT {n} c FROM dual; BEGIN OPEN a({n} => 1); END;",
           "FOR r IN (SELECT id AS {n} FROM t0 ORDER BY {n}) LOOP v := 1; END LOOP;")
+#: A use from outside ({e}) around, before or after a statement ({q}) that has the same name as its own: Oracle ends
+#: an alias with its SQL statement and a declaration with its block.
+AROUND = (
+    "IF {e} = 1 THEN {q} END IF;", "IF v = 1 THEN {q} ELSIF {e} = 1 THEN {q} END IF;", "CASE {e} WHEN 1 THEN {q} ELSE NULL; END CASE;",
+    "CASE WHEN {e} = 1 THEN {q} END CASE;", "FOR i IN 1..{e} LOOP {q} END LOOP;", "WHILE {e} = 1 LOOP {q} END LOOP;", "{q} v := {e};",
+    "v := {e}; {q}", "LOOP {q} EXIT WHEN {e} = 1; END LOOP;", "BEGIN {q} EXCEPTION WHEN OTHERS THEN v := {e}; END;",
+    "v := CASE WHEN {e} = 1 THEN 1 END; {q}", "FOR r IN (SELECT id FROM t0 {n}) LOOP v := {e}; END LOOP;",
+    "FOR r IN (SELECT id {n} FROM t0) LOOP v := {e}; END LOOP;", "FORALL i IN 1..{e} UPDATE t0 {n} SET {n}.id = 1;",
+    "IF v = 1 THEN SELECT id INTO v FROM t0 {n}; ELSE v := {e}; END IF;",
+    "FOR i IN 1..2 LOOP SELECT id INTO v FROM t0 {n}; v := {e}; END LOOP;")
+OWN_USE = ("{n}.c", "{n}(1)", "{n}.f(1)")
+#: The same inside one SQL statement: {n}.c stands where Oracle does not see the alias.
+OUT_OF_SIGHT = (
+    "INSERT INTO t0 (SELECT 1, {n} FROM dual);", "INSERT INTO t0 (id) (SELECT {n}.c FROM dual);", "INSERT INTO t0 {n} (id) VALUES ({n}.c);",
+    "INSERT INTO t0 {n} SELECT {n}.c FROM dual;", "INSERT INTO t0 (SELECT {n} FROM dual);",
+    "SELECT {n}.c INTO v FROM (SELECT id FROM t0 {n}) x;", "SELECT 1 INTO v FROM t0 a WHERE id IN (SELECT 1 FROM t0 {n}) AND {n}.c = 1;",
+    "SELECT id INTO v FROM t0 {n} UNION SELECT {n}.c FROM dual;", "SELECT {n}.c INTO v FROM dual UNION ALL SELECT id FROM t0 {n};",
+    "WITH w AS (SELECT {n}.c FROM dual) SELECT 1 INTO v FROM t0 {n}, w;", "SELECT 1 INTO v FROM t0 {n}, (SELECT {n}.c d FROM dual) x;",
+    "MERGE INTO t0 {n} USING (SELECT {n}.c d FROM dual) x ON (1 = 1) WHEN MATCHED THEN UPDATE SET x = 1;",
+    "SELECT * INTO r FROM t0 PIVOT (MAX(x) FOR {n} IN (1, 2));", "SELECT 1 INTO v FROM t0 a JOIN t0 b ON {n}.c = 1 JOIN t0 {n} ON 1 = 1;",
+    "SELECT (SELECT 1 FROM t0 {n}) INTO v FROM t0 WHERE {n}.c = 1;", "DELETE FROM t0 WHERE id = (SELECT 1 FROM t0 {n}) OR {n}.c = 1;",
+    "SELECT 1 INTO v FROM t0 a JOIN t0 b ON (a.id = {n}.c), t0 {n};", "SELECT 1 {n} INTO v FROM t0 WHERE {n}(1) = 1;")
 #: Statements that are no object.
 LOOSE = ("ALTER TABLE t0 MODIFY (id DEFAULT {n}(1));", "ALTER TABLE t0 RENAME TO {n};",
     "PROMPT keys\nALTER TABLE t0 ADD FOREIGN KEY (id) REFERENCES {n};",
@@ -156,6 +178,12 @@ def _use(rng, item: Item) -> tuple[str, str]:
         own = f"g{rng.randrange(10**6)}"
         if rng.random() < 0.35:
             return rng.choice(DECLARED).format(n=name, v=own), ""
+        roll = rng.random()
+        if roll < 0.4:
+            inner = rng.choice(DECOYS).format(n=name)
+            return "", rng.choice(AROUND).format(n=name, q=inner, e=rng.choice(OWN_USE).format(n=name))
+        if roll < 0.55:
+            return "", rng.choice(OUT_OF_SIGHT).format(n=name)
         decoy = rng.choice(DECOYS).format(n=name) + " " if rng.random() < 0.4 else ""
         return "", decoy + rng.choice(STATED).format(n=name)
     if item.kind in ("table", "view"):

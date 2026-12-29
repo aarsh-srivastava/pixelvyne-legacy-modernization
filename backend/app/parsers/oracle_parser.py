@@ -1835,7 +1835,7 @@ def _stop_unsupported_names(objects: list[IRObject], units: list[unsupported_nam
     if not used and not written:
         return
     names = {name for name in written if unsupported_names.stand_in(name) in used}
-    names |= unsupported_names.used_names(units, loose, create=CREATE_PATTERN)
+    names |= unsupported_names.used_names(units, loose, create=CREATE_PATTERN, schema=DEFAULT_SCHEMA)
     if not names and not used:
         return
     if not {unsupported_names.stand_in(name) for name in names} >= used:

@@ -169,7 +169,8 @@ or reaches it, ends `needs_human` with a reason that names the place and the nam
 "Reaches" includes views, routines, `%TYPE`, synonyms, triggers fired by a change (also through a view or an
 `ON DELETE` action), a change to the parent of a stopped table, and SQL given as text. A name in the code of a package
 itself stops every member. Every such name counts as an outside object, in any position, unless the code proves that it
-is its own (`parsers/quoted_uses.py`): a column alias, a label, a parameter, a variable declared there. A table, view
+is its own (`parsers/quoted_uses.py`): an alias inside the SQL statement that has it, a label, a parameter, a variable
+declared there, or a column that an uploaded table named by the same statement declares. A table, view
 or sequence declared with such a name is shown under a stand-in id (`unsupported_name_...`). The whole upload is still
 refused when a statement that is no object has the name (an `ALTER TABLE`, an index, a grant, a materialized view), or
 when the text does not say for certain who reaches it: a statement the parser does not read uses a stopped object, a

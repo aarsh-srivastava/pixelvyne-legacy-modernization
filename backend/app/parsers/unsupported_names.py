@@ -26,7 +26,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from app.contracts import MigrationInputError, normalize_identifier
-from app.parsers.quoted_uses import is_supported, outside_names, quoted_unsupported
+from app.parsers.quoted_uses import is_supported, outside_names, quoted_unsupported, table_columns
 
 _PREFIX = "unsupported_name_"
 _STAND_IN = re.compile(r"\bunsupported_name_[0-9a-f]{12}\b", re.I)
@@ -220,11 +220,37 @@ def _without_sqlplus(text: str) -> str:
     return text
 
 
-def used_names(units: Iterable[Unit], loose: Iterable[tuple[str, str]], *, create: re.Pattern) -> set[str]:
+_NEW_COLUMNS = re.compile(rf"\bALTER\s+TABLE\s*{_QUALIFIED}[^;]*?\b(?:DROP|RENAME|UNUSED)\b|\bRENAME\s*{_QUALIFIED}\s*TO\b", re.I)
+
+
+def _uploaded_columns(units: list[Unit], texts: Iterable[str], create: re.Pattern) -> dict[str, dict[str, set[str]]]:
+    """{schema: {table: its columns}}, names as Oracle stores them. Left out: a table that an ALTER TABLE or a RENAME
+    of the upload can take a column or its name from."""
+    changed = {_parts(name)[-1] for text in texts for match in _NEW_COLUMNS.finditer(text)
+               for name in match.groups() if name}
+    found: dict[str, dict[str, set[str]]] = {}
+    for unit in units:
+        if unit.kind == "table" and unit.declared not in changed and quoted_unsupported(unit.source):
+            code = _masked(unit.source, unit.object_id)
+            columns = table_columns(code[create.search(unit.source).end():])
+            found.setdefault(_schema(unit), {})[unit.declared] = columns
+    return found
+
+
+def _schema(unit: Unit) -> str:
+    return unit.object_id.split(":", 1)[1].split(".", 1)[0]
+
+
+def used_names(units: Iterable[Unit], loose: Iterable[tuple[str, str]], *, create: re.Pattern, schema: str) -> set[str]:
     """Every name no object id can hold that an object takes from outside its own code (quoted_uses.py). Raises
-    UnclearNameUse when a statement that is no object has one: nothing says for certain whom that concerns."""
+    UnclearNameUse when a statement that is no object has one: nothing says for certain whom that concerns.
+    ``schema``: the one such a statement runs in."""
     found: set[str] = set()
-    loose = list(loose)
+    units, loose = list(units), list(loose)
+    texts = [text for unit in units for text in unit.parts] + [text for _, text in loose]
+    if not any(quoted_unsupported(text) for text in texts):
+        return found
+    columns = _uploaded_columns(units, texts, create)
     for unit in units:
         if not quoted_unsupported("\n".join(unit.parts)):
             continue
@@ -234,10 +260,11 @@ def used_names(units: Iterable[Unit], loose: Iterable[tuple[str, str]], *, creat
             code = _blank(code, head.start(), head.end())
         loose += [(f"the text before {unit.object_id}", part[:head.start()]) for part in unit.parts
                   if (head := create.search(part))]
-        found |= outside_names(code[heads[0].start():] if unit.kind != "package" else code, unit.kind)
+        found |= outside_names(code[heads[0].start():] if unit.kind != "package" else code, unit.kind,
+                               columns.get(_schema(unit)))
     for where, text in loose:
         text = _without_sqlplus(text)
-        if quoted_unsupported(text) and outside_names(_masked(text, where), ""):
+        if quoted_unsupported(text) and outside_names(_masked(text, where), "", columns.get(schema)):
             raise UnclearNameUse(f"{where}: a statement that defines no object PixelVyne reads uses a name it cannot "
                                  "handle (letters, digits, _, $ and # only), so nothing says for certain which objects "
                                  "that name concerns")

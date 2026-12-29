@@ -16,7 +16,7 @@ from app.orchestration.pipeline import PipelineEngine, analyse
 from app.orchestration.stages import ObjectStages
 from tests.contract_fakes import FakeSchemaMigrator
 from tests.test_pipeline_engine import ENV, SAMPLE, FakeStages, one_test
-from tests.unsupported_names_model import upload
+from tests.unsupported_names_model import AROUND, DECOYS, OUT_OF_SIGHT, OWN_USE, STATED, upload
 
 BASE = """CREATE TABLE emp (emp_id NUMBER(6) PRIMARY KEY, ename VARCHAR2(40));
 CREATE TABLE dept (dept_id NUMBER(6) PRIMARY KEY);
@@ -238,7 +238,7 @@ def test_a_run_ends_these_objects_as_needs_human_and_passes_the_rest():
     'RENAME emp TO "My Table";', 'ALTER TABLE emp MODIFY (ename DEFAULT "My Func"(1));', 'CREATE SYNONYM s FOR "My Table";',
     'CREATE INDEX i ON emp ("My Func"(ename));', 'CREATE MATERIALIZED VIEW mv AS SELECT "My Func"(1) x FROM emp;',
     'GRANT SELECT ON "My Table" TO x;', 'INSERT INTO "My Table" VALUES (1);', 'DROP TABLE "My Table";',
-    'BEGIN\n  "My Proc";\nEND;\n/', 'GRANT SELECT ON emp TO "My User"\n',
+    'BEGIN\n  "My Proc";\nEND;\n/', 'GRANT "My Role" TO x;',
 ])
 def test_a_name_in_a_statement_that_is_no_object_refuses_the_upload(text):
     with pytest.raises(MigrationInputError, match="defines no object|holds another"):
@@ -388,6 +388,60 @@ def test_headers_views_tables_triggers_packages_and_other_statements(kind, code,
     from app.parsers.quoted_uses import outside_names
 
     assert outside_names(code, kind) == set(filter(None, outside.split("|")))
+
+
+def test_an_alias_or_declaration_never_covers_a_use_outside_its_statement_or_block():
+    from app.parsers.quoted_uses import outside_names
+
+    name = '"My F"'
+    around = [form.format(n=name, q=own.format(n=name), e=use.format(n=name)) for form in AROUND for own in DECOYS for use in OWN_USE]
+    for statement in [*around, *(form.format(n=name) for form in (*OUT_OF_SIGHT, *STATED))]:
+        assert outside_names(f"IS v NUMBER;\nBEGIN\n  {statement}\nEND x;", "procedure") == {"My F"}, statement
+    for own in DECOYS:
+        assert outside_names(f"IS v NUMBER;\nBEGIN\n  {own.format(n=name)}\nEND x;", "procedure") == set(), own
+
+
+NAMES = 'CREATE TABLE people (id NUMBER, "Emp Name" VARCHAR2(40), "Dept No" NUMBER);\n'
+
+
+@pytest.mark.parametrize("code", [
+    'CREATE INDEX i ON people ("Emp Name", UPPER("Emp Name") DESC);\n', 'CREATE UNIQUE INDEX "My Ix" ON people (id);\n',
+    'ALTER TABLE people ADD CONSTRAINT "My Key" UNIQUE ("Emp Name", id);\n', 'ALTER TABLE people ADD PRIMARY KEY ("Dept No");\n',
+    'ALTER TABLE people MODIFY ("Emp Name" VARCHAR2(80));\n', 'ALTER TABLE people MODIFY "Emp Name" NOT NULL;\n',
+    'UPDATE people SET "Emp Name" = UPPER("Emp Name") WHERE "Dept No" = 1;\n', 'GRANT SELECT, UPDATE ON people TO "My User", y;\n',
+    'INSERT INTO people (id, "Emp Name") VALUES (1, \'x\');\n', 'COMMENT ON COLUMN people."Emp Name" IS \'x\';\n',
+    proc("a", 'SELECT "Emp Name" INTO v FROM people WHERE "Dept No" = 1;', 'v people."Emp Name"%TYPE;'),
+    'CREATE VIEW v AS SELECT id FROM people p WHERE EXISTS (SELECT 1 FROM dept WHERE dept_id = "Dept No") ORDER BY "Emp Name";\n',
+])
+def test_a_declared_column_of_the_table_the_statement_names_stops_nothing(code):
+    assert names(NAMES + code) == set()
+
+
+@pytest.mark.parametrize("code, reached", [
+    (proc("a", 'v := "Emp Name";', "v NUMBER;"), {"a"}),                                     # no SQL, so no column
+    (proc("a", 'SELECT "Emp Name"(1) INTO v FROM people;', "v NUMBER;"), {"a"}),
+    (proc("a", 'SELECT "Emp Name" INTO v FROM emp;', "v NUMBER;"), {"a"}),
+    (proc("a", 'SELECT "Emp Name" INTO v FROM hr.people;', "v NUMBER;"), {"a"}),
+    (proc("a", 'INSERT INTO people (id) VALUES ("Dept No");'), {"a"}),
+    (proc("a", 'SELECT CAST(id AS "Emp Name") INTO v FROM people;', "v NUMBER;"), {"a"}),
+    (proc("a", 'WITH people AS (SELECT 1 x FROM dual) SELECT "Emp Name" INTO v FROM people;', "v NUMBER;"), {"a"}),
+    (proc("a", 'IF "Dept No" = 1 THEN SELECT id INTO v FROM people; END IF;', "v NUMBER;"), {"a"}),
+    (proc("a", "NULL;", 'v people."Other Name"%TYPE;'), {"a"}),
+])
+def test_the_same_name_elsewhere_is_from_outside(code, reached):
+    assert names(NAMES + code) >= reached
+
+
+@pytest.mark.parametrize("code", [
+    'CREATE INDEX i ON people ("My Func"("Emp Name"));\n', 'ALTER TABLE people ADD ("New One" NUMBER);\n',
+    'ALTER TABLE people MODIFY ("Emp Name" "My Type");\n', 'ALTER TABLE people MODIFY (id DEFAULT "Dept No");\n',
+    'CREATE INDEX i ON emp ("Emp Name");\n', 'GRANT SELECT ON "My Table" TO "My User";\n',
+    'ALTER TABLE people RENAME COLUMN "Emp Name" TO nm;\nCREATE INDEX i ON people ("Emp Name");\n',
+    'UPDATE people SET id = "My Func"("Dept No");\n',
+])
+def test_a_statement_with_any_other_use_still_refuses_the_upload(code):
+    with pytest.raises(MigrationInputError, match="defines no object"):
+        analysed(NAMES + code)
 
 
 def test_random_uploads_never_pass_an_object_that_names_or_reaches_one():
