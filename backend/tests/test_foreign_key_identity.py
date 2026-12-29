@@ -211,3 +211,78 @@ def test_on_postgres_only_the_unclear_key_stops_its_table():
         assert result.outcome(HR_EMP).status is ObjectStatus.NEEDS_HUMAN
         blocked(result, "cnt_emp", "del_own", "del_up", "key_own", "key_up")
         passed(result, HR_DEPT, UP_DEPT, CNT_LONE)
+
+
+# ================================================================== review of df5130e (29 Dec)
+
+TWO_KEYS = "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, d NUMBER(4), e NUMBER(4), {}, {});\n"
+TO_DEPT = "FOREIGN KEY (e) REFERENCES hr.dept (id)"
+
+
+@pytest.mark.parametrize("written", ['"Hr".dept', '"HR"."Dept"', '"Hr"."Dept"', 'hr."Dept"'])
+@pytest.mark.parametrize("gap", ["", " ", "/*c*/"])
+@pytest.mark.parametrize("order", [1, -1])
+def test_a_key_to_the_folded_table_does_not_vouch_for_the_quoted_one(written, gap, order):
+    """Without a space the parser links nothing for "Hr".dept, and the other key's hr.dept was taken for it."""
+    ddl = DEPT + LONE + TWO_KEYS.format(*[f"FOREIGN KEY (d) REFERENCES{gap}{written} (id)", TO_DEPT][::order])
+    result = offline(ddl, CODE + routine("del", "DELETE FROM hr.dept WHERE id = 1;"))
+    outcome = result.outcome(EMP)
+    assert outcome.status is ObjectStatus.NEEDS_HUMAN and written in outcome.reason, outcome
+    assert written in details(result, EMP)
+    blocked(result, "del", "cnt_emp")
+    passed(result, HR_DEPT, CNT_LONE)
+
+
+def test_the_other_key_does_not_vouch_on_postgres_either():
+    ddl = DEPT + LONE + TWO_KEYS.format('FOREIGN KEY (d) REFERENCES"Hr".dept (id)', TO_DEPT)
+    result = on_postgres(ddl, PG_LONE + PG_DEPT + "CREATE TABLE public.emp (id numeric(4) PRIMARY KEY, d numeric(4), "
+                         "e numeric(4) REFERENCES hr_target.dept); ")
+    assert result.status is RunStatus.COMPLETED and result.outcome(EMP).status is ObjectStatus.NEEDS_HUMAN
+    passed(result, HR_DEPT, CNT_LONE)
+
+
+@pytest.mark.parametrize("written", ['"MY DEPT"', 'hr."MY DEPT"', '"my dept"', 'hr."my dept"', '"MY-DEPT"', '"HR X".mydept',
+                                     '"HR"."MYDEPT "', 'hr."MY.DEPT"',
+                                     '"LEGACY ".mydept'])
+@pytest.mark.parametrize("key", ["d NUMBER(4) REFERENCES{} (id)", "d NUMBER(4), FOREIGN KEY (d) REFERENCES{} (id)",
+                                 "d NUMBER(4), CONSTRAINT k FOREIGN KEY (d) REFERENCES{} (id)"])
+@pytest.mark.parametrize("gap", [" ", ""])
+def test_a_key_to_a_name_no_id_can_hold_is_not_a_key_to_a_similar_one(written, key, gap):
+    """ "MY DEPT" was read as MYDEPT, and "MY-DEPT" ended the whole analysis."""
+    gap = gap or ("" if written[0] == '"' else "/*c*/")
+    tables = "".join(f"CREATE TABLE {n} (id NUMBER(4) PRIMARY KEY);\n" for n in
+                     ("mydept", "my_dept", "hr.mydept", "hr.my_dept"))
+    ddl = tables + LONE + f"CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, {key.format(gap + written)});\n"
+    result = offline(ddl)
+    outcome = result.outcome(EMP)
+    assert outcome.status is ObjectStatus.NEEDS_HUMAN and written in outcome.reason, outcome
+    assert outcome.reason.count("references") == 1, outcome.reason
+    assert written in details(result, EMP)
+    blocked(result, "cnt_emp")
+    passed(result, CNT_LONE, "table:legacy.mydept", "table:legacy.my_dept", "table:hr.mydept", "table:hr.my_dept")
+    if not key.startswith("d NUMBER(4), FOREIGN"):     # the plan does not read an unnamed table-level key yet (FK-1)
+        assert written in planned(ddl).refused[EMP]
+
+
+def test_a_name_no_id_can_hold_beside_a_key_to_the_similar_one():
+    """Looking for the line of the key to hr.dept met "HR ".dept and ended the analysis."""
+    ddl = DEPT + LONE + TWO_KEYS.format('FOREIGN KEY (d) REFERENCES "HR ".dept (id)', TO_DEPT)
+    result = offline(ddl)
+    assert result.outcome(EMP).status is ObjectStatus.NEEDS_HUMAN and '"HR ".dept' in result.outcome(EMP).reason
+    passed(result, HR_DEPT, CNT_LONE)
+
+
+def test_a_similar_name_in_another_schemas_table_is_shown_as_written():
+    outcome = offline(LONE + hr_emp('REFERENCES "my dept" (id)')).outcome(HR_EMP)
+    assert outcome.status is ObjectStatus.NEEDS_HUMAN
+    assert 'hr."my dept"' in outcome.reason and 'legacy."my dept"' in outcome.reason, outcome.reason
+
+
+def test_a_table_of_an_unmapped_schema_says_which_tables_its_key_may_mean():
+    ddl = OWN + LONE + hr_emp().replace("hr.emp", "finance.emp")
+    for result in (offline(ddl, count("cnt_lone", "lone")),
+                   on_postgres(ddl, PG_LONE + "CREATE TABLE public.dept (id numeric(4) PRIMARY KEY, n numeric(4)); ",
+                               count("cnt_lone", "lone"))):
+        for text in (result.outcome("table:finance.emp").reason, details(result, "table:finance.emp")):
+            assert "schema map" in text and "finance.dept" in text and "legacy.dept" in text, text
+        passed(result, UP_DEPT, CNT_LONE)

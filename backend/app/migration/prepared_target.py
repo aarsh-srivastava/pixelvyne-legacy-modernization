@@ -215,8 +215,8 @@ class OracleForeignKey:
     ref_table: str
     ref_columns: tuple[str, ...]
     on_delete: str
-    #: the reference as written when a part of it is a quoted, case-sensitive name ("Hr".dept), which
-    #: ref_schema and ref_table fold; else None
+    #: the reference as written when a part of it is a quoted name that is not the plain, upper-case one
+    #: ("Hr".dept, "MY DEPT"), which ref_schema and ref_table fold; else None
     quoted: str | None = None
 
     def unclear(self, schema: str) -> str | None:
@@ -225,7 +225,8 @@ class OracleForeignKey:
         from app.schema.schema_map import upload_schema
 
         if self.quoted:
-            return f"references {self.quoted}, a quoted, case-sensitive name, which Oracle keeps apart from its folded form"
+            return (f"references {self.quoted}, a quoted, case-sensitive name or one with other signs, which Oracle keeps "
+                    "apart from its folded form")
         if self.ref_schema is None and schema != upload_schema():
             return (f"references {self.ref_table} without a schema, which may mean {schema}.{self.ref_table} or "
                     f"{upload_schema()}.{self.ref_table}")
@@ -270,8 +271,10 @@ def _foreign_key(columns: tuple[str, ...], reference: exp.Reference) -> OracleFo
 
 
 def _quoted_case(identifier) -> bool:
-    """Whether a parsed name is quoted and not all upper case: to Oracle not the name its folded form is."""
-    return bool(getattr(identifier, "quoted", False)) and identifier.name != identifier.name.upper()
+    """Whether a parsed name is quoted and not the plain, upper-case one ("Dept", "MY DEPT"): to Oracle not
+    the name its folded form is."""
+    return bool(getattr(identifier, "quoted", False)) and (
+        identifier.name != identifier.name.upper() or not IDENTIFIER_PATTERN.match(identifier.name.lower()))
 
 
 def _key(schema: str, name: str) -> str:

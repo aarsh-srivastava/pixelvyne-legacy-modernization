@@ -209,7 +209,7 @@ def build_readiness(
     unmapped_refs = {o.object_id: refs for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
     # And a table with a foreign key that does not tell which table it means: every one it may be is named.
-    unclear = unclear_keys(o for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped)
+    unclear = unclear_keys(o for o in objects if o.type is ObjectType.TABLE)
     said = {table: {ref for refs in reasons.values() for ref in refs} for table, reasons in unclear.items()}
     for table, refs in said.items():
         if refs:

@@ -109,7 +109,8 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   `legacy.dept`. Which one Oracle takes has not been verified on Oracle, so `hr.emp` needs a person, the
   finding names both tables, and what deletes from either or changes its key is blocked; both tables, and
   anything else that uses them, go on. Write `REFERENCES hr.dept` to settle it. A key to a quoted, case-sensitive name
-  (`"Hr".dept`, `hr."Dept"`) is not a key to `hr.dept`. `"Hr"."DEPT"` is not a table of the schema `HR`, so it
+  (`"Hr".dept`, `hr."Dept"`) is not a key to `hr.dept`, also when the table has another key that is; and one to a
+  quoted name with a space or another sign (`"MY DEPT"`, `"MY-DEPT"`) is not a key to `mydept`. Both need a person. `"Hr"."DEPT"` is not a table of the schema `HR`, so it
   is never looked for where the map puts `hr`. In the target, a key is compared by the PostgreSQL schema and
   table it leads to: one into a schema that is merely called `hr`, while the map puts `hr` in `hr_target`, is a
   difference, and so is one to `hr_target."Dept"`.
