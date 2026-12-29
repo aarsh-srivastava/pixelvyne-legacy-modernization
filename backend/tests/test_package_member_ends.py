@@ -67,7 +67,7 @@ def test_every_routine_has_its_own_line_and_the_sibling_depends_on_it():
 
 @pytest.mark.parametrize("routine, why", [
     ("FUNCTION one RETURN NUMBER IS BEGIN RETURN 1; END other;", "something other than its name"),
-    ("FUNCTION one RETURN NUMBER IS BEGIN IF 1 = 1 THEN RETURN 1; END;", "no matching END|something other"),
+    ("FUNCTION one RETURN NUMBER IS BEGIN IF 1 = 1 THEN RETURN 1; END;", "no matching END|another kind of END"),
     ("FUNCTION one RETURN NUMBER IS v NUMBER;", "no BEGIN"),
 ])
 def test_a_routine_whose_end_cannot_be_found_refuses_the_upload_and_says_where(routine, why):
@@ -75,11 +75,57 @@ def test_a_routine_whose_end_cannot_be_found_refuses_the_upload_and_says_where(r
         parse_sources_detailed({"q.sql": HEAD + routine + "\nEND q;\n/\n"})
 
 
+PAIR = "FUNCTION two RETURN NUMBER IS BEGIN RETURN 2; END;"
+
+
+@pytest.mark.parametrize("routine", [                        # found by the review of the first version
+    "FUNCTION one RETURN NUMBER IS language VARCHAR2(3); external NUMBER; BEGIN RETURN 1; END one;",
+    "FUNCTION one RETURN NUMBER IS x NUMBER := 0; a BOOLEAN; BEGIN BEGIN WHILE x < CASE WHEN a THEN 1 ELSE 2 END LOOP"
+    " x := x + 1; END LOOP; END; x := 9; RETURN x; END one;",
+    "FUNCTION one RETURN NUMBER IS BEGIN p(loop => 1); loop(2); loop; RETURN r.loop + r.end; END;",
+    "FUNCTION one RETURN NUMBER IS BEGIN <<one>> BEGIN NULL; END one; RETURN 1; END;",
+    "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN IF 1 = 1 THEN NULL; END IF; $ELSE NULL; $END RETURN 1; END;",
+    "FUNCTION one(p SYS_REFCURSOR) RETURN t PIPELINED USING impl_t;",
+    "FUNCTION one RETURN NUMBER AS MLE MODULE m SIGNATURE 'f()';",
+    "FUNCTION one RETURN NUMBER IS EXTERNAL NAME \"f\" LIBRARY lib LANGUAGE C;",
+])
+def test_unusual_forms_neither_swallow_nor_hide_the_next_routine(routine):
+    assert members(routine + "\n" + PAIR) == {"one": routine, "two": PAIR}
+    assert members(routine + "\n" + PAIR, "\nEND;") == {"one": routine, "two": PAIR}
+
+
+def test_routines_after_or_inside_conditional_compilation_are_found():
+    assert set(members("$IF $$d $THEN g NUMBER; $END\n" + PAIR)) == {"two"}
+    assert set(members("$IF $$d $THEN\nPROCEDURE one IS BEGIN NULL; END;\n$END\n" + PAIR)) == {"one", "two"}
+
+
+def test_a_string_in_the_specification_is_not_the_package_body():
+    source = ("CREATE PACKAGE q AS c CONSTANT VARCHAR2(40) := 'CREATE PACKAGE BODY q AS'; END q;\n" + HEAD + PAIR + "\nEND q;")
+    assert [m["name"] for m in extract_package_members(source)] == ["two"]
+
+
+@pytest.mark.parametrize("body", [
+    "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN IF 1 = 1 THEN $ELSE IF 2 = 2 THEN $END NULL; END IF; RETURN 1; END;\n"
+    + PAIR,
+    "CURSOR c IS WITH FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; SELECT f FROM dual;\n" + PAIR,
+    PAIR + "\nEND q;\nFUNCTION one RETURN NUMBER IS BEGIN RETURN 1; END;",
+    "FUNCTION one RETURN NUMBER IS BEGIN IF 1 = 1 THEN NULL; END LOOP; RETURN 1; END;\n" + PAIR,
+])
+def test_a_body_that_cannot_be_read_to_its_end_is_refused(body):
+    with pytest.raises(MigrationInputError, match=r"^q\.sql line \d+: PixelVyne cannot tell"):
+        parse_sources_detailed({"q.sql": HEAD + body + "\nEND q;\n/\n"})
+
+
 def test_reading_many_and_deeply_nested_routines_stays_linear():
     many = "\n".join(f"PROCEDURE p{i} IS BEGIN IF 1 = 1 THEN NULL; END IF; END;" for i in range(8000))
     started = time.perf_counter()
     assert len(members(many)) == 8000
     assert time.perf_counter() - started < 15
+    started = time.perf_counter()
+    for junk in ("$IF x " * 100_000, "BEGIN " * 100_000, "PROCEDURE p IS x NUMBER; " * 40_000, "CASE END " * 100_000):
+        with pytest.raises(ValueError):
+            members(junk)
+    assert time.perf_counter() - started < 30
     deep = "".join(f"PROCEDURE p{i} IS " for i in range(3000))
     with pytest.raises(ValueError, match="nested more than"):
         members(deep)
