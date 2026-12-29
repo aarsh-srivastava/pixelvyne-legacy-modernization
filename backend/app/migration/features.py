@@ -457,7 +457,7 @@ CONNECT_BY_PATH_HINT = (
 CONNECT_BY_PATH_DETAIL = ("hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a "
                           "value contains the separator")
 
-_CREATE_TRIGGER = re.compile(r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\b", re.I)
+_CREATE_TRIGGER = re.compile(r"(?:(?!\bCREATE\b)[\s\S])*+\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\b", re.I)
 _SELECT_INTO = re.compile(r"\bSELECT\b(?:(?!\bFROM\b).)*?\bINTO\b", re.I | re.S)
 _ROWNUM = re.compile(r"\bROWNUM\b", re.I)
 _TOP_N = re.compile(

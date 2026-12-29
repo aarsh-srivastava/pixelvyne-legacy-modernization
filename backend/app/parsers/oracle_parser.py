@@ -1500,11 +1500,12 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
     synonyms = _declared_synonyms(sources, {DEFAULT_SCHEMA, *declared_schemas})
     reference_notes = resolve_object_dependencies(objects, declared_names, declared_schemas, synonyms)
 
-    states = trigger_states(sources)                          # ENABLE / DISABLE statements (OC-35)
+    # ENABLE / DISABLE statements (OC-35)
+    states = trigger_states(sources, [o.object_id for o in objects if o.type is ObjectType.TRIGGER])
     for obj in objects:
         if obj.type is ObjectType.TRIGGER:
             obj.source_code = with_state(obj.source_code, f'"{declared_names[obj.object_id]}"',
-                                         states.get(obj.object_id, True))
+                                         states[obj.object_id])
 
     return ParseResult(
         objects=sorted(objects, key=lambda obj: (obj.type.value, obj.object_id)),

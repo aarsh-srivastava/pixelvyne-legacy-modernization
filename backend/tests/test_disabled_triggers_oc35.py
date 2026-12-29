@@ -70,7 +70,10 @@ ALL_ON = "ALTER TABLE emp ENABLE ALL TRIGGERS;\n"
     ([trigger() + 'alter trigger "LEGACY" . "EMP_TRG" disable;'], True),
     ([trigger("legacy.emp_trg", "legacy.emp") + OFF], True),
     ([trigger('"EMP_TRG"') + OFF], True),
-    ([trigger() + "ALTER TRIGGER hr.emp_trg DISABLE;"], False),
+    ([trigger() + "ALTER TRIGGER hr.emp_trg DISABLE;"], True),       # maybe HR's own: a person looks
+    ([trigger() + "ALTER TABLE hr.emp DISABLE ALL TRIGGERS;"], True),
+    ([trigger("legacy.emp_trg", "legacy.emp") + "ALTER TRIGGER hr.emp_trg DISABLE;"], False),
+    ([trigger() + OFF + "ALTER TRIGGER hr.emp_trg ENABLE;"], True),
     ([trigger() + "ALTER TRIGGER other_trg DISABLE;"], False),
     ([trigger() + 'ALTER TABLE LEGACY."EMP" DISABLE ALL TRIGGERS;'], True),
     ([trigger() + "ALTER TABLE dept DISABLE ALL TRIGGERS;"], False),
@@ -87,6 +90,110 @@ ALL_ON = "ALTER TABLE emp ENABLE ALL TRIGGERS;\n"
 ])
 def test_the_last_state_decides(files, off):
     assert stopped(*files) == ({"emp_trg"} if off else set())
+
+
+@pytest.mark.parametrize("script, off", [
+    (OFF + "REM ALTER TRIGGER emp_trg ENABLE;\n", True),
+    (OFF + "  remark ALTER TRIGGER emp_trg ENABLE;\n", True),
+    (OFF + "PROMPT ALTER TRIGGER emp_trg ENABLE;\n", True),
+    (OFF + "pro\nPROMPT enabling\nALTER TABLE dept ENABLE ALL TRIGGERS;\n", True),
+    ("REM ALTER TRIGGER emp_trg DISABLE;\n", False),
+    ("PROMPT ALTER TABLE emp DISABLE ALL TRIGGERS;\n", False),
+    ("REM it's a note\n" + OFF + "PROMPT don't\n", True),
+    ("PROMPT /* not a comment\n" + OFF, True),
+    (OFF + "PROMPT -----\n" + ON, True),                   # a trailing hyphen: the next line is text too
+    (OFF + "PROMPT done\n" + ON, False),
+    ("REM ALTER TRIGGER emp_trg DISABLE;\n" + OFF + "SET DEFINE OFF\n" + ON, False),
+    (OFF + "EXIT\n" + ON, True),
+    (OFF + "CONNECT hr\n" + ON, True),
+    (OFF + "ALTER SESSION SET CURRENT_SCHEMA = hr;\n" + ON, True),
+    ("ALTER TRIGGER &trg DISABLE;\n", True),
+    ("ALTER TABLE &1 DISABLE ALL TRIGGERS;\n", True),
+    ("ALTER TABLE &1 DISABLE CONSTRAINT emp_fk;\n", False),
+    ("ALTER TABLE emp RENAME TO staff;\nALTER TABLE staff DISABLE ALL TRIGGERS;\n", True),
+    ("RENAME emp TO staff;\nALTER TABLE staff DISABLE ALL TRIGGERS;\n", True),
+])
+def test_script_lines(script, off):
+    assert stopped(trigger() + script) == ({"emp_trg"} if off else set())
+
+
+def block(body: str, declared: str = "") -> str:
+    return f"{declared}BEGIN\n{body}\nEND;\n/\n"
+
+
+RUN = "EXECUTE IMMEDIATE "
+LOAD = "INSERT INTO emp (emp_id) VALUES (1);\n"
+
+
+@pytest.mark.parametrize("script, off", [
+    # text in pieces
+    (block(f"a := 'DISABLE';\n{RUN}'ALTER TRIGGER emp_trg ' || a;", "DECLARE a VARCHAR2(9);\n"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg ' || a;", "DECLARE a VARCHAR2(9) := 'DISABLE';\n"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg ' || a;", "DECLARE a CONSTANT VARCHAR2(9) := 'COMPILE';\n"), False),
+    (block(f"{RUN}'ALTER TABLE emp DISABLE ' || 'ALL TRIGGERS';"), True),
+    (block(f"{RUN}'ALTER TABLE dept DISABLE ' || 'ALL TRIGGERS';"), False),
+    (block(f"{RUN}'ALTER TRI' || 'GGER emp_trg DIS' || 'ABLE';"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg ' || CASE WHEN x = 1 THEN 'ENABLE' ELSE 'DISABLE' END;"), True),
+    (block(f"FOR r IN (SELECT trigger_name n FROM user_triggers) LOOP\n{RUN}'ALTER TRIGGER ' || r.n || ' DISABLE';\n"
+           "END LOOP;"), True),
+    (block(f"FOR r IN (SELECT trigger_name n FROM user_triggers) LOOP\ns := 'ALTER TRIGGER ' || r.n || ' ' || m;\n"
+           f"{RUN}s;\nEND LOOP;", "DECLARE s VARCHAR2(99); m VARCHAR2(9) := 'DISABLE';\n"), True),
+    (block(f"FOR r IN (SELECT table_name n FROM user_tables) LOOP\n{RUN}'ALTER TABLE \"' || r.n || '\" DISABLE ALL "
+           "TRIGGERS';\nEND LOOP;"), True),
+    (block(f"{RUN}v_sql;", "DECLARE v_sql VARCHAR2(99);\n"), True),
+    (block(f"SELECT txt INTO a FROM cfg;\n{RUN}'ALTER TRIGGER emp_trg ' || a;",
+           "DECLARE a VARCHAR2(9) := 'COMPILE';\n"), True),
+    (block(f"set_it(a);\n{RUN}'ALTER TRIGGER emp_trg ' || a;", "DECLARE a VARCHAR2(9) := 'COMPILE';\n"), True),
+    (block(f"{RUN}REPLACE('ALTER TRIGGER emp_trg XABLE', 'X', 'DIS');"), True),
+    (block(f"{RUN}q'[ALTER TRIGGER emp_trg DISABLE]';"), True),
+    (block("DBMS_UTILITY.EXEC_DDL_STATEMENT('ALTER TRIGGER emp_trg ' || 'DISABLE');"), True),
+    (block("DBMS_SQL.PARSE(c, 'ALTER TRIGGER emp_trg ' || 'DISABLE', DBMS_SQL.NATIVE);"), True),
+    ("EXEC DBMS_UTILITY.EXEC_DDL_STATEMENT('ALTER TRIGGER emp_trg DISABLE');\n", True),
+    (block(f"{RUN}'BEGIN EXECUTE IMMEDIATE ''ALTER TRIGGER emp_trg DISABLE''; END;';"), True),
+    (block("run_ddl('ALTER TRIGGER emp_trg DISABLE');"), True),
+    ("SELECT 'ALTER TRIGGER ' || trigger_name || ' DISABLE;' FROM user_triggers;\n", True),
+    ("INSERT INTO ddl_queue VALUES ('ALTER TRIGGER emp_trg DISABLE');\n", True),
+    ("CALL DBMS_UTILITY.EXEC_DDL_STATEMENT('ALTER TRIGGER emp_trg DISABLE');\n", True),
+    (block(f"run('ALTER TRIGGER emp_trg DISABLE');\n{LOAD}", f"DECLARE\nPROCEDURE run(s VARCHAR2) IS BEGIN {RUN}s; END;\n"),
+     True),
+    (block("NULL;", f"DECLARE\nPROCEDURE on_again IS BEGIN {RUN}'ALTER TRIGGER emp_trg ENABLE'; END;\n"), False),
+    (OFF + block("NULL;", f"DECLARE\nPROCEDURE on_again IS BEGIN {RUN}'ALTER TRIGGER emp_trg ENABLE'; END;\n"), True),
+    # text that is about something else
+    (block(f"{RUN}'DROP TABLE ' || t;"), False),
+    (block(f"{RUN}'ALTER TABLE ' || t || ' DISABLE CONSTRAINT ' || c;"), False),
+    (block(f"{RUN}'ALTER TABLE ' || t || ' ADD (x NUMBER)';"), False),
+    (block(f"{RUN}'ALTER TRIGGER ' || t || ' ENABLE';"), False),
+    (block(f"{RUN}'ALTER INDEX ' || t || ' REBUILD';"), False),
+    # off, load, on
+    (block(f"{RUN}'ALTER TRIGGER emp_trg DISABLE';\n{LOAD}{RUN}'ALTER TRIGGER emp_trg ENABLE';"), False),
+    (block(f"{RUN}'ALTER TABLE emp DISABLE ALL TRIGGERS';\nFOR i IN 1..3 LOOP\n{LOAD}END LOOP;\n"
+           f"{RUN}'ALTER TABLE emp ENABLE ALL TRIGGERS';"), False),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg ENABLE';\n{LOAD}{RUN}'ALTER TRIGGER emp_trg DISABLE';"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg DISABLE';\nIF x = 1 THEN\n{RUN}'ALTER TRIGGER emp_trg ENABLE';\nEND IF;"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg DISABLE';\n{LOAD}{RUN}'ALTER TRIGGER emp_trg ENABLE';\n"
+           "EXCEPTION WHEN OTHERS THEN NULL;"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg DISABLE';\nIF x = 1 THEN RETURN; END IF;\n"
+           f"{RUN}'ALTER TRIGGER emp_trg ENABLE';"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg DISABLE';\n{RUN}'ALTER TRIGGER ' || t || ' ENABLE';"), True),
+    (block(f"{RUN}'ALTER TRIGGER emp_trg DISABLE';") + ON, False),
+])
+def test_statements_run_as_text(script, off):
+    assert stopped(trigger() + script) == ({"emp_trg"} if off else set())
+
+
+def test_a_stored_routine_that_disables_counts_when_the_script_calls_it():
+    routine = ("CREATE OR REPLACE PROCEDURE all_off(t IN VARCHAR2) IS\nBEGIN\n"
+               f"  {RUN}'ALTER TABLE ' || t || ' DISABLE ALL TRIGGERS';\nEND all_off;\n/\n")
+    outer = "CREATE OR REPLACE PROCEDURE prepare IS\nBEGIN\n  all_off('emp');\nEND prepare;\n/\n"
+    assert stopped(trigger() + routine + outer) == set()
+    for call in ("EXEC all_off('emp')\n", "BEGIN\n  prepare;\nEND;\n/\n", "CALL all_off('emp');\n"):
+        assert stopped(trigger() + routine + outer + call) == {"emp_trg"}, call
+
+
+def test_a_line_before_the_trigger_does_not_hide_the_option():
+    source = "PROMPT creating\n" + trigger(option="DISABLE")
+    objects = parse_sources({"1.sql": TABLES, "2.sql": source})
+    assert "disabled" in routing_reasons(objects)["trigger:legacy.emp_trg"]
 
 
 def test_only_the_named_trigger_or_table_is_affected():

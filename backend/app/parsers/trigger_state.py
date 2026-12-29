@@ -6,19 +6,20 @@ Oracle keeps a disabled trigger but never fires it. Three statements decide:
     ALTER TRIGGER x ENABLE | DISABLE
     ALTER TABLE t ENABLE | DISABLE ALL TRIGGERS
 
-Within a file the last one wins, as when Oracle runs the script. Between files nothing says which runs
+Within a file the last one wins, as when SQL*Plus runs the script. Between files nothing says which runs
 first (the analysis never depends on the upload's file order), so a trigger that any file leaves disabled
 counts as disabled: it goes to a person rather than being created switched on.
 
-A statement kept in a string outside stored code (EXECUTE IMMEDIATE 'ALTER TRIGGER x DISABLE' in a script's
-anonymous block) counts too when it disables; when its name is put together at run time it counts for every
-trigger. The same in a stored routine only happens when somebody calls it, and dynamic SQL is already review.
+A script can also run them as text (EXECUTE IMMEDIATE in an anonymous block, or in a stored routine the script
+calls). Text that is put together from literals is read. Text that cannot be read and may disable a trigger
+counts as DISABLE for every trigger. ENABLE counts only when it certainly runs. What a stored routine does
+when an application calls it later is not a state of the upload: dynamic SQL is review anyway.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 
 _ID = r'(?:"[^"]+"|[\w$#]+)'
@@ -27,14 +28,118 @@ _GAP = r'(?:\s+|(?<="))'
 _ALTER_TRIGGER = re.compile(
     rf"\bALTER\s+TRIGGER\s*{_NAME}{_GAP}(?:(?P<state>ENABLE|DISABLE)\b|RENAME\s+TO\s*(?P<new>{_ID}))", re.I)
 _ALTER_TABLE = re.compile(
-    rf"\bALTER\s+TABLE\s*{_NAME}{_GAP}(?:(?!\bALTER\b)[^;])*?\b(?P<state>ENABLE|DISABLE)\s+ALL\s+TRIGGERS\b", re.I)
+    rf"\bALTER\s+TABLE\s*{_NAME}{_GAP}(?:(?!\bALTER\b)[^;])*?\b"
+    rf"(?:(?P<state>ENABLE|DISABLE)\s+ALL\s+TRIGGERS\b|RENAME\s+TO\s*(?P<new>{_ID}))", re.I)
+_RENAME = re.compile(rf"(?:^|;)\s*RENAME\s+(?P<name>{_ID})\s+TO\s+(?P<new>{_ID})", re.I)
 _UNNAMED = re.compile(r"\bALTER\s+TRIGGER\b.*\bDISABLE\b|\bDISABLE\s+ALL\s+TRIGGERS\b", re.I | re.S)
 #: DISABLE in a trigger's header stands right before WHEN (...) or the body; elsewhere it is a name.
 _CREATED_DISABLED = re.compile(
     r"(?<![\w$#\".])(?<!\bON\s)(?<!\bOF\s)DISABLE(?=\s+(?:WHEN|DECLARE|BEGIN|CALL|COMPOUND)\b|\s*<<)", re.I)
 _HEADER_END = re.compile(r"\b(?:DECLARE|BEGIN|COMPOUND)\b", re.I)
-_COMMENTS = re.compile(r"""('(?:''|[^'])*'|"(?:""|[^"])*")|--[^\n]*|/\*.*?\*/""", re.S)
+_CREATE_TRIGGER = re.compile(
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\b", re.I)
 
+# --- reading a script ------------------------------------------------------------------------------
+
+_Q = r"n?q'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|(?P<q>[^\s\[{(<]).*?(?P=q))'"
+_PIECE = re.compile(
+    rf"(?P<literal>(?<![\w$#])(?:{_Q})|(?<![\w$#])n?'(?:[^']|'')*'|'(?:[^']|'')*')|(?P<quoted>\"[^\"]*\")"
+    r"|(?P<comment>--[^\n]*|/\*.*?\*/)|(?P<line>\n)|(?P<text>[^\n'\"/\-nNqQ]+|.)", re.S | re.I)
+#: Lines SQL*Plus reads itself, when no statement is open. They need no semicolon.
+_COMMAND = re.compile(
+    r"[ \t]*(?:(?P<text>REM(?:ARK)?|PRO(?:M(?:P(?:T)?)?)?)(?=\s|;|$)|(?P<leave>EXIT|QUIT)(?=\s|;|$)"
+    r"|(?P<connect>CONN(?:ECT)?)(?=\s)|(?P<run>EXEC(?:U(?:TE?)?)?)(?=\s)"
+    r"|(?:SET(?!\s+(?:TRANSACTION|ROLE|CONSTRAINTS?)\b)|SPO(?:OL)?|WHENEVER|SHO(?:W)?|DEF(?:INE)?|UNDEF(?:INE)?|"
+    r"COL(?:UMN)?|STA(?:RT)?|PAU(?:SE)?|HO(?:ST)?|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|VAR(?:IABLE)?|PRINT|ACC(?:EPT)?|"
+    r"TIMI(?:NG)?)(?=\s|;|$)|@|!)(?P<rest>[^\n]*)", re.I)
+_BLOCK = re.compile(r"\s*(?:DECLARE|BEGIN)\b|\s*<<", re.I)
+_STORED = re.compile(
+    r"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:PACKAGE(?:\s+BODY)?|FUNCTION|PROCEDURE|TRIGGER|"
+    rf"TYPE\s+BODY)\s*(?:{_ID}\s*\.\s*)?(?P<name>{_ID})", re.I)
+
+
+@dataclass(frozen=True)
+class _Unit:
+    """One statement, PL/SQL unit or SQL*Plus command, without comments."""
+
+    kind: str       # "sql", "block" (anonymous), "stored", "leave" (EXIT) or "connect"
+    text: str
+
+
+def _units(content: str) -> Iterator[_Unit]:
+    parts: list[str] = []
+    line_start, at = 0, 0           # where the current line starts in ``parts``
+    started = plsql = False         # anything but blanks in ``parts``; a unit that only "/" ends
+
+    def unit() -> _Unit | None:
+        text = "".join(parts)
+        parts.clear()
+        if not text.strip():
+            return None
+        call = re.match(r"\s*CALL\b(.*)", text, re.S | re.I)
+        if call:
+            return _Unit("block", f"BEGIN {call.group(1)}; END;")
+        return _Unit("block" if _BLOCK.match(text) else "stored" if _STORED.match(text) else "sql", text)
+
+    fresh = True                     # at the start of a line
+    while at < len(content):
+        if fresh and not started:
+            command = _COMMAND.match(content, at)
+            if command:
+                at = command.end()
+                parts.clear()
+                line_start = 0
+                if command.group("leave"):
+                    yield _Unit("leave", "")
+                elif command.group("connect"):
+                    yield _Unit("connect", "")
+                elif command.group("run"):
+                    yield _Unit("block", f"BEGIN {_without_comments(command.group('rest'))}; END;")
+                elif command.group("rest").rstrip().endswith("-"):      # the command goes on: so does its text
+                    following = re.compile(r"\n[^\n]*").match(content, at)
+                    if following and not re.search(r"\bDISABLE\b", following.group(0), re.I):
+                        at = following.end()
+                continue
+        fresh = False
+        piece = _PIECE.match(content, at)
+        at = piece.end()
+        if piece.lastgroup == "comment" or piece.group("comment"):
+            parts.append(" " + "\n" * piece.group(0).count("\n"))
+            continue
+        parts.append(piece.group(0))
+        if piece.group("line") or at == len(content):
+            line = "".join(parts[line_start:]).strip()
+            started = started or bool(line)
+            fresh, whole = True, None
+            if line == "/":
+                del parts[line_start:]
+                whole = unit()
+                line_start = 0
+            elif line.endswith(";") and not plsql:
+                text = "".join(parts)
+                plsql = bool(_BLOCK.match(text) or _STORED.match(text))
+                whole = None if plsql else unit()
+            line_start = len(parts)
+            if not parts:
+                started = plsql = False
+            if whole:
+                yield whole
+    last = unit()
+    if last:
+        yield last
+
+
+def _without_comments(text: str) -> str:
+    return "".join(" " if m.group("comment") else m.group(0) for m in _PIECE.finditer(text))
+
+
+def _blank(text: str) -> str:
+    """``text`` with the contents of its string literals replaced by x, every offset kept."""
+    return "".join("'" + "x" * (len(m.group(0)) - 2) + "'" if m.group("literal") else m.group(0)
+                   for m in _PIECE.finditer(text))
+
+
+# --- what a script does to triggers ------------------------------------------------------------------
 
 @dataclass(frozen=True)
 class _Event:
@@ -46,64 +151,84 @@ class _Event:
     table: tuple[str, ...] | None = None
 
 
+@dataclass(frozen=True)
+class _Renamed:
+    what: str                            # "trigger" or "table"
+    old: tuple[str, ...]
+    new: str
+
+
 @dataclass
 class _Trigger:
     schema: str                          # canonical, as the parser folds and keeps them
     name: str
+    qualified: bool                      # CREATE TRIGGER schema.name
     table: tuple[str, ...] | None
-    names: set[str] = field(default_factory=set)       # its names after ALTER TRIGGER ... RENAME TO
+    names: set[str] = field(default_factory=set)        # its other names (ALTER TRIGGER ... RENAME TO)
+    tables: set[str] = field(default_factory=set)       # its table's other names
 
 
 def created_disabled(source: str) -> re.Match | None:
     """DISABLE in the header of a CREATE TRIGGER statement (``source`` masked, offsets kept)."""
-    end = _HEADER_END.search(source)
-    found = _CREATED_DISABLED.search(source)
+    create = _CREATE_TRIGGER.search(source)
+    start = create.end() if create else 0
+    end = _HEADER_END.search(source, start)
+    found = _CREATED_DISABLED.search(source, start)
     return found if found and (end is None or found.start() < end.start()) else None
 
 
 def switched_off(source: str) -> bool:
     """Whether a trigger's own source (masked, offsets kept) says that it is disabled: in its header, or in
-    an ALTER statement after it (disabled_triggers adds one, and a missing "/" leaves one there)."""
+    an ALTER statement after it (with_state adds one, and a missing "/" leaves one there)."""
+    create = _CREATE_TRIGGER.search(source)
+    if create is None:
+        return False
     if created_disabled(source):
         return True
-    return any(m.group("state") and m.group("state").upper() == "DISABLE"
-               for pattern in (_ALTER_TRIGGER, _ALTER_TABLE) for m in pattern.finditer(source))
+    return any((m.group("state") or "").upper() == "DISABLE"
+               for pattern in (_ALTER_TRIGGER, _ALTER_TABLE) for m in pattern.finditer(source, create.end()))
 
 
-def trigger_states(sources: Mapping[str, str]) -> dict[str, bool]:
-    """{trigger object id: whether the upload leaves it enabled}."""
+def trigger_states(sources: Mapping[str, str], object_ids: Iterable[str]) -> dict[str, bool]:
+    """{trigger object id: whether the upload leaves it enabled}, for the triggers the parser found."""
+    object_ids = list(object_ids)
+    if not object_ids:
+        return {}
+    units = [list(_units(content)) for content in sources.values()]
+    tainted = _routines_that_disable(unit for file in units for unit in file if unit.kind == "stored")
     triggers: dict[str, _Trigger] = {}
-    files = [list(_events(content, triggers)) for content in sources.values()]
+    files = [list(_events(file, triggers, tainted)) for file in units]
+    for renamed in [e for events in files for e in events if isinstance(e, _Renamed)]:
+        for trigger in triggers.values():
+            if renamed.what == "trigger" and _named(renamed.old, trigger, exact=False):
+                trigger.names.add(_canonical(renamed.new))
+            if renamed.what == "table" and _on(renamed.old, trigger, exact=False):
+                trigger.tables.add(_canonical(renamed.new))
+    left: dict[str, list[bool]] = {object_id: [] for object_id in triggers}
     for events in files:
-        for event in events:                                  # renames first: they only add a name
-            if isinstance(event, tuple):
-                old, new = event
-                for trigger in triggers.values():
-                    if _is_trigger(old, trigger, exact=False):
-                        trigger.names.add(_canonical(new))
-    states = {}
-    for object_id, trigger in triggers.items():
-        left = [state for events in files if (state := _left_by(events, object_id, trigger)) is not None]
-        states[object_id] = all(left)
-    return states
+        states: dict[str, bool] = {}
+        for event in events:
+            if isinstance(event, _Event):
+                states |= dict.fromkeys(_affected(event, triggers, states), event.on)
+        for object_id, state in states.items():
+            left[object_id].append(state)
+    # One the units above do not show (its CREATE is inside something else): enabled only if nothing disables.
+    quiet = not any(re.search(r"\bDISABLE\b", content, re.I) for content in sources.values())
+    return {i: all(left[i]) if i in left else quiet for i in object_ids}
 
 
-def _left_by(events: list, object_id: str, trigger: _Trigger) -> bool | None:
-    state = None
-    for event in events:
-        if isinstance(event, tuple):
-            continue
-        if event.created is not None:
-            applies = event.created == object_id
-        elif event.trigger is not None:
-            applies = _is_trigger(event.trigger, trigger, exact=event.on)
-        elif event.table is not None:
-            applies = _is_table(event.table, trigger, exact=event.on)
-        else:
-            applies = True
-        if applies:
-            state = event.on
-    return state
+def _affected(event: _Event, triggers: Mapping[str, _Trigger], states: Mapping[str, bool]) -> list[str]:
+    if event.created is not None:
+        return [event.created]
+    matches, written = (_named, event.trigger) if event.trigger else (_on, event.table)
+    if written is None:
+        return list(triggers)
+    found = [i for i, t in triggers.items() if matches(written, t, exact=True)]
+    if event.on:
+        return found
+    # DISABLE: also a name in another case, and one whose schema was left out on one side and written on the
+    # other. Which object Oracle means depends on who runs the script: stopping is the safe side.
+    return found or [i for i, t in triggers.items() if matches(written, t, exact=False)]
 
 
 def _canonical(identifier: str) -> str:
@@ -113,85 +238,359 @@ def _canonical(identifier: str) -> str:
 
 
 def _parts(written: str) -> tuple[str, ...]:
-    return tuple(re.findall(_ID, re.sub(r"(?i)^IF\s+EXISTS\s+", "", written)))
+    return tuple(re.findall(_ID, written))
 
 
-def _same(a: str, b: str, exact: bool) -> bool:
-    """Names compared as Oracle does; when ``exact`` is off (DISABLE) also with another case in quotes:
-    stopping a trigger is the safe side."""
-    return a == b or (not exact and a.upper() == b.upper())
+def _same(written: str, name: str, exact: bool) -> bool:
+    a = _canonical(written)
+    return a == name or (not exact and a.upper() == name.upper())
 
 
-def _is_trigger(written: tuple[str, ...], trigger: _Trigger, *, exact: bool) -> bool:
-    from app.parsers.oracle_parser import UPLOAD_SCHEMA
+def _named(written: tuple[str, ...], trigger: _Trigger, *, exact: bool) -> bool:
+    if exact:
+        # After a rename the old name can belong to something else.
+        return not trigger.names and _same(written[-1], trigger.name, True) and _in_schema(written, trigger.schema)
+    if not any(_same(written[-1], name, False) for name in {trigger.name, *trigger.names}):
+        return False
+    return len(written) == 1 or not trigger.qualified or _same(written[0], trigger.schema, False)
 
-    schema = _canonical(written[0]) if len(written) == 2 else UPLOAD_SCHEMA
-    name = _canonical(written[-1])
-    return _same(schema, trigger.schema, exact) and any(_same(name, n, exact) for n in {trigger.name, *trigger.names})
 
-
-def _is_table(written: tuple[str, ...], trigger: _Trigger, *, exact: bool) -> bool:
-    from app.parsers.oracle_parser import UPLOAD_SCHEMA
-
+def _on(written: tuple[str, ...], trigger: _Trigger, *, exact: bool) -> bool:
     if trigger.table is None:                                 # its table could not be read
         return not exact
-    if not _same(_canonical(written[-1]), _canonical(trigger.table[-1]), exact):
+    if exact:
+        table = trigger.table
+        schema = _canonical(table[0]) if len(table) == 2 else trigger.schema
+        return not trigger.tables and _same(written[-1], _canonical(table[-1]), True) and _in_schema(written, schema)
+    if not any(_same(written[-1], name, False) for name in {_canonical(trigger.table[-1]), *trigger.tables}):
         return False
-    schema = _canonical(written[0]) if len(written) == 2 else UPLOAD_SCHEMA
-    if len(trigger.table) == 2:
-        return _same(schema, _canonical(trigger.table[0]), exact)
-    # CREATE TRIGGER hr.trg ... ON emp: HR's emp or the upload schema's
-    return schema == UPLOAD_SCHEMA == trigger.schema if exact else schema in (UPLOAD_SCHEMA, trigger.schema)
+    return len(written) == 1 or len(trigger.table) == 1 or _same(written[0], _canonical(trigger.table[0]), False)
 
 
-def _events(content: str, triggers: dict[str, _Trigger]) -> Iterator[_Event | tuple]:
-    """What ``content`` does to triggers, in order; a (old name, new name) pair for a rename. Adds each
-    CREATE TRIGGER to ``triggers``."""
+def _in_schema(written: tuple[str, ...], schema: str) -> bool:
+    from app.parsers.oracle_parser import UPLOAD_SCHEMA
+
+    return (_canonical(written[0]) if len(written) == 2 else UPLOAD_SCHEMA) == schema
+
+
+def _events(units: list[_Unit], triggers: dict[str, _Trigger], tainted: frozenset[str]) -> Iterator[_Event | _Renamed]:
+    """What a file does to triggers, in order. Adds each CREATE TRIGGER to ``triggers``."""
+    runs = own_schema = True            # until EXIT; until CONNECT or another CURRENT_SCHEMA
+    for unit in units:
+        if unit.kind in ("leave", "connect"):
+            runs, own_schema = runs and unit.kind != "leave", False
+            continue
+        found = list(_static(unit, triggers))
+        if unit.kind == "block":
+            found += _run_by_block(unit.text, tainted)
+        elif unit.kind == "sql" and "&" in unit.text:         # a substitution variable: ALTER TRIGGER &t DISABLE
+            found += [(0, _Event(False))] * _may_disable(re.sub(r"&&?[\w$#]*\.?", _HOLE, _blank(unit.text)))
+        if unit.kind == "sql":
+            found += _kept_as_text([t for t in _tokens(unit.text) if t.kind == "literal"], tainted)
+            own_schema = own_schema and not re.search(r"\bCURRENT_SCHEMA\s*=", unit.text, re.I)
+        for _, event in sorted(found, key=lambda pair: pair[0]):
+            if isinstance(event, _Event) and event.on and event.created is None and not (
+                    runs and (own_schema or len(event.trigger or event.table or ()) == 2)):
+                continue
+            yield event
+
+
+def _static(unit: _Unit, triggers: dict[str, _Trigger]) -> Iterator[tuple[int, _Event | _Renamed]]:
     from app.contracts.object_ids import make_object_id
-    from app.migration.features import mask_oracle
     from app.parsers.oracle_parser import (
         CREATE_PATTERN,
         DEFAULT_SCHEMA,
         UPLOAD_SCHEMA,
         extract_trigger_metadata,
         normalize_name,
-        split_statements,
     )
 
-    # A comment is a space here: ALTER TRIGGER x/* c */DISABLE.
-    text = _COMMENTS.sub(lambda m: m.group(1) or " " + "\n" * m.group(0).count("\n"), content)
-    if not re.search(r"\bTRIGGER", text, re.I):
+    text = _blank(unit.text)
+    if not re.search(r"TRIGGER|\bRENAME\b", text, re.I):
         return
-    for statement in split_statements(text):
+    creates = [m for m in CREATE_PATTERN.finditer(text) if m.group("kind").upper() == "TRIGGER"]
+    for i, create in enumerate(creates):
+        source = text[create.start():creates[i + 1].start() if i + 1 < len(creates) else None]
+        written = create.group("schema")
         try:
-            masked = mask_oracle(statement, keep_positions=True)
-        except ValueError:                                    # unreadable: searched as written
-            masked = statement
-        found: list[tuple[int, _Event | tuple]] = []
-        create = CREATE_PATTERN.search(statement)
-        if create and create.group("kind").upper() == "TRIGGER":
-            written = create.group("schema")
-            schema = _canonical(written) if written else UPLOAD_SCHEMA
             object_id = make_object_id("trigger", normalize_name(create.group("name")),
                                        schema=normalize_name(written) if written else DEFAULT_SCHEMA)
-            meta = extract_trigger_metadata(statement)
-            triggers[object_id] = _Trigger(schema, _canonical(create.group("name")),
-                                           _parts(meta["table_reference"]) if meta else None)
-            found.append((create.start(), _Event(created_disabled(masked[create.start():]) is None, created=object_id)))
-        for match in _ALTER_TRIGGER.finditer(masked):
+        except ValueError:
+            continue                                          # the parser refuses it, or never saw it
+        meta = extract_trigger_metadata(source)
+        triggers[object_id] = _Trigger(_canonical(written) if written else UPLOAD_SCHEMA,
+                                       _canonical(create.group("name")), bool(written),
+                                       _parts(meta["table_reference"]) if meta else None)
+        yield create.start(), _Event(created_disabled(source) is None, created=object_id)
+    yield from _alters(text)
+
+
+def _alters(text: str) -> Iterator[tuple[int, _Event | _Renamed]]:
+    """The ALTER TRIGGER, ALTER TABLE and RENAME statements in ``text`` (literals blanked)."""
+    for kind, pattern in (("trigger", _ALTER_TRIGGER), ("table", _ALTER_TABLE), ("table", _RENAME)):
+        for match in pattern.finditer(text):
             name = _parts(match.group("name"))
-            found.append((match.start(), (name, match.group("new")) if match.group("new")
-                          else _Event(match.group("state").upper() == "ENABLE", trigger=name)))
-        for match in _ALTER_TABLE.finditer(masked):
-            found.append((match.start(), _Event(match.group("state").upper() == "ENABLE",
-                                                table=_parts(match.group("name")))))
-        if create is None and masked != statement and (hidden := _UNNAMED.search(statement)) \
-                and not _UNNAMED.search(masked):              # in a string of an anonymous block
-            named = [_Event(False, **{kind: _parts(m.group("name"))})
-                     for kind, pattern in (("trigger", _ALTER_TRIGGER), ("table", _ALTER_TABLE))
-                     for m in pattern.finditer(statement) if (m.group("state") or "").upper() == "DISABLE"]
-            found += [(hidden.start(), event) for event in named or [_Event(False)]]
-        yield from (event for _, event in sorted(found, key=lambda pair: pair[0]))
+            if match.group("new"):
+                yield match.start(), _Renamed(kind, name, match.group("new"))
+                continue
+            on = match.group("state").upper() == "ENABLE"
+            # ENABLE counts only as a statement of its own, not after some other text (a REM or PROMPT line).
+            if not on or not text[:match.start()].rpartition(";")[2].strip():
+                yield match.start(), _Event(on, **{kind: name})
+
+
+# --- SQL given as text ----------------------------------------------------------------------------------
+
+_HOLE = "\0"         # a part of the text that is not known
+_TOKEN = re.compile(rf"\s*(?:(?P<literal>(?:{_Q})|n?'(?:[^']|'')*')|(?P<word>\"[^\"]*\"|[^\W\d][\w$#]*)"
+                    r"|(?P<op>:=|\|\||\S))", re.S | re.I)
+
+
+@dataclass(frozen=True)
+class _Token:
+    kind: str
+    text: str        # a word in upper case; a literal as its value
+    at: int
+
+
+def _tokens(text: str) -> list[_Token]:
+    found, at = [], 0
+    while match := _TOKEN.match(text, at):
+        at = match.end()
+        kind = "literal" if match.group("literal") else "word" if match.group("word") else "op"
+        value = match.group(kind)
+        if kind == "word":
+            value = value.strip('"').upper()
+        elif kind == "literal":
+            value = value.lstrip("nN")
+            value = value[3:-2] if value[0] in "qQ" else value[1:-1].replace("''", "'")
+        found.append(_Token(kind, value, match.start(kind)))
+    return found
+
+
+def _run_by_block(text: str, tainted: frozenset[str]) -> list[tuple[int, _Event | _Renamed]]:
+    """What the SQL a block runs as text does to triggers."""
+    tokens = _tokens(text)
+    constants = _constants(tokens)
+    found: list[tuple[int, _Event | _Renamed]] = []
+    read: set[int] = set()                                    # literals whose use is understood
+    # ENABLE certainly runs when it stands in the block itself and nothing can leave the block before it.
+    words = {t.text for t in tokens if t.kind == "word"}
+    straight = not words & {"EXCEPTION", "RETURN", "GOTO", "RAISE", "RAISE_APPLICATION_ERROR", "PROCEDURE", "FUNCTION"}
+    depth = 0
+    for i, token in enumerate(tokens):
+        if token.kind != "word":
+            continue
+        if token.text in ("BEGIN", "IF", "CASE", "LOOP", "END") and not (i and tokens[i - 1].text in (".", "END")):
+            depth += -1 if token.text == "END" else 1
+        expression = _run_text(tokens, i)
+        if expression is None:
+            continue
+        sql, used = _value(expression, constants)
+        read |= used
+        events = _by_text(sql, tainted)
+        found += [(token.at, e) for e in events
+                  if not (isinstance(e, _Event) and e.on) or (straight and depth == 1)]
+    # Literals handed to something else (a scheduler, a helper routine) may still be run.
+    rest = [t for i, t in enumerate(tokens) if t.kind == "literal" and i not in read]
+    found += _kept_as_text(rest, tainted)
+    if _calls(text, tainted):
+        found.append((0, _Event(False)))
+    return found
+
+
+def _kept_as_text(literals: list[_Token], tainted: frozenset[str]) -> list[tuple[int, _Event | _Renamed]]:
+    """DISABLE statements in literals that nothing here is seen to run: a queue table, a helper routine, or a
+    query that writes a script (SELECT 'ALTER TRIGGER ' || trigger_name || ' DISABLE;' FROM user_triggers)."""
+    whole = [t for t in literals if _UNNAMED.search(t.text)]
+    found = [(t.at, e) for t in whole for e in _by_text(t.text, tainted) or [_Event(False)]
+             if isinstance(e, _Event) and not e.on]
+    if not whole and _UNNAMED.search(" ".join(t.text for t in literals)):
+        found.append((literals[0].at, _Event(False)))
+    return found
+
+
+def _run_text(tokens: list[_Token], i: int) -> list[tuple[int, _Token]] | None:
+    """The expression that is run as SQL by the call that starts at token ``i``, if one does."""
+    following = [t.text for t in tokens[i + 1:i + 4]]
+    if tokens[i].text == "EXECUTE" and following[:1] == ["IMMEDIATE"]:
+        start, stops, position = i + 2, {"INTO", "USING", "RETURNING", "RETURN", "BULK"}, 0
+    elif tokens[i].text == "DBMS_SQL" and following == [".", "PARSE", "("]:
+        start, stops, position = i + 4, set(), 1
+    elif tokens[i].text == "DBMS_UTILITY" and following == [".", "EXEC_DDL_STATEMENT", "("]:
+        start, stops, position = i + 4, set(), 0
+    else:
+        return None
+    depth, found = 0, []
+    for k in range(start, len(tokens)):
+        token = tokens[k]
+        if token.kind == "op" and token.text == ")" and depth == 0 or token.text == ";" and token.kind == "op":
+            break
+        if depth == 0 and token.kind == "word" and token.text in stops:
+            break
+        if depth == 0 and token.kind == "op" and token.text == ",":
+            if position == 0:
+                break
+            position, found = position - 1, []
+            continue
+        depth += (token.kind == "op") * ((token.text == "(") - (token.text == ")"))
+        found.append((k, token))
+    return found
+
+
+def _constants(tokens: list[_Token]) -> dict[str, list[tuple[int, _Token]]]:
+    """The variables with one value for the whole block: assigned once, and used in nothing but text to run
+    and other assignments (a call could change them)."""
+    values: dict[str, list[tuple[int, _Token]]] = {}
+    spoiled: set[str] = set()
+    allowed: set[int] = set()
+    for i, token in enumerate(tokens):
+        if token.kind == "op" and token.text == ":=":
+            start = i - 1
+            if tokens[start].text == ")" or tokens[start].kind != "word" or _has_type(tokens, i):
+                while start > 0 and tokens[start - 1].text not in (";", "DECLARE", "IS", "AS"):
+                    start -= 1                                # name [CONSTANT] type(size) := value
+            name, value = tokens[start].text, []
+            for k in range(i + 1, len(tokens)):
+                if tokens[k].kind == "op" and tokens[k].text == ";":
+                    break
+                value.append((k, tokens[k]))
+            if name in values:
+                spoiled.add(name)
+            values[name] = value
+            allowed |= {start, *(k for k, t in value if not _called(tokens, k))}
+        expression = _run_text(tokens, i) if token.kind == "word" else None
+        allowed |= {k for k, t in expression or []}
+    for i, token in enumerate(tokens):
+        if token.kind == "word" and token.text in values and i not in allowed:
+            spoiled.add(token.text)
+    return {name: value for name, value in values.items() if name not in spoiled}
+
+
+def _has_type(tokens: list[_Token], assign: int) -> bool:
+    """Whether := follows a declaration (name type := ...), not a statement's target."""
+    return assign >= 2 and tokens[assign - 2].kind == "word" and tokens[assign - 2].text not in (
+        "BEGIN", "THEN", "ELSE", "LOOP", "DECLARE") or assign >= 2 and tokens[assign - 2].text == "%"
+
+
+def _called(tokens: list[_Token], i: int) -> bool:
+    """Whether token ``i`` stands inside brackets, so that a function could be given it."""
+    depth = 0
+    while i > 0 and tokens[i].text != ";":
+        i -= 1
+        if tokens[i].kind == "op":
+            depth += (tokens[i].text == "(") - (tokens[i].text == ")")
+    return depth > 0
+
+
+def _value(expression: list[tuple[int, _Token]], constants: Mapping, seen: frozenset[str] = frozenset()
+           ) -> tuple[str, set[int]]:
+    """The text of literals and constants joined with ||, with a hole for everything else, and the literals
+    in it that were read."""
+    while len(expression) > 2 and expression[0][1].text == "(" and expression[0][1].kind == "op" \
+            and _closing(expression) == len(expression) - 1:
+        expression = expression[1:-1]
+    operands, depth = [[]], 0
+    for item in expression:
+        token = item[1]
+        if token.kind == "op":
+            depth += (token.text == "(") - (token.text == ")")
+            if token.text == "||" and depth == 0:
+                operands.append([])
+                continue
+        operands[-1].append(item)
+    text, read = "", set()
+    for operand in operands:
+        if len(operand) == 1 and operand[0][1].kind == "literal":
+            text += operand[0][1].text
+            read.add(operand[0][0])
+        elif len(operand) == 1 and operand[0][1].text in constants and operand[0][1].text not in seen:
+            inner, used = _value(constants[operand[0][1].text], constants, seen | {operand[0][1].text})
+            text += inner
+            read |= used
+        elif len(operand) > 2 and operand[0][1].text == "(" and _closing(operand) == len(operand) - 1:
+            inner, used = _value(operand, constants, seen)
+            text += inner
+            read |= used
+        else:
+            text += _HOLE
+    return text, read
+
+
+def _closing(expression: list[tuple[int, _Token]]) -> int:
+    depth = 0
+    for i, (_, token) in enumerate(expression):
+        if token.kind == "op":
+            depth += (token.text == "(") - (token.text == ")")
+            if depth == 0:
+                return i
+    return -1
+
+
+def _by_text(sql: str, tainted: frozenset[str]) -> list[_Event | _Renamed]:
+    """What one SQL text does to triggers."""
+    sql = _without_comments(sql)
+    if _HOLE in sql:
+        return [_Event(False)] if _may_disable(sql) else []
+    if _BLOCK.match(sql):
+        return [e for _, e in sorted(_run_by_block(sql, tainted), key=lambda pair: pair[0])]
+    if _calls(sql, tainted) and re.match(r"\s*CALL\b", sql, re.I):
+        return [_Event(False)]
+    return [e for _, e in sorted(_alters(_blank(sql)), key=lambda pair: pair[0])]
+
+
+_WORDS = re.compile(rf'(?:"[^"]*"|[\w$#{_HOLE}])+|\S')
+#: What ALTER TABLE t DISABLE can be about other than triggers.
+_NOT_TRIGGERS = frozenset("CONSTRAINT PRIMARY UNIQUE ROW TABLE VALIDATE NOVALIDATE".split())
+
+
+def _may_disable(sql: str) -> bool:
+    """Whether a text with holes may be ALTER TRIGGER ... DISABLE or ALTER TABLE ... DISABLE ALL TRIGGERS, or a
+    block that runs one. A hole can be anything, also several words or nothing."""
+    words = [w.upper() for w in _WORDS.findall(sql)]
+
+    def word(i: int) -> str:
+        return words[i] if i < len(words) else _HOLE
+
+    def may_be(i: int, *names: str) -> bool:
+        return any(re.fullmatch(".*".join(map(re.escape, word(i).split(_HOLE))), name) for name in names)
+    if _HOLE in word(0) or _HOLE in word(1) and word(0) == "ALTER":
+        return may_be(0, "ALTER", "BEGIN", "DECLARE") if _HOLE in word(0) else may_be(1, "TRIGGER", "TABLE")
+    if word(0) != "ALTER" or word(1) not in ("TRIGGER", "TABLE"):
+        return word(0) in ("BEGIN", "DECLARE")
+    at = 2 + 2 * (word(2) == "IF" and word(3) == "EXISTS")
+    while word(at + 1) == ".":
+        at += 2
+    action, rest = word(at + 1), words[at + 1:]
+    if _HOLE in action:
+        return may_be(at + 1, "DISABLE")
+    if word(1) == "TRIGGER" or "DISABLE" not in rest:
+        return action == "DISABLE"
+    return word(at + 2 + rest.index("DISABLE")) not in _NOT_TRIGGERS
+
+
+def _calls(text: str, routines: frozenset[str]) -> bool:
+    return bool(routines) and any(t.kind == "word" and t.text in routines for t in _tokens(text))
+
+
+def _routines_that_disable(units: Iterable[_Unit]) -> frozenset[str]:
+    """The stored routines (upper case; a package by its own name) that run text which may disable a trigger,
+    themselves or through one another."""
+    stored: list[tuple[str, list[_Token], str]] = []
+    for unit in units:
+        if re.search(r"\bTRIGGER\b", unit.text[:80], re.I) and _CREATE_TRIGGER.match(unit.text.lstrip()):
+            continue                                          # nobody calls a trigger
+        stored.append((_STORED.match(unit.text).group("name").strip('"').upper(), _tokens(unit.text), unit.text))
+    found = {name for name, tokens, text in stored if any(isinstance(e, _Event) and not e.on
+                                                          for _, e in _run_by_block(text, frozenset()))}
+    grew = bool(found)
+    while grew:
+        grew = False
+        for name, tokens, _ in stored:
+            if name not in found and any(t.kind == "word" and t.text in found for t in tokens):
+                found.add(name)
+                grew = True
+    return frozenset(found)
 
 
 def with_state(source: str, name: str, enabled: bool) -> str:
