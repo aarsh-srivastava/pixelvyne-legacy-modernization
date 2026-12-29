@@ -109,8 +109,9 @@ class _Names:
 
 
 class _Order:
-    """What certainly runs before what: earlier in one file; in the order in which a script of the upload runs the
-    two files; or, when no script does, by the numbers that both files of one folder start with (00_drop, 01_tables)."""
+    """What certainly runs before what: earlier in one file; when every script of the upload that runs the first file
+    runs the other one after it; or, when no script runs either, by the numbers that both files of one folder start
+    with (00_drop, 01_tables), if tools that sort by name keep that order (not 9_drop, 10_tables)."""
 
     def __init__(self, unread: list, files: set[str]):
         self.files, self.runs = files, defaultdict(list)                  # script -> the files it runs, in order
@@ -134,15 +135,17 @@ class _Order:
     def before(self, u, start) -> bool:
         if u.file == start.file:
             return u.lines[-1] < start.line
-        told = [(max(i for i, f in enumerate(run) if f == u.file), run.index(start.file))
-                for run in self.runs.values() if u.file in run and start.file in run]
-        if told:
-            return all(first < then for first, then in told)
-        called = {file for run in self.runs.values() for file in run}
-        if posixpath.dirname(u.file) != posixpath.dirname(start.file) or called & {u.file, start.file}:
+        callers = [run for run in self.runs.values() if u.file in run]
+        if callers:
+            return all(start.file in run and max(i for i, f in enumerate(run) if f == u.file) < run.index(start.file)
+                       for run in callers)
+        if posixpath.dirname(u.file) != posixpath.dirname(start.file) or any(start.file in run for run in self.runs.values()):
             return False
         numbers = [re.match(r"\d+", posixpath.basename(f)) for f in (u.file, start.file)]
-        return all(numbers) and int(numbers[0].group()) < int(numbers[1].group())
+        if not all(numbers):
+            return False
+        first, then = (n.group() for n in numbers)
+        return int(first) < int(then) and first < then and not then.startswith(first)
 
 
 def _indexed(u, unread: list, objects: list[IRObject]) -> list[str]:

@@ -149,6 +149,15 @@ def test_what_happens_to_a_unique_index_happens_to_its_table(statement):
     # what a script runs counts for more than the numbers
     ({"install.sql": "@@01_t.sql\n@@00_d.sql\n", "00_d.sql": "DROP TABLE t;\n", "01_t.sql": TABLES}, False),
     ({"install.sql": "@@00_d.sql\n", "00_d.sql": "DROP TABLE t;\n", "01_t.sql": TABLES}, False),
+    # the drop runs once more, after the table or nobody knows when
+    ({"install.sql": "@@drop\n@@tables\n@@more\n", "more.sql": "@@drop\n", "drop.sql": "DROP TABLE t;\n", "tables.sql": TABLES}, False),
+    ({"install.sql": "@@drop\n@@tables\n", "remove.sql": "@@drop\n", "drop.sql": "DROP TABLE t;\n", "tables.sql": TABLES}, False),
+    ({"install.sql": "@@drop\n@@tables\n", "again.sql": "@@drop\n@@tables\n", "drop.sql": "DROP TABLE t;\n", "tables.sql": TABLES}, True),
+    # sorted by name, 10 comes before 9, and 1-drop may come after 10-tables
+    ({"9_drop.sql": "DROP TABLE t;\n", "10_tables.sql": TABLES}, False),
+    ({"1-drop.sql": "DROP TABLE t;\n", "10-tables.sql": TABLES}, False),
+    ({"9_drop.sql": "DROP TABLE t;\n", "91_tables.sql": TABLES}, False),
+    ({"09_drop.sql": "DROP TABLE t;\n", "10_tables.sql": TABLES}, True),
 ])
 def test_a_drop_in_another_file_is_clean_up_only_when_it_certainly_runs_first(files, certain):
     result = run(files, stages=FakeStages())

@@ -184,8 +184,9 @@ are written by hand there (no live Oracle runs are authorised).
     changes a package changes its routines. `DROP` and `ALTER INDEX` change the table of a unique, bitmap or
     expression index that the upload creates.
   * A `DROP` that certainly runs before the `CREATE` is the usual clean-up and counts for nothing: earlier in the
-    same file, in a file that a script of the upload runs first, or, when no script runs either file, in a file of
-    the same folder with a lower leading number (`00_drop.sql`, `01_tables.sql`).
+    same file, in a file that some script of the upload runs, if every script that runs it runs the `CREATE` after it;
+    or, when no script runs either file, in a file of the same folder with a lower leading number (`00_drop.sql`,
+    `01_tables.sql`), if sorting by name gives the same order (not `9_drop.sql`, `10_tables.sql`).
   * A name that is not in the upload counts for nothing (unless the upload has synonyms: then any object). But when
     the upload has nothing of the schema that the statement names, an object of that name is taken to be meant.
   * A `REFERENCES` in such a statement also concerns the referenced table: that table keeps its result, and code
