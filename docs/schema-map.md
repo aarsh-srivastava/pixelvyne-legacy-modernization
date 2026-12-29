@@ -9,13 +9,60 @@ part of the schema-aware migration milestone; translation, routing and target pl
 {"legacy": "public", "hr": "hr_target"}
 ```
 
-* Kept with the project (`projects.schema_map`, with `projects.schema_map_version`). A new project
-  starts with the **upload schema to `public`**: `{"legacy": "public"}`, or the schema `ORACLE_USER`
-  names. The upload schema is the schema of every unqualified name in the uploaded files.
+* Kept with the project (`projects.schema_map`, with `projects.schema_map_version` and
+  `projects.schema_map_state`). A new project starts with the **upload schema to `public`**:
+  `{"legacy": "public"}`, or the schema `ORACLE_USER` names. With an empty `ORACLE_USER` it starts with no
+  map. The upload schema is the schema of every unqualified name in the uploaded files.
 * **Every run takes a snapshot** (`migration_runs.schema_map`) when it is created, and uses only that.
-  A map changed later never changes a run that is already queued, running or finished. Runs created
-  before schema maps existed have no snapshot (`null`) and used the upload schema to `public`.
+  Snapshots are never rewritten.
 * An Oracle schema that is **not in the map is never given a default**: its objects go to REVIEW.
+
+## The state: a run needs an established map
+
+| State | Meaning | Runs and fix checks |
+|---|---|---|
+| `established` | An engineer set or confirmed the map, or it came from a valid `ORACLE_USER` when the project was created. | allowed |
+| `unverified` | A map is stored, but nothing shows that it is right. | blocked |
+| `missing` | There is no map (`NULL`). | blocked |
+
+`app/schema/map_state.py` holds the rule. **A missing map is never read as a default**, and no map is worked
+out from a run's object ids.
+
+* Starting a run and submitting a fix answer 409 with the reason. The worker checks again before it takes the
+  lease, on every delivery and retry, and once more after it. What it refuses ends as `failed`, with the reason.
+* **Every queued run and every fix check needs a snapshot equal to the project's established map.** If the map
+  changed, start a new run. Maps are compared by their canonical contents: key order, spelling that normalises
+  to the same name, and the version number do not matter.
+* A run with no snapshot is never run or fix-checked: it may be one whose snapshot was lost.
+* `POST /projects/{id}/schema-map/confirm` with `{version, reason}` establishes the stored map as it is.
+  `PUT /projects/{id}/schema-map` establishes a new one. Both need the engineer role, and each stores its audit
+  event in the same transaction as the change. Reading a map never changes its state.
+
+### Migration 0007
+
+Revision 0006 gave every project a default map that nothing had shown to be right. Revision 0007 decides each
+project once, from the database alone, and records why (`audit_events`, action `schema_map_repair`):
+
+* A recorded change or confirmation is restored.
+* A project 0006 wrote gets `{schema: public}`, unverified, if its runs without a snapshot show exactly one
+  schema. Otherwise its map is missing, and the old map is kept in the audit entry.
+* Every other project keeps its map, unverified.
+
+After the upgrade, an engineer opens each blocked project and confirms or sets its map.
+
+These commands would lose data or let older code use an unconfirmed map, so they are refused. There is no override:
+
+| Command | Refused while |
+|---|---|
+| downgrade 0007 to 0006 | any project is missing or unverified (they are named) |
+| downgrade below 0006 | any run holds a snapshot |
+| downgrade below 0004 | any map decision is recorded in `audit_events` |
+| `--sql` scripts through 0007, or down through 0006 or 0004 | always: a script cannot check the data |
+
+A downgrade to 0006 does not bring back the column default that 0006 set, so older code that sends no map gets
+an error instead of an invented one. The check cannot stop a manual `DROP TABLE`, rows deleted by hand,
+`alembic stamp --purge`, or an older copy of the code. A revision that commits midway
+(`autocommit_block`) would break it.
 
 ## Rules (`app/schema/schema_map.py`)
 
@@ -32,7 +79,8 @@ Every problem is reported at once.
 ## Translation and routing (part B)
 
 A run, and every fix check of it, is analysed, translated and routed with the run's snapshot
-(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run the default map applies).
+(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run there is no map, and code that needs one raises
+`NoSchemaMapInUse`).
 A snapshot that no longer validates (for example, `ORACLE_USER` changed since the run was queued)
 fails the run before anything runs: "The run's schema map cannot be used: ...".
 
@@ -131,7 +179,7 @@ are written by hand there (no live Oracle runs are authorised).
 * **D1** `--schema-map FILE` on `migrate.py` and `record_generic.py` (the scripts that take any folder): a
   JSON object validated as `PUT /schema-map` validates it, in force for the whole run. Without it, the
   default map (upload schema to `public`), as before. `run_repair.py`, `run_validation.py` and
-  `run_edge_cases.py` run the fixed single-schema sample, so they keep the default.
+  `run_edge_cases.py` run the fixed single-schema sample, so they use the sample's map.
 * **D2** An upload with no object in the upload schema (`ORACLE_USER`) is not reinterpreted: each schema
   keeps its name and needs its own map entry. Readiness adds one warning saying so.
 * **D3** A routine or package with `AUTHID CURRENT_USER` goes to review when several schemas are in play
