@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     # Platform database (SQLAlchemy URL, managed by Alembic)
     APP_DATABASE_URL: str = "postgresql+psycopg://pixelvyne:pixelvyne@localhost:5432/pixelvyne"
 
+    # How long a migration (alembic upgrade) waits for another migration, or for a table in use,
+    # before it gives up and changes nothing.
+    MIGRATION_LOCK_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=600)
+
     # Target sandbox (plain libpq URL for psycopg)
     TARGET_DATABASE_URL: str = "postgresql://sandbox:sandbox@localhost:5433/target"
     # The target database's name, set on its own: run_repair.py's pre-flight and the deployer check
