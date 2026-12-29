@@ -31,6 +31,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
+from app.migration.member_calls import member_calls, no_argument_routines
 from app.migration.allow_list import (
     ALLOWED_FUNCTIONS,
     ALLOWED_WORDS,
@@ -273,6 +274,7 @@ class PackageSymbols:
     members: frozenset[str]
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
     invoker_rights: bool = False              # AUTHID CURRENT_USER: names resolve in the caller's schema
+    without_arguments: frozenset[str] = frozenset()   # members that a call without brackets can mean
 
 
 # The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name.
@@ -375,7 +377,8 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
                 assigned=assigned,
             )
     return PackageSymbols(name, variables, members, tuple(other_declarations),
-                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)))
+                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)),
+                          without_arguments=no_argument_routines(masked))
 
 
 def literal_value(source: str, package: PackageSymbols, variable: str) -> str:
@@ -562,6 +565,7 @@ def detect_features(
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)
+    _member_calls(masked, report, package and package.lower(), packages, names, columns)
     if references is not None:
         references = list(references)
         for detail in schema_map_findings(references):
@@ -926,14 +930,22 @@ def package_symbols(objects: Iterable) -> dict[str, PackageSymbols]:
             for o in own if getattr(o.type, "value", o.type) == "package"}
 
 
-def known_names(objects: Iterable) -> set[str]:
+class KnownNames(set):
+    """The names of ``known_names``; of these ``standalone`` are the functions and procedures outside packages, and
+    ``others`` the tables, views, sequences and packages."""
+
+    standalone: frozenset[str] = frozenset()
+    others: frozenset[str] = frozenset()
+
+
+def known_names(objects: Iterable) -> KnownNames:
     """Lower-case names an object's code may call or use: every uploaded object's name,
     each package member as ``pkg.member`` and bare ``member``, and the schemas. Routines and
     packages of another schema than the upload's are left out: deployed code cannot call them."""
     from app.schema.schema_map import upload_schema
 
     upload = upload_schema()
-    found: set[str] = set()
+    found, standalone, others = KnownNames(), set(), set()
     for obj in objects:
         schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()
         found.add(schema)
@@ -943,6 +955,9 @@ def known_names(objects: Iterable) -> set[str]:
         found.add(obj.name.lower())
         if getattr(obj, "package", None):
             found.add(f"{obj.package.lower()}.{obj.name.lower()}")
+        elif kind != "trigger":
+            (standalone if kind in ("function", "procedure") else others).add(obj.name.lower())
+    found.standalone, found.others = frozenset(standalone), frozenset(others)
     return found
 
 
@@ -1180,6 +1195,30 @@ def _recognised_at(report: FeatureReport, word: str) -> bool:
         word in re.findall(r"[A-Z_$#]+", (f.text or "").upper()) or f.feature in (word, _PART_OF.get(word))
         for f in report.findings
     )
+
+
+def _member_calls(masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols],
+                  names: Iterable[str] | None, columns: Mapping[str, str] | None) -> None:
+    """A package's routine called from outside the package by its bare name (PLS-00201 in Oracle)."""
+    from app.schema.schema_map import upload_schema
+
+    inside: set[str] = set()
+    if own in packages:                       # its own routines, variables, cursors, types and exceptions come first
+        symbols = packages[own]
+        inside = {*symbols.members, *symbols.variables,
+                  *(word.strip('"').lower() for d in symbols.other_declarations for word in d.split()[:2])}
+    outside = {member: pkg.name for name, pkg in sorted(packages.items()) if name != own
+               for member in pkg.members if member not in inside}
+    standalone = names.standalone if isinstance(names, KnownNames) else frozenset()
+    others = names.others if isinstance(names, KnownNames) else frozenset()
+    bare = {m for pkg in packages.values() for m in pkg.without_arguments} - others
+    column_names = {key.rsplit(".", 1)[-1].lower() for key in columns or ()}
+    for call in member_calls(masked, {m: p for m, p in outside.items() if m not in standalone}, bare, column_names,
+                             upload_schema()):
+        report.add("UNQUALIFIED_MEMBER_CALL", Handling.REVIEW, (
+            f"calls {call.written}, and the upload has a routine of that name only inside package {call.package}: "
+            f"from outside, Oracle finds it only as {call.package}.{call.member} (PLS-00201). A synonym could make "
+            "this valid, but PixelVyne does not follow synonyms"), line_of(masked, call.start), call.written)
 
 
 def _package_references(
