@@ -430,6 +430,8 @@ _PATTERNS: list[tuple[str, Handling, re.Pattern, str]] = [
         r"\b(?:MONTHS_BETWEEN|NEXT_DAY|LISTAGG|NVL2|INSTR|SYS_GUID|REGEXP_\w+)\s*\(", re.I),
      "Oracle-only function"),
     # Never converted automatically (D5).
+    ("COMPOUND_TRIGGER", Handling.REVIEW, re.compile(r"\bCOMPOUND\s+TRIGGER\b", re.I),
+     "compound trigger (several timing points in one trigger)"),
     ("DYNAMIC_SQL", Handling.REVIEW, re.compile(r"\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\s*\.", re.I),
      "dynamic SQL (EXECUTE IMMEDIATE / DBMS_SQL)"),
     ("AUTONOMOUS_TRANSACTION", Handling.REVIEW, re.compile(r"\bPRAGMA\s+AUTONOMOUS_TRANSACTION\b", re.I),
@@ -629,7 +631,8 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
 
 _QUOTED_ANYWHERE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
-    r"(TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+    r"(TABLE|VIEW|SEQUENCE)(?:\s+|(?=\"))(?:IF\s+NOT\s+EXISTS(?:\s+|(?=\")))?"
+    r"(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
 
 
 def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:

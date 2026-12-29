@@ -108,7 +108,8 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table.
   A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
   (`UNSUPPORTED_TABLE`). A table is not stopped only because its trigger is: the trigger and the code that
-  fires it are.
+  fires it are. That includes a compound trigger (always `COMPOUND_TRIGGER`, for review) and an `INSTEAD OF`
+  trigger on a nested table of a view.
 * **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
   routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
   changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE

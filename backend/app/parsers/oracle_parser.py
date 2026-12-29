@@ -50,12 +50,24 @@ CREATE_PATTERN = re.compile(
         TABLE |
         SEQUENCE
     )
-    \s+
+    (?:\s+|(?="))                               # TABLE"T": a quoted name needs no space before it
+    (?P<guard>IF\s+NOT\s+EXISTS(?:\s+|(?=")))?
     (?:(?P<schema>"[^"]+"|[\w$#]+)\s*\.\s*)?   # CREATE legacy.x: the schema, if written (v11)
     (?P<name>"[^"]+"|[\w$#]+)
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+
+
+def _plain_head(statement: str, match: re.Match) -> str:
+    """The statement with its CREATE head written the usual way, so that every later reader finds the name:
+    a space before it, and IF NOT EXISTS (which changes nothing here) blanked. No line moves."""
+    start = match.start("schema") if match.group("schema") else match.start("name")
+    head = statement[:start]
+    if match.group("guard"):
+        head = head[:match.start("guard")] + " " * len(match.group("guard"))
+    return head + ("" if head[-1].isspace() else " ") + statement[start:]
+
 
 PLSQL_TYPES = {"PACKAGE BODY", "PACKAGE", "FUNCTION", "PROCEDURE", "TRIGGER"}
 
@@ -473,17 +485,24 @@ def extract_dependencies(
 
 _TRIGGER_ID = r'(?:"[^"]+"|[\w$#]+)'
 _TRIGGER_EVENT = rf"(?:INSERT|DELETE|UPDATE(?:\s*OF\s*{_TRIGGER_ID}(?:\s*,\s*{_TRIGGER_ID})*)?)"
-#: A DML trigger's header, word by word: name, timing, events, ON, table. Read this way ON needs no space
-#: around it (ON"LONE", or ONlone where a comment was removed) and a column onhand is not ON hand. Of two
-#: readings the longer name wins, so a word that stands alone is never cut.
+#: A DML trigger's header, word by word: name, options, timing (FOR: a compound trigger), events, ON, table or
+#: view, which may follow NESTED TABLE column OF. Read this way ON needs no space around it (ON"LONE", or
+#: ONlone where a comment was removed) and a column onhand is not ON hand. Of two readings the longer name
+#: wins, so a word that stands alone is never cut.
 _TRIGGER_HEADER = re.compile(
-    rf"\A[^';]*?\bTRIGGER\s*{_TRIGGER_ID}(?:\s*\.\s*{_TRIGGER_ID})?\s*(?P<timing>BEFORE|AFTER|INSTEAD\s*OF)"
+    rf"\A[^';]*?\bTRIGGER\s*{_TRIGGER_ID}(?:\s*\.\s*{_TRIGGER_ID})?"
+    r"(?:\s*SHARING\s*=\s*(?:METADATA|NONE)\b)?(?:\s*DEFAULT\s+COLLATION\s+[\w$#]+)?"
+    rf"\s*(?P<timing>BEFORE|AFTER|INSTEAD\s*OF|FOR)"
     rf"\s*(?P<events>{_TRIGGER_EVENT}(?:\s*OR\s*{_TRIGGER_EVENT})*)"
-    rf"\s*ON\s*(?P<table>{_TRIGGER_ID})(?:\s*\.\s*(?P<second>{_TRIGGER_ID}))?",
+    rf"\s*ON\s*(?:NESTED\s*TABLE\s*{_TRIGGER_ID}\s*OF\s*)?(?P<table>{_TRIGGER_ID})(?:\s*\.\s*(?P<second>{_TRIGGER_ID}))?",
     re.IGNORECASE,
 )
 #: One event of that header, up to the next one or the end.
 _ONE_TRIGGER_EVENT = re.compile(rf"({_TRIGGER_EVENT})\s*(?:OR\s*(?={_TRIGGER_EVENT})|$)", re.IGNORECASE)
+
+
+#: One timing point of a compound trigger: BEFORE STATEMENT IS, AFTER EACH ROW IS, ...
+_COMPOUND_SECTION = re.compile(r"\b(BEFORE|AFTER|INSTEAD\s+OF)\s+(STATEMENT|EACH\s+ROW)\s+(?:IS|AS)\b", re.IGNORECASE)
 
 
 def extract_trigger_metadata(source: str) -> dict | None:
@@ -491,10 +510,12 @@ def extract_trigger_metadata(source: str) -> dict | None:
 
     Returns the table reference, timing, DML events, UPDATE OF columns,
     and row-level setting. Canonical table resolution happens separately.
+    A compound trigger has several timing points: its first one is given, and it is
+    row-level when any of them is. It has no conversion rule (features.py: review).
     """
 
     trigger_match = _TRIGGER_HEADER.search(source) or re.search(
-        # any other header (a compound, DDL or system trigger, or an option in front)
+        # any other header (a DDL or system trigger)
         r"\b(?P<timing>BEFORE|AFTER|INSTEAD\s+OF)\b"
         r"(?P<events>.*?)"
         r'\bON(?:\s+|(?="))'
@@ -507,7 +528,12 @@ def extract_trigger_metadata(source: str) -> dict | None:
     if not trigger_match:
         return None
 
-    timing = re.sub(r"\s+", "", trigger_match.group("timing").lower()).replace("insteadof", "instead_of")
+    timing, for_each_row = trigger_match.group("timing"), re.search(r"\bFOR\s+EACH\s+ROW\b", source, re.IGNORECASE)
+    if timing.upper() == "FOR":
+        sections = _COMPOUND_SECTION.findall(_blank_strings(source))
+        timing = sections[0][0] if sections else "AFTER"
+        for_each_row = any(level.upper() != "STATEMENT" for _, level in sections)
+    timing = re.sub(r"\s+", "", timing.lower()).replace("insteadof", "instead_of")
 
     if timing not in {"before", "after", "instead_of"}:
         return None
@@ -564,9 +590,7 @@ def extract_trigger_metadata(source: str) -> dict | None:
         "timing": timing,
         "events": events,
         "update_columns": update_columns,
-        "for_each_row": bool(
-            re.search(r"\bFOR\s+EACH\s+ROW\b", source, re.IGNORECASE)
-        ),
+        "for_each_row": bool(for_each_row),
     }
 
 
@@ -1375,7 +1399,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                     "name": name,
                     "declared": oracle_canonical(match.group("name")),
                     "kind": kind,
-                    "source": statement.strip(),
+                    "source": _plain_head(statement, match).strip(),
                     "filename": filename,
                     "line": line,
                 }
