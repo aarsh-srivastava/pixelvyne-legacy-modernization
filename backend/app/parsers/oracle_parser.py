@@ -16,6 +16,7 @@ from typing import Iterable
 from app.config import settings
 from app.contracts import (
     IRObject,
+    MigrationInputError,
     ObjectType,
     Param,
     ParamMode,
@@ -27,7 +28,7 @@ from app.contracts import (
     parse_object_id,
     TriggerInfo,
 )
-from app.parsers.statements import SourceStatement, described, scan
+from app.parsers.statements import SourceStatement, changes_no_object, described, needs_slash, scan
 from app.migration.features import mask_oracle
 
 DEFAULT_SCHEMA = default_schema(settings.ORACLE_USER)
@@ -1338,7 +1339,7 @@ class UnreadStatement:
     """A statement of the upload that became no object, or did so only ``partly``. ``what``: its kind in words
     (ALTER TABLE); ``names``: the name it is about, as written; ``text``: its first line without strings, rows
     or passwords; ``lines``: where it starts, several for the grants, comments and rows of one table;
-    ``unclosed``: a string or comment in it runs to the end of the file; ``dash``: a SQL*Plus command that ends
+    ``dash``: a SQL*Plus command that ends
     in a dash, with a statement or comment on the next line, which is read; ``skipped``: the same with other text,
     which is not read."""
 
@@ -1348,7 +1349,6 @@ class UnreadStatement:
     names: tuple[str, ...]
     text: str
     partly: bool = False
-    unclosed: bool = False
     dash: bool = False
     skipped: bool = False
 
@@ -1358,25 +1358,78 @@ _COUNTED = re.compile(r"(?:INSERT|UPDATE|DELETE|MERGE|SELECT|GRANT|REVOKE|CALL|E
 
 
 def _unread_statements(filename: str, statements: list[SourceStatement],
-                       read: dict[tuple[int, str, str], int]) -> list[UnreadStatement]:
-    """The statements that are no object of the parser. ``read``: (line, kind, name) of each CREATE it found
-    -> the last line it took for that object."""
+                       read: dict[tuple[int, str, str], int]) -> tuple[list[UnreadStatement], list[str], list[dict]]:
+    """(the statements that are no object of the parser, why the upload must be refused, package halves).
+
+    ``read``: (line, kind, name) of each CREATE it found -> the last line it took for that object. Refused is what
+    leaves open where a statement ends, or would lose an object: a warning beside a result that passes is not
+    enough there. A package's specification and body may share a statement; the second is a half."""
     found: dict[object, UnreadStatement] = {}
+    refused: list[str] = []
+    halves: list[dict] = []
+    second: SourceStatement | None = None                    # the last statement, if it is the second half
     for number, statement in enumerate(statements):
         match = CREATE_PATTERN.match(statement.code.lstrip()) if statement.command is None else None
+        if match and statement.behind and statement.behind is not second and _other_half(statement.behind, match):
+            second = statement
+            halves.append({"kind": get_object_kind(match), "name": match.group("name"), "schema": match.group("schema"),
+                           "line": statement.line})
+            continue
+        place = f"{filename} line {statement.line}: "
+        if statement.behind and not _harmless_after_package(statement):
+            what, before = "another CREATE" if match else described(statement)[0], _unit_name(statement.behind)
+            missing = 'a "/" on a line of its own' if needs_slash(statement.behind) else 'a ";"'
+            refused.append(f"{place}{what} follows {before} without {missing} between them, so "
+                           + ("an object would be lost" if match else f"it is not clear where {before} ends"))
+            continue
+        if statement.unclosed:
+            refused.append(f"{place}{described(statement)[0]}: a string, quoted name or comment in it is never closed, "
+                           "so it is not clear what the rest of the file holds")
+            continue
         # taken out, so that a second CREATE of the same name on the line is not covered by the first
         end = read.pop((statement.line, get_object_kind(match), oracle_canonical(match.group("name"))), None) if match else None
         partly = end is not None and end < statement.end
-        if end is not None and not partly and not statement.unclosed:
+        if end is not None and not partly:
+            continue
+        # not if the parser took it under another name: a comment behind the name joins it to the next word (#60)
+        if match and end is None and not any(at[:2] == (statement.line, get_object_kind(match)) for at in read):
+            refused.append(f"{place}PixelVyne cannot read {_unit_name(statement)} as a statement of its own, so an object "
+                           "would be lost. Start each statement on a new line, with no comment in its first words")
             continue
         what, names, text = described(statement)
-        key = (what, names) if _COUNTED.match(what) and not (statement.unclosed or statement.dash or statement.skipped) else number
+        key = (what, names) if _COUNTED.match(what) and not (statement.dash or statement.skipped) else number
         if key in found:
             found[key] = replace(found[key], lines=(*found[key].lines, statement.line))
         else:
-            found[key] = UnreadStatement(filename, (statement.line,), what, names, text, partly, statement.unclosed,
-                                         statement.dash, statement.skipped)
-    return list(found.values())
+            found[key] = UnreadStatement(filename, (statement.line,), what, names, text, partly, statement.dash,
+                                         statement.skipped)
+    return list(found.values()), refused, halves
+
+
+def _harmless_after_package(statement: SourceStatement) -> bool:
+    """A grant, COMMIT or SHOW ERRORS behind a package: it can be no part of the package and changes no object, so
+    a warning is enough. What follows it is still checked against the package."""
+    before = CREATE_PATTERN.match(statement.behind.code.lstrip())
+    return bool(before and get_object_kind(before).startswith("PACKAGE") and changes_no_object(statement))
+
+
+def _unit_name(statement: SourceStatement) -> str:
+    """``function f``, or the kind of a statement PixelVyne does not read."""
+    match = CREATE_PATTERN.match(statement.code.lstrip())
+    return f"{get_object_kind(match).lower()} {oracle_canonical(match.group('name')).lower()}" if match else described(statement)[0]
+
+
+def _other_half(statement: SourceStatement, match: re.Match) -> bool:
+    """Is one the specification and the other the body of the same package?"""
+    before = CREATE_PATTERN.match(statement.code.lstrip())
+    if not before or {get_object_kind(before), get_object_kind(match)} != {"PACKAGE", "PACKAGE BODY"}:
+        return False
+    return [oracle_canonical(m.group("name")) for m in (before, match)].count(oracle_canonical(match.group("name"))) == 2 \
+        and _schema_of(before.group("schema")) == _schema_of(match.group("schema"))
+
+
+def _schema_of(written: str | None) -> str:
+    return UPLOAD_SCHEMA if written is None else oracle_canonical(written)
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
@@ -1416,13 +1469,16 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
     An upload may hold several schemas: each object keeps the schema its CREATE names (the upload
     schema when it names none). Raises AmbiguousSchemaError when two spellings of a schema fold to
     one (HR and "Hr"), and DuplicateDefinitionError when an object is defined more than once in
-    one schema (legacy.employees and hr.employees are two objects).
+    one schema (legacy.employees and hr.employees are two objects). Raises MigrationInputError when it is not clear
+    where a statement ends, or an object would be lost for that reason (_unread_statements).
     """
 
     discovered: list[dict] = []
     spellings: dict[str, SchemaSpelling] = {}       # canonical schema -> first CREATE naming it
     unusable: list[SchemaSpelling] = []
     unread: list[UnreadStatement] = []
+    refused: list[str] = []
+    halves: list[dict] = []
 
     # First pass: discover object declarations.
     for filename, content in sources.items():
@@ -1464,7 +1520,11 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                 }
             )
 
-        unread += _unread_statements(filename, statements, read)
+        listed, unclear, second = _unread_statements(filename, statements, read)
+        unread += listed
+        refused += unclear
+        halves += [{"kind": h["kind"], "schema_id": normalize_name(h["schema"] or DEFAULT_SCHEMA), "name": normalize_name(h["name"]),
+                    "source": "", "filename": filename, "line": h["line"]} for h in second]
 
     folded: dict[str, list[SchemaSpelling]] = defaultdict(list)
     for canonical, spelling in spellings.items():
@@ -1482,6 +1542,8 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
     duplicates = _find_duplicates(discovered)
     if duplicates:
         raise DuplicateDefinitionError(duplicates)
+    refused += [f"{twice.places[-1].file} line {twice.places[-1].line}: another CREATE defines {twice.object_id} a "
+                "second time" for twice in _find_duplicates(discovered + halves)]
 
     known_objects = {item["name"] for item in discovered}
 
@@ -1609,6 +1671,10 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         (obj.object_id, f"{obj.name} in {obj.source_file}")
         for obj in objects
     )
+
+    if refused:                    # last, so that what can be said more exactly is said first
+        more = f"; and {len(refused) - 5} more" if len(refused) > 5 else ""
+        raise MigrationInputError("; ".join(refused[:5]) + more + ". Nothing was migrated.")
 
     synonyms = _declared_synonyms(sources, {DEFAULT_SCHEMA, *declared_schemas})
     reference_notes = resolve_object_dependencies(objects, declared_names, declared_schemas, synonyms)

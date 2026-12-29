@@ -208,10 +208,7 @@ def _unread_findings(unread: Iterable, objects: list[IRObject]) -> list[Readines
         own = named.get((path[-2] if len(path) > 1 else upload_schema(), path[-1])) if path else None
         lines = ", ".join(map(str, u.lines[:20])) + (f" and {len(u.lines) - 20} more" if len(u.lines) > 20 else "")
         many = f" ({len(u.lines)} statements, on lines {lines})" if len(u.lines) > 1 else ""
-        if u.unclosed:
-            said = ("a string, quoted name or comment in this statement is never closed, so PixelVyne cannot tell "
-                    "what the rest of the file holds")
-        elif u.dash:
+        if u.dash:
             said = ("this command ends in a dash, so SQL*Plus takes the next line as part of it and never runs that "
                     "line; PixelVyne reads the line as a statement of its own")
         elif u.skipped:

@@ -171,6 +171,11 @@ are written by hand there (no live Oracle runs are authorised).
   names, else on the first of the file. It stops nothing, so a person has to judge what the missing statement
   means. **Open:** a table whose `ALTER TABLE ... ADD CONSTRAINT` was not read still ends `passed`, with the warning
   beside it. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
+* **An unclear end of a statement refuses the upload**, with the file and line: code after a PL/SQL unit without a
+  line with only `/` between them, another statement after SQL without its `;`, a string or comment that is never
+  closed, and a `CREATE` that would be lost for another reason. Oracle's tools take such text as one statement. Two
+  things may follow without a `/`: the other half of the same package, and behind a package a `GRANT`, `REVOKE`,
+  `COMMIT` or display command, which is only listed. A `SELECT` after SQL without its `;` is not noticed.
 * **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
   one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
 * **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is

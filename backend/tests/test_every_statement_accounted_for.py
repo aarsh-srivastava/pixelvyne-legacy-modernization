@@ -14,7 +14,7 @@ from app.contracts import MigrationInputError, SourceFile
 from app.contracts.readiness import FindingCode
 from app.orchestration.pipeline import analyse
 from app.parsers.oracle_parser import parse_sources_detailed
-from app.parsers.statements import source_statements
+from app.parsers.statements import scan, source_statements
 from tests.test_foreign_key_isolation import FakeStages, files, passed, routine, run
 
 EMP = "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, n NUMBER(4));\n"
@@ -25,6 +25,13 @@ def findings(*files: str):
     """[(object, file, line, detail)] of the statements nobody read."""
     sources = [SourceFile.of(f"{i}.sql", text) for i, text in enumerate(files, 1)]
     return [f for f in analyse(sources).readiness.findings if f.detail.startswith("STATEMENT_NOT_READ")]
+
+
+def refused(text: str) -> str:
+    """Why the upload is refused; every place in it is a file and a line."""
+    with pytest.raises(MigrationInputError, match=r"^1\.sql line \d+: .*Nothing was migrated\.$") as error:
+        parse_sources_detailed({"1.sql": text})
+    return str(error.value)
 
 
 def unread(text: str) -> list[tuple[str, int]]:
@@ -117,15 +124,47 @@ def test_force_belongs_to_views_only():
 
 # ================================================================== 3. a statement hidden by another one
 
-@pytest.mark.parametrize("text, lost", [
-    ("CREATE TABLE a (x NUMBER); CREATE TABLE b (x NUMBER);", [("CREATE TABLE", 1)]),
-    ("CREATE TABLE a (x NUMBER)\n\nCREATE TABLE b (x NUMBER);", [("CREATE TABLE", 3)]),
-    (F.replace("/\n", "") + "CREATE TABLE b (x NUMBER);", [("CREATE TABLE", 7)]),
-    (F.replace("/\n", "") + "GRANT EXECUTE ON f TO bob;", [("GRANT", 7)]),
-    (EMP + "INSERT INTO emp VALUES (1, 1); CREATE TABLE b (x NUMBER);", [("INSERT", 2)]),
+@pytest.mark.parametrize("text, said", [
+    ("CREATE TABLE a (x NUMBER); CREATE TABLE b (x NUMBER);", "line 1: PixelVyne cannot read table b as a statement of its own"),
+    ("CREATE TABLE a (x NUMBER); CREATE TABLE a (x NUMBER, y NUMBER);", "line 1: PixelVyne cannot read table a as a statement of its own"),
+    ("CREATE TABLE a (x NUMBER)\n\nCREATE TABLE b (x NUMBER);", 'line 3: another CREATE follows table a without a ";"'),
+    ("CREATE VIEW v AS SELECT 1 x FROM dual\n" + F, 'line 2: another CREATE follows view v without a ";"'),
+    ("CREATE SEQUENCE s\nCREATE TABLE b (x NUMBER);", 'line 2: another CREATE follows sequence s without a ";"'),
+    ("CREATE TABLE a (x NUMBER)\nALTER TABLE a ADD CONSTRAINT c CHECK (x > 0);", 'line 2: ALTER TABLE follows table a without a ";"'),
+    ("CREATE TABLE a (x NUMBER)\nINSERT INTO a VALUES (1);", 'line 2: INSERT follows table a without a ";"'),
+    ("CREATE TABLE a (x NUMBER)\n@x.sql\nCOMMIT;", 'line 2: @ follows table a without a ";"'),
+    ("CREATE TABLE a (x NUMBER)\nBEGIN\n  NULL;\nEND;\n/", 'line 2: anonymous block follows table a without a ";"'),
+    ("CREATE TABLE a (x NUMBER);\nGRANT SELECT ON a TO bob\nALTER TABLE a ADD (y NUMBER);",
+     'line 3: ALTER TABLE follows GRANT without a ";"'),
+    ("CREATE TABLE a (x NUMBER)\nCOMMENT ON TABLE a IS 'x';", 'line 2: COMMENT ON TABLE follows table a without a ";"'),
+    (F.replace("/\n", "") + "CREATE TABLE b (x NUMBER);", 'line 7: another CREATE follows function f without a "/"'),
+    (F.replace("/\n", "") + "GRANT EXECUTE ON f TO bob;", 'line 7: GRANT follows function f without a "/"'),
+    ("CREATE TYPE t AS OBJECT (a NUMBER);\n" + F, 'line 2: another CREATE follows CREATE TYPE without a "/"'),
 ])
-def test_a_statement_read_as_part_of_another_is_listed(text, lost):
-    assert unread(text) == lost
+def test_a_statement_read_as_part_of_another_refuses_the_upload(text, said):
+    """To Oracle's tools both are one statement. Which part belongs to which is a guess, and the object in front
+    could pass, so a warning is not enough (#68 refuses the same for routines and packages)."""
+    assert said in refused(EMP + text) or said in refused(text)
+
+
+def test_a_statement_of_its_own_on_a_shared_line_is_only_listed():
+    assert unread(EMP + "INSERT INTO emp VALUES (1, 1); CREATE TABLE b (x NUMBER);") == [("INSERT", 2)]
+
+
+@pytest.mark.parametrize("text", [
+    "CREATE TABLE b (\nbegin DATE,\nexec NUMBER\n);", "ALTER TABLE emp\n  DROP COLUMN n;",
+    "ALTER USER u\n  GRANT CONNECT THROUGH v;", "GRANT\n  ALTER USER, CREATE TABLE TO x;",
+    "MERGE INTO emp USING dual ON (1 = 1) WHEN MATCHED THEN\nUPDATE SET n = 1\nDELETE WHERE n = 2;",
+    "EXPLAIN PLAN FOR\nINSERT INTO emp VALUES (1, 1);", "ALTER TABLE emp DROP PRIMARY KEY CASCADE\nDROP INDEX;",
+    "CREATE TRIGGER t AFTER\nCREATE ON SCHEMA\nBEGIN\n  NULL;\nEND;\n/",
+    "CREATE TRIGGER t BEFORE\nCREATE OR ALTER ON SCHEMA\nBEGIN\n  NULL;\nEND;\n/",
+    "CREATE TRIGGER t BEFORE INSERT ON emp\nBEGIN\nINSERT INTO emp VALUES (1, 1);\nDELETE FROM emp;\nEND;\n/",
+    "CREATE FUNCTION g RETURN NUMBER IS\nBEGIN\n  EXECUTE IMMEDIATE '\nCREATE TABLE zz (a NUMBER)';"
+    " /*\nCREATE TABLE y (a NUMBER); */\n  RETURN 1;\nEND;\n/",
+])
+def test_words_that_start_a_statement_may_stand_inside_one(text):
+    assert len(list(source_statements(text))) == 1
+    parse_sources_detailed({"1.sql": EMP + text + "\n"})
 
 
 TRIGGER = "CREATE TRIGGER trg BEFORE INSERT ON emp FOR EACH ROW\nBEGIN\n  IF 1 = 1 THEN\n    NULL;\n  END IF;\nEND;\n"
@@ -140,19 +179,36 @@ PACKAGE = ("CREATE PACKAGE BODY p IS\n  PROCEDURE a IS\n  BEGIN\n    NULL;\n  EN
     ("INSERT INTO emp VALUES (1, 1);", "INSERT"), ("UPDATE emp SET n = 1;", "UPDATE"), ("SELECT 1 FROM dual;", "SELECT"),
     ("DECLARE\n  x NUMBER;\nBEGIN\n  NULL;\nEND;\n/", "anonymous block"), ("ALTER TABLE emp ADD (z NUMBER);", "ALTER TABLE"),
     ("COMMENT ON TABLE emp IS 'x';", "COMMENT ON TABLE"), ("CREATE TABLE b (x NUMBER);", "CREATE TABLE"), ("@x.sql", "@")])
-def test_code_after_a_unit_without_its_slash_is_listed(unit, after, what):
-    parsed = parse_sources_detailed({"1.sql": EMP + unit + after + "\n"})
+def test_code_after_a_unit_without_its_slash_refuses_the_upload(unit, after, what):
     line = (EMP + unit).count("\n") + 1
-    # after a block the parser does find a CREATE; after a routine it takes it for part of the routine
-    read = any(o.object_id == "table:legacy.b" and parsed.locations[o.object_id].line == line for o in parsed.objects)
-    assert read != ((what, line) in [(u.what, u.lines[-1]) for u in parsed.unread])
+    assert f"line {line}: {'another CREATE' if what == 'CREATE TABLE' else what} follows" in refused(EMP + unit + after + "\n")
+
+
+SPEC = "CREATE PACKAGE p IS\n  PROCEDURE a;\n  PROCEDURE b;\nEND;\n"
+
+
+def test_the_two_halves_of_a_package_need_no_slash_between_them():
+    for text in (SPEC + PACKAGE, PACKAGE + SPEC, SPEC + "/\n" + PACKAGE):
+        parsed = parse_sources_detailed({"1.sql": EMP + text})
+        assert parsed.unread == () and "package:legacy.p" in {o.object_id for o in parsed.objects}
+    assert "line 20: another CREATE" in refused(SPEC + PACKAGE + "/\n" + PACKAGE)
+    assert "line 5: another CREATE follows package p" in refused(SPEC + PACKAGE.replace("BODY p", "BODY q"))
+    assert "line 19: another CREATE follows package" in refused(SPEC + PACKAGE + SPEC)
+
+
+@pytest.mark.parametrize("after", ["GRANT EXECUTE ON p TO bob;", "COMMIT;", "SHOW ERRORS"])
+def test_what_changes_no_object_may_follow_a_package(after):
+    text = EMP + PACKAGE + after + "\n"
+    assert unread(text) == [(after.split()[0].strip(";"), 16)]
+    assert "line 17: another CREATE follows package body p" in refused(text + F)
+    assert "line 17: ALTER TABLE follows package body p" in refused(text + "ALTER TABLE emp ADD (z NUMBER);\n")
 
 
 @pytest.mark.parametrize("unit", [TRIGGER, NESTED])
 @pytest.mark.parametrize("after, what", [
     ("BEGIN\n  NULL;\nEND;\n/", "anonymous block"), ("EXEC f", "EXEC"), ("FROBNICATE x;", "FROBNICATE")])
-def test_anything_after_a_finished_routine_without_its_slash_is_listed(unit, after, what):
-    assert unread(EMP + unit + after + "\n") == [(what, (EMP + unit).count("\n") + 1)]
+def test_anything_after_a_finished_routine_without_its_slash_refuses_the_upload(unit, after, what):
+    assert f"line {(EMP + unit).count(chr(10)) + 1}: {what} follows" in refused(EMP + unit + after + "\n")
 
 
 def test_a_unit_with_its_slash_is_one_statement():
@@ -173,21 +229,19 @@ def test_an_object_cut_short_is_listed():
     assert "only in part" in finding.detail
 
 
-def test_text_after_a_string_that_never_ends_is_listed():
+def test_a_string_that_never_ends_refuses_the_upload():
     text = EMP + "COMMENT ON TABLE emp IS 'oops;\nCREATE TABLE b (x NUMBER);\n"
-    assert unread(text) == [("COMMENT ON TABLE", 2)]
-    [finding] = findings(text)
-    assert "never closed" in finding.detail
+    assert "line 2: COMMENT ON TABLE: a string, quoted name or comment in it is never closed" in refused(text)
 
 
-def test_a_comment_that_never_ends_is_listed():
+def test_a_comment_that_never_ends_refuses_the_upload():
     text = EMP + "/* CREATE TABLE b (x NUMBER);\n"
-    assert unread(text) == [("unclosed comment", 2)] and "never closed" in findings(text)[0].detail
+    assert "line 2: unclosed comment" in refused(text)
 
 
-def test_a_text_that_never_ends_inside_a_read_object_is_listed_too():
+def test_a_text_that_never_ends_inside_a_read_object_refuses_the_upload_too():
     text = EMP + "CREATE VIEW v AS SELECT 'oops x FROM emp;\nGRANT SELECT ON v TO bob;\n"
-    assert "never closed" in findings(text)[0].detail
+    assert "line 2: CREATE VIEW: " in refused(text)
 
 
 # ================================================================== 4. the findings
@@ -289,10 +343,10 @@ def test_a_case_in_the_declarations_does_not_end_the_unit(head, declared, word):
 
 @pytest.mark.parametrize("line", ["col NUMBER;", "SHOW ERRORS", "SET DEFINE OFF", "COMMIT;", "run"])
 def test_no_line_is_taken_out_after_a_unit_without_its_slash(line):
-    """Where only the scanner's own reading says that the unit is over, a line is reported and stays."""
-    parsed = parse_sources_detailed({"1.sql": F.replace("/\n", "") + line + "\n"})
-    assert [u.lines for u in parsed.unread] == [(7,)]
-    assert line in parsed.objects[0].source_code
+    """Where only the scanner's own reading says that the unit is over, the upload is refused."""
+    text = F.replace("/\n", "") + line + "\n"
+    assert "line 7: " in refused(text)
+    assert line in scan(text)[1]
 
 
 @pytest.mark.parametrize("command", ["REM -------", "PROMPT ---- tables -", "SET UNDERLINE -", "REM a -\nREM b -"])
@@ -344,23 +398,34 @@ def test_the_known_rest_of_a_command_gives_no_warning(text):
 
 
 @pytest.mark.parametrize("text, lost", [
-    (F.replace("END;\n/", "END; INSERT INTO emp VALUES (1, 1);\n/"), [("INSERT", 6)]),
-    ("CREATE FUNCTION g RETURN NUMBER IS BEGIN RETURN 1; END; CREATE TABLE q (x NUMBER);\n", [("CREATE TABLE", 1)]),
     (EMP + "SET ECHO OFF; ALTER TABLE emp ADD (z NUMBER);\n", [("ALTER TABLE", 2)]),
     (EMP + "SET SQLPROMPT 'a;b'\n", []),
     (EMP + "COMMIT\nALTER TABLE emp ADD (z NUMBER);\n", [("ALTER TABLE", 3)]),
     (EMP + "COMMIT nonsense;\n", [("COMMIT", 2)]),
     (EMP + "ROLLBACK TO SAVEPOINT a;\nSAVEPOINT b;\nSET TRANSACTION READ ONLY;\nCOMMIT COMMENT 'x';\n", []),
-    ("CREATE TABLE a (x NUMBER); CREATE TABLE a (x NUMBER, y NUMBER);\n", [("CREATE TABLE", 1)]),
-    (PACKAGE + "EXEC a\n", [("EXEC", 15)]),
-    (PACKAGE + "BEGIN\n  p.a;\nEND;\n/\n", [("anonymous block", 15)]),
-    ("CREATE PACKAGE p IS\n  PROCEDURE a;\nEND;\nEXEC p.a\n", [("EXEC", 4)]),
-    ("CREATE TRIGGER c FOR INSERT ON emp COMPOUND TRIGGER\n  AFTER STATEMENT IS\n  BEGIN\n    NULL;\n  END AFTER STATEMENT;\n"
-     "END;\nBEGIN\n  NULL;\nEND;\n/\n", [("anonymous block", 7)]),
     ("\ufeff" + EMP, []),
 ])
-def test_what_shares_a_line_or_follows_without_a_slash_is_listed(text, lost):
+def test_what_shares_a_line_is_listed(text, lost):
     assert unread(text) == lost
+
+
+@pytest.mark.parametrize("text, said", [
+    (F.replace("END;\n/", "END; INSERT INTO emp VALUES (1, 1);\n/"), "line 6: INSERT follows function f"),
+    ("CREATE FUNCTION g RETURN NUMBER IS BEGIN RETURN 1; END; CREATE TABLE q (x NUMBER);\n", "line 1: another CREATE follows function g"),
+    (PACKAGE + "EXEC a\n", "line 15: EXEC follows package body p"),
+    (PACKAGE + "BEGIN\n  p.a;\nEND;\n/\n", "line 15: anonymous block follows package body p"),
+    ("CREATE PACKAGE p IS\n  PROCEDURE a;\nEND;\nEXEC p.a\n", "line 4: EXEC follows package p"),
+    ("CREATE TRIGGER c FOR INSERT ON emp COMPOUND TRIGGER\n  AFTER STATEMENT IS\n  BEGIN\n    NULL;\n  END AFTER STATEMENT;\n"
+     "END;\nBEGIN\n  NULL;\nEND;\n/\n", "line 7: anonymous block follows trigger c"),
+])
+def test_what_follows_a_unit_on_its_line_or_without_a_slash_refuses_the_upload(text, said):
+    assert said in refused(text)
+
+
+def test_a_file_with_old_mac_line_ends_is_read():
+    """Without a line feed the first REM took the whole file, and it came out empty without a word."""
+    parsed = parse_sources_detailed({"1.sql": ("REM all\n" + EMP + F + "GRANT SELECT ON emp TO x;\n").replace("\n", "\r")})
+    assert len(parsed.objects) == 2 and [(u.what, u.lines) for u in parsed.unread] == [("GRANT", (10,))]
 
 
 def test_a_create_after_a_command_on_the_same_line_is_read():

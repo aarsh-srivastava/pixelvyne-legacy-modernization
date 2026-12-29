@@ -14,6 +14,10 @@ command is one line, and only where a statement could start.
 ``scan`` also gives the text without the SQL*Plus commands, for the parser. It takes a line out only where a file, a
 slash or the semicolon of a SQL statement leaves no doubt that a new statement starts. Where only ``_Blocks`` says
 that a PL/SQL unit is over, a command stays in the text and is listed: a declaration can look like one (``col``).
+
+What follows a PL/SQL unit without a slash between them, or other SQL without a semicolon, says so (``behind``): to
+Oracle's tools it is all one statement, and where the first one ends is only worked out here. oracle_parser refuses
+such an upload.
 """
 
 from __future__ import annotations
@@ -61,7 +65,11 @@ _TOKEN = re.compile(
     r"|'(?:''|[^'])*(?:'|\Z)"
     r"|\"[^\"]*(?:\"|\Z)"
     r"|(?P<slash>(?<=\n)[ \t]*/(?=[ \t\r]*(?:\n|\Z)))"
-    r"|(?P<create>(?<=\n)[ \t]*CREATE(?=\s))"
+    r"|(?P<create>(?<=\n)[ \t]*CREATE(?=\s)(?!\s+(?:ON\s|OR\s+(?!REPLACE\s))))"     # not AFTER CREATE ON SCHEMA
+    r"|(?P<next>(?<=\n)[ \t]*(?:(?:ALTER|DROP|TRUNCATE)\s+(?:TABLE|VIEW|SEQUENCE|INDEX|TRIGGER|FUNCTION|PROCEDURE|PACKAGE|TYPE"
+    r"|SYNONYM|USER|ROLE)\s+[\w\"]|ALTER\s+SESSION\s|(?:GRANT|REVOKE)\s+[\w\"]|COMMENT\s+ON\s|(?:INSERT|MERGE)\s+INTO\s"
+    r"|DELETE\s+FROM\s|(?:COMMIT|ROLLBACK)\s*;"
+    r"|(?P<bare>(?:BEGIN|DECLARE)\s|EXEC(?:UTE)?\s+[\w\"]|@)))"         # starts a statement, whatever SQL stands before it
     r"|(?P<end>;)", re.DOTALL | re.IGNORECASE)
 
 _MODIFIERS = r"(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?"
@@ -82,7 +90,10 @@ _BLOCK_WORD = re.compile(
     r"\"[^\"]*\"|(?<![\w$#.])(?:(?P<skip>END\s+(?:IF|LOOP))|(?P<close>END(?:\s+CASE)?)|(?P<open>BEGIN|CASE)"
     r"|(?P<routine>FUNCTION|PROCEDURE)|(?P<compound>COMPOUND\s+TRIGGER))(?![\w$#])", re.IGNORECASE)
 _BODY = re.compile(r"(?<![\w$#])(?:IS|AS)(?![\w$#])", re.IGNORECASE)
-_LISTS_PRIVILEGES = re.compile(r"\s*(?:GRANT|REVOKE|AUDIT|NOAUDIT)(?![\w$#])", re.IGNORECASE)
+#: These may hold the words a statement starts with: ALTER USER u GRANT CONNECT, EXPLAIN PLAN FOR INSERT INTO, and
+#: privileges up to the TO or FROM that ends their list.
+_HOLDS_STATEMENTS = re.compile(r"(?:(?P<list>GRANT|REVOKE)|AUDIT|NOAUDIT|ALTER\s+USER|EXPLAIN)(?![\w$#])", re.IGNORECASE)
+_LIST_ENDS = re.compile(r"\s(?:TO|FROM)\s", re.IGNORECASE)
 
 
 @dataclass(frozen=True)
@@ -91,7 +102,8 @@ class SourceStatement:
     each string's characters as x, offsets and lines unchanged. ``command``: the SQL*Plus word, if it is one.
     ``unclosed``: a string, quoted name or comment in it runs to the end of the file. ``dash``: it ends in a dash
     and a statement or comment follows, which SQL*Plus takes for the rest of the command, and this module does not.
-    ``skipped``: it ends in a dash, and text after it was taken for the rest of the command, as SQL*Plus does."""
+    ``skipped``: it ends in a dash, and text after it was taken for the rest of the command, as SQL*Plus does. ``behind``: the
+    statement before it that nothing ended: a PL/SQL unit without its slash, or SQL without its semicolon."""
 
     line: int
     end: int
@@ -100,6 +112,7 @@ class SourceStatement:
     unclosed: bool = False
     dash: bool = False
     skipped: bool = False
+    behind: SourceStatement | None = None
 
 
 def _blank(text: str, keep: str = " ") -> str:
@@ -108,7 +121,10 @@ def _blank(text: str, keep: str = " ") -> str:
 
 def scan(text: str) -> tuple[list[SourceStatement], str]:
     """The statements, and ``text`` with the SQL*Plus commands blank (no line moves)."""
+    if "\n" not in text:                      # a file with the line ends of old Macs: no offset moves
+        text = text.replace("\r", "\n")
     found: list[SourceStatement] = []
+    unit: SourceStatement | None = None       # the last statement that nothing has ended yet
     kept: list[str] = []
     line, counted = 1, 0                      # the line at offset ``counted``
 
@@ -121,7 +137,8 @@ def scan(text: str) -> tuple[list[SourceStatement], str]:
     while True:
         start = _GAP.match(text, at).end()
         kept.append(text[at:start])
-        sure = sure or "/" in _COMMENTS.sub("", text[at:start])
+        if "/" in _COMMENTS.sub("", text[at:start]):
+            sure, unit = True, None
         if start >= size:
             return found, "".join(kept)
         first = line_at(start)
@@ -131,7 +148,7 @@ def scan(text: str) -> tuple[list[SourceStatement], str]:
             kept.append(_blank(text[start:at]) if sure else text[start:at])
             if "word" in command.groupdict() or dash or skipped or not sure:
                 first = line_at(at) if dash else first
-                found.append(SourceStatement(first, first, text[start:at], word, dash=dash, skipped=skipped))
+                found.append(SourceStatement(first, first, text[start:at], word, dash=dash, skipped=skipped, behind=unit))
             continue
         if sure and (ended := _HARMLESS_SQL.match(text, start)):
             at = ended.end()
@@ -140,7 +157,9 @@ def scan(text: str) -> tuple[list[SourceStatement], str]:
         at, code, unclosed, guessed = _one(text, start)
         sure = sure and not guessed
         kept.append(text[start:at] if code.strip() else code)     # a comment that never ends is no code either
-        found.append(SourceStatement(first, first + code.rstrip().count("\n"), code, unclosed=unclosed))
+        found.append(SourceStatement(first, first + code.rstrip().count("\n"), code, unclosed=unclosed, behind=unit))
+        if guessed or _PLSQL.match(code) or not code.rstrip().endswith(";"):
+            unit = found[-1]
 
 
 def _command_end(text: str, start: int, word: str) -> tuple[int, bool, bool]:
@@ -167,6 +186,15 @@ def _command_end(text: str, start: int, word: str) -> tuple[int, bool, bool]:
         if _STATEMENT.match(following) or _COMMAND.match(following):
             return end, True, skipped
         skipped |= bool(re.search(r"\w", following)) and (to_line_end or not _OPTION.match(following))
+
+
+def needs_slash(statement: SourceStatement) -> bool:
+    return bool(_PLSQL.match(statement.code) or _WITH_PLSQL.search(statement.code))
+
+
+def changes_no_object(statement: SourceStatement) -> bool:
+    return bool(re.match(r"(?:GRANT|REVOKE|COMMIT|ROLLBACK)(?![\w$#])", statement.code, re.IGNORECASE)
+                or statement.command and _HARMLESS.match(statement.code) and not statement.dash and not statement.skipped)
 
 
 def source_statements(text: str) -> Iterator[SourceStatement]:
@@ -209,12 +237,33 @@ class _Blocks:
         return bool(after.strip() if over else _OUTSIDE_BLOCKS.match(after))
 
 
+class _Sql:
+    """What the words so far say about a word that could start a statement, before the first semicolon."""
+
+    def __init__(self, text: str, start: int, out: list[str]):
+        self.out, self.read, self.depth, self.unit = out, 0, 0, None
+        first = _HOLDS_STATEMENTS.match(text, start)
+        self.holds, self.privileges = bool(first), bool(first and first.group("list"))
+
+    def ends_before(self, token: re.Match) -> bool:
+        new, self.read = "".join(self.out[self.read:]), len(self.out)
+        self.depth += new.count("(") - new.count(")")
+        if self.unit is None:
+            self.unit = bool(_PLSQL.match(new) or _WITH_PLSQL.search(new))
+        if self.privileges and _LIST_ENDS.search(new):
+            self.holds = False
+        if self.holds or token.group("create"):
+            return not self.holds
+        return not (self.unit or token.group("bare") and self.depth > 0)
+
+
 def _one(text: str, start: int) -> tuple[int, str, bool, bool]:
     """(end offset, masked code, unclosed, guessed) of the statement that starts at ``start``. ``guessed``: a
     PL/SQL unit that no slash and no CREATE ends."""
     out: list[str] = []
     at, plsql, unclosed, size = start, None, False, len(text)
     blocks: _Blocks | None = None
+    sql = _Sql(text, start, out)
     read = 0                                # the pieces of ``out`` that ``blocks`` has read
     while token := _TOKEN.search(text, at):
         out.append(text[at:token.start()])
@@ -222,9 +271,15 @@ def _one(text: str, start: int) -> tuple[int, str, bool, bool]:
         if token.group("slash") and token.start() > start:
             return token.start(), "".join(out), unclosed, False
         if token.group("create"):
-            if token.start() > start and not _LISTS_PRIVILEGES.match(text, start):
+            if token.start() > start and (plsql or sql.ends_before(token)):
                 return token.start(), "".join(out), unclosed, False
             out.append(written)
+        elif token.group("next"):
+            if token.start() > start and not plsql and sql.ends_before(token):
+                return token.start(), "".join(out), unclosed, True
+            end = token.start() + len(written) - len(written.lstrip())     # no more than its indentation
+            end = _WORD.match(text, end).end()     # an @ is one character
+            out.append(text[token.start():end])
         elif token.group("end"):
             out.append(written)
             if plsql is None:
@@ -262,6 +317,7 @@ def _one(text: str, start: int) -> tuple[int, str, bool, bool]:
     return size, "".join(out), unclosed, False
 
 
+_WORD = re.compile(r"\w+|@")
 _SLASH_LINE = re.compile(r"\s*/[ \t\r]*(?:\n|\Z)")
 _GAP_ONLY = re.compile(r"(?:\s+|--[^\n]*|/\*.*?\*/)*", re.DOTALL)
 
