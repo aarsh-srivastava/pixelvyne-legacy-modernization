@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import random
+
 import pytest
 
 from app.contracts import Route
@@ -10,6 +12,7 @@ from app.orchestration.pipeline import analyse
 from app.orchestration.run_result import routes_for
 from app.contracts.pipeline import SourceFile
 from app.parsers.oracle_parser import parse_sources
+from app.parsers.trigger_state import trigger_states
 from app.validation.triage import routing_reasons
 
 TABLES = """CREATE TABLE emp (emp_id NUMBER(6) PRIMARY KEY, ename VARCHAR2(40));
@@ -179,6 +182,34 @@ LOAD = "INSERT INTO emp (emp_id) VALUES (1);\n"
 ])
 def test_statements_run_as_text(script, off):
     assert stopped(trigger() + script) == ({"emp_trg"} if off else set())
+
+
+def test_text_in_random_pieces_is_never_missed():
+    """ALTER ... DISABLE cut at random places into literals, constants, variables, CASE and calls."""
+    for seed in range(1500):
+        rng = random.Random(seed)
+        sql = rng.choice(["ALTER TRIGGER emp_trg DISABLE", 'alter  trigger "EMP_TRG" disable',
+                          "ALTER TABLE emp DISABLE ALL TRIGGERS", "ALTER TABLE LEGACY.EMP disable all triggers"])
+        cuts = sorted(rng.randint(0, len(sql)) for _ in range(rng.randint(0, 4)))
+        declared, before, pieces = [], [], []
+        for i, (a, b) in enumerate(zip([0, *cuts], [*cuts, len(sql)], strict=True)):
+            text = f"'{sql[a:b]}'"
+            how = rng.choice(("literal", "literal", "constant", "variable", "reset", "case", "query", "call", "field"))
+            if how in ("constant", "variable", "reset"):
+                declared.append(f"v{i} VARCHAR2(99)" + {"constant": f" := {text};", "variable": ";",
+                                                        "reset": " := 'x';"}[how])
+                before += [f"v{i} := {text};"] * (how != "constant")
+            elif how == "query":
+                declared.append(f"v{i} VARCHAR2(99);")
+                before.append(f"SELECT {text} INTO v{i} FROM dual;")
+            pieces.append({"literal": text, "case": f"CASE WHEN x = 1 THEN {text} ELSE 'x' END", "call": f"UPPER({text})",
+                           "field": f"r.c{i}"}.get(how, f"v{i}"))
+        value = " || ".join(pieces)
+        run = rng.choice([f"EXECUTE IMMEDIATE {value};", f"s := {value};\nEXECUTE IMMEDIATE s;",
+                          f"DBMS_UTILITY.EXEC_DDL_STATEMENT({value});", f"DBMS_SQL.PARSE(c, {value}, 1);"])
+        script = block("\n".join([*before, run]), "DECLARE\ns VARCHAR2(99);\n" + "\n".join(declared) + "\n")
+        state = trigger_states({"1.sql": trigger() + script}, ["trigger:legacy.emp_trg"])
+        assert state == {"trigger:legacy.emp_trg": False}, f"seed {seed}:\n{script}"
 
 
 def test_a_stored_routine_that_disables_counts_when_the_script_calls_it():

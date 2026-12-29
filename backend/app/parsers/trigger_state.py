@@ -284,7 +284,7 @@ def _events(units: list[_Unit], triggers: dict[str, _Trigger], tainted: frozense
         if unit.kind == "block":
             found += _run_by_block(unit.text, tainted)
         elif unit.kind == "sql" and "&" in unit.text:         # a substitution variable: ALTER TRIGGER &t DISABLE
-            found += [(0, _Event(False))] * _may_disable(re.sub(r"&&?[\w$#]*\.?", _HOLE, _blank(unit.text)))
+            found += [(0, _Event(False))] * _may_disable(re.sub(r"&&?[\w$#]*\.?", _NAME_HOLE, _blank(unit.text)))
         if unit.kind == "sql":
             found += _kept_as_text([t for t in _tokens(unit.text) if t.kind == "literal"], tainted)
             own_schema = own_schema and not re.search(r"\bCURRENT_SCHEMA\s*=", unit.text, re.I)
@@ -341,7 +341,8 @@ def _alters(text: str) -> Iterator[tuple[int, _Event | _Renamed]]:
 
 # --- SQL given as text ----------------------------------------------------------------------------------
 
-_HOLE = "\0"         # a part of the text that is not known
+_HOLE = "\0"         # a part of the text that is not known: any words
+_NAME_HOLE = "\1"    # a variable that cannot hold a space, as far as the block shows: a name
 _TOKEN = re.compile(rf"\s*(?:(?P<literal>(?:{_Q})|n?'(?:[^']|'')*')|(?P<word>\"[^\"]*\"|[^\W\d][\w$#]*)"
                     r"|(?P<op>:=|\|\||\S))", re.S | re.I)
 
@@ -371,7 +372,7 @@ def _tokens(text: str) -> list[_Token]:
 def _run_by_block(text: str, tainted: frozenset[str]) -> list[tuple[int, _Event | _Renamed]]:
     """What the SQL a block runs as text does to triggers."""
     tokens = _tokens(text)
-    constants = _constants(tokens)
+    constants, names = _constants(tokens), _names_only(tokens)
     found: list[tuple[int, _Event | _Renamed]] = []
     read: set[int] = set()                                    # literals whose use is understood
     # ENABLE certainly runs when it stands in the block itself and nothing can leave the block before it.
@@ -386,7 +387,7 @@ def _run_by_block(text: str, tainted: frozenset[str]) -> list[tuple[int, _Event 
         expression = _run_text(tokens, i)
         if expression is None:
             continue
-        sql, used = _value(expression, constants)
+        sql, used = _value(expression, constants, names)
         read |= used
         events = _by_text(sql, tainted)
         found += [(token.at, e) for e in events
@@ -394,9 +395,41 @@ def _run_by_block(text: str, tainted: frozenset[str]) -> list[tuple[int, _Event 
     # Literals handed to something else (a scheduler, a helper routine) may still be run.
     rest = [t for i, t in enumerate(tokens) if t.kind == "literal" and i not in read]
     found += _kept_as_text(rest, tainted)
+    for operands in _joined(tokens):
+        sql, used = _value(operands, constants, names)
+        if not used <= read and (_HOLE in sql or _NAME_HOLE in sql or len(used) > 1) and not sql.startswith(_HOLE):
+            found += [(operands[0][1].at, _Event(False))] * _may_disable(sql)
+        elif not used <= read or sql.startswith(_HOLE):       # UPPER('alter trigger t ') || 'DISABLE'
+            pieces = "".join(t.text if t.kind == "literal" else _value(constants[t.text], constants, names)[0]
+                             for _, t in operands if t.kind == "literal" or t.text in constants)
+            found += [(operands[0][1].at, _Event(False))] * bool(_UNNAMED.search(pieces))
     if _calls(text, tainted):
         found.append((0, _Event(False)))
     return found
+
+
+def _joined(tokens: list[_Token]) -> Iterator[list[tuple[int, _Token]]]:
+    """Each argument, column or assigned value in a block that joins text with ||."""
+    levels: list[list[tuple[int, _Token]]] = [[]]
+    for i, token in enumerate(tokens):
+        opening = token.kind == "op" and token.text == "("
+        closing = token.kind == "op" and token.text == ")"
+        ends = token.kind == "op" and token.text in (",", ";", ":=") or token.kind == "word" and token.text in (
+            "SELECT", "FROM", "INTO", "WHERE", "IMMEDIATE", "THEN", "BEGIN", "LOOP", "ELSE", "RETURN")
+        if not (ends or closing):
+            for level in levels:
+                level.append((i, token))
+        if opening:
+            levels.append([])
+        elif ends or closing:
+            part = levels[-1]
+            if any(t.text == "||" for _, t in part):
+                yield part
+            if closing and len(levels) > 1:
+                levels.pop()
+                levels[-1].append((i, token))
+            else:
+                levels[-1] = []
 
 
 def _kept_as_text(literals: list[_Token], tainted: frozenset[str]) -> list[tuple[int, _Event | _Renamed]]:
@@ -462,6 +495,10 @@ def _constants(tokens: list[_Token]) -> dict[str, list[tuple[int, _Token]]]:
         expression = _run_text(tokens, i) if token.kind == "word" else None
         allowed |= {k for k, t in expression or []}
     for i, token in enumerate(tokens):
+        if any(0 <= k < len(tokens) and tokens[k].text == "||" for k in (i - 1, i + 1)):
+            continue                                          # part of a longer text: only read
+        if 0 < i < len(tokens) - 1 and tokens[i - 1].text in (";", "DECLARE", "IS", "AS") and tokens[i + 1].kind == "word":
+            continue                                          # its declaration
         if token.kind == "word" and token.text in values and i not in allowed:
             spoiled.add(token.text)
     return {name: value for name, value in values.items() if name not in spoiled}
@@ -483,8 +520,25 @@ def _called(tokens: list[_Token], i: int) -> bool:
     return depth > 0
 
 
-def _value(expression: list[tuple[int, _Token]], constants: Mapping, seen: frozenset[str] = frozenset()
-           ) -> tuple[str, set[int]]:
+def _names_only(tokens: list[_Token]) -> frozenset[str]:
+    """The words of a block that hold no text with a space or a quote that the block itself puts there: they
+    are not in a statement with such a literal (an assignment, a query, a call), nor with CHR()."""
+    spoiled, statement, wide = set(), set(), False
+    executed = {k for i, t in enumerate(tokens) if t.kind == "word" for k, _ in _run_text(tokens, i) or []}
+    for i, token in enumerate(tokens):
+        if token.kind == "word":
+            statement.add(token.text)
+            wide = wide or token.text in ("CHR", "NCHR", "UNISTR")
+        elif token.kind == "literal":
+            wide = wide or i not in executed and re.search(r"[\s\"/]", token.text) is not None
+        if token.kind == "op" and token.text == ";" or token.text == "LOOP" or i == len(tokens) - 1:
+            spoiled |= statement if wide else set()
+            statement, wide = set(), False
+    return frozenset({t.text for t in tokens if t.kind == "word"} - spoiled)
+
+
+def _value(expression: list[tuple[int, _Token]], constants: Mapping, names: frozenset[str],
+           seen: frozenset[str] = frozenset()) -> tuple[str, set[int]]:
     """The text of literals and constants joined with ||, with a hole for everything else, and the literals
     in it that were read."""
     while len(expression) > 2 and expression[0][1].text == "(" and expression[0][1].kind == "op" \
@@ -505,13 +559,17 @@ def _value(expression: list[tuple[int, _Token]], constants: Mapping, seen: froze
             text += operand[0][1].text
             read.add(operand[0][0])
         elif len(operand) == 1 and operand[0][1].text in constants and operand[0][1].text not in seen:
-            inner, used = _value(constants[operand[0][1].text], constants, seen | {operand[0][1].text})
+            inner, used = _value(constants[operand[0][1].text], constants, names,
+                                 seen | {operand[0][1].text})
             text += inner
             read |= used
         elif len(operand) > 2 and operand[0][1].text == "(" and _closing(operand) == len(operand) - 1:
-            inner, used = _value(operand, constants, seen)
+            inner, used = _value(operand, constants, names, seen)
             text += inner
             read |= used
+        elif operand and all(t.kind == "word" and t.text in names or t.kind == "op" and t.text == "."
+                             for _, t in operand):
+            text += _NAME_HOLE
         else:
             text += _HOLE
     return text, read
@@ -530,7 +588,7 @@ def _closing(expression: list[tuple[int, _Token]]) -> int:
 def _by_text(sql: str, tainted: frozenset[str]) -> list[_Event | _Renamed]:
     """What one SQL text does to triggers."""
     sql = _without_comments(sql)
-    if _HOLE in sql:
+    if _HOLE in sql or _NAME_HOLE in sql:
         return [_Event(False)] if _may_disable(sql) else []
     if _BLOCK.match(sql):
         return [e for _, e in sorted(_run_by_block(sql, tainted), key=lambda pair: pair[0])]
@@ -539,33 +597,51 @@ def _by_text(sql: str, tainted: frozenset[str]) -> list[_Event | _Renamed]:
     return [e for _, e in sorted(_alters(_blank(sql)), key=lambda pair: pair[0])]
 
 
-_WORDS = re.compile(rf'(?:"[^"]*"|[\w$#{_HOLE}])+|\S')
+_WORDS = re.compile(rf'(?:"[^"]*"|[\w$#{_HOLE}{_NAME_HOLE}])+|\S')
 #: What ALTER TABLE t DISABLE can be about other than triggers.
 _NOT_TRIGGERS = frozenset("CONSTRAINT PRIMARY UNIQUE ROW TABLE VALIDATE NOVALIDATE".split())
+
+#: How ALTER TRIGGER and ALTER TABLE go on after the name, other than with DISABLE.
+_OTHER_ACTIONS = frozenset(
+    "ENABLE COMPILE RENAME EDITIONABLE NONEDITIONABLE ADD MODIFY DROP MOVE TRUNCATE SET SHRINK SPLIT MERGE EXCHANGE "
+    "LOGGING NOLOGGING CACHE NOCACHE PARALLEL NOPARALLEL COMPRESS NOCOMPRESS ROW READ ALLOCATE DEALLOCATE INITRANS "
+    "PCTFREE PCTUSED STORAGE COALESCE FLASHBACK NO INMEMORY RESULT_CACHE".split())
 
 
 def _may_disable(sql: str) -> bool:
     """Whether a text with holes may be ALTER TRIGGER ... DISABLE or ALTER TABLE ... DISABLE ALL TRIGGERS, or a
-    block that runs one. A hole can be anything, also several words or nothing."""
+    block that runs one."""
     words = [w.upper() for w in _WORDS.findall(sql)]
 
     def word(i: int) -> str:
         return words[i] if i < len(words) else _HOLE
 
-    def may_be(i: int, *names: str) -> bool:
-        return any(re.fullmatch(".*".join(map(re.escape, word(i).split(_HOLE))), name) for name in names)
-    if _HOLE in word(0) or _HOLE in word(1) and word(0) == "ALTER":
-        return may_be(0, "ALTER", "BEGIN", "DECLARE") if _HOLE in word(0) else may_be(1, "TRIGGER", "TABLE")
-    if word(0) != "ALTER" or word(1) not in ("TRIGGER", "TABLE"):
+    def may_start(i: int, *names: str) -> bool | None:
+        """Whether word ``i`` can become one of ``names``; None: it is known."""
+        known = re.split(f"[{_HOLE}{_NAME_HOLE}]", word(i))
+        return None if len(known) == 1 else any(name.startswith(known[0]) for name in names)
+    first = may_start(0, "ALTER", "BEGIN", "DECLARE", "CALL")
+    if first is not None:
+        return first
+    if word(0) != "ALTER":
         return word(0) in ("BEGIN", "DECLARE")
+    second = may_start(1, "TRIGGER", "TABLE")
+    if second is not None:
+        return second
+    if word(1) not in ("TRIGGER", "TABLE"):
+        return False
     at = 2 + 2 * (word(2) == "IF" and word(3) == "EXISTS")
     while word(at + 1) == ".":
         at += 2
-    action, rest = word(at + 1), words[at + 1:]
-    if _HOLE in action:
-        return may_be(at + 1, "DISABLE")
+    if _HOLE in "".join(words[2:at + 1]) or sql.count('"') % 2:
+        return True                                           # more than a name can be in it
+    action, rest = may_start(at + 1, "DISABLE"), words[at + 1:]
+    if action is not None:                                    # DISABLE, or no action at all: not a name before it
+        return action or not may_start(at + 1, *_OTHER_ACTIONS)
+    if word(at + 1) not in _OTHER_ACTIONS and word(at + 1) != "DISABLE":
+        return True                                           # not how the statement goes on after its name
     if word(1) == "TRIGGER" or "DISABLE" not in rest:
-        return action == "DISABLE"
+        return word(at + 1) == "DISABLE"
     return word(at + 2 + rest.index("DISABLE")) not in _NOT_TRIGGERS
 
 
