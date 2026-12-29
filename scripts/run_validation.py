@@ -110,9 +110,10 @@ def main() -> int:
 
     if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
         sys.path.insert(0, str(ROOT / "scripts"))
-    from dev_only import require_non_production
+    from dev_only import require_non_production, require_oracle_user
 
     require_non_production("run_validation.py")      # before any Oracle connection (P1)
+    require_oracle_user("run_validation.py")
     import oracledb
     import psycopg
 

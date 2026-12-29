@@ -173,9 +173,10 @@ def main(argv=None) -> int:
     if not args.replay:      # --replay never touches Oracle
         if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
             sys.path.insert(0, str(ROOT / "scripts"))
-        from dev_only import require_non_production
+        from dev_only import require_non_production, require_oracle_user
 
         require_non_production("run_edge_cases.py")      # before any Oracle connection (P1)
+        require_oracle_user("run_edge_cases.py")
         import oracledb
         ora = oracledb.connect(user=ORACLE_USER, password=ORACLE_PASSWORD, dsn=ORACLE_DSN)
         ora.call_timeout = ORACLE_CALL_TIMEOUT_MS
