@@ -1,3 +1,5 @@
+import io
+import sys
 from contextlib import contextmanager
 from logging.config import fileConfig
 
@@ -20,7 +22,10 @@ target_metadata = Base.metadata
 
 
 def run_migrations_offline() -> None:
+    script = io.StringIO()                 # written out only when every step was allowed
     context.configure(
+        output_buffer=script,
+        on_version_apply=_refuse_offline_loss,
         url=config.get_main_option("sqlalchemy.url"),
         target_metadata=target_metadata,
         literal_binds=True,
@@ -29,6 +34,7 @@ def run_migrations_offline() -> None:
     )
     with context.begin_transaction():
         context.run_migrations()
+    (config.output_buffer or sys.stdout).write(script.getvalue())
 
 
 def run_migrations_online() -> None:
@@ -38,9 +44,11 @@ def run_migrations_online() -> None:
         poolclass=pool.NullPool,
     )
     with connectable.connect() as connection:
-        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True)
+        context.configure(connection=connection, target_metadata=target_metadata, compare_type=True,
+                          on_version_apply=_refuse_loss)
         with context.begin_transaction():
             _take_turns(connection)
+            _count_what_a_downgrade_would_lose(connection)
             with _bounded("A table stayed in use for {s} s, so the migration gave up. Stop the API and the "
                           "worker, then run it again."):
                 context.run_migrations()
@@ -52,6 +60,64 @@ def _take_turns(connection) -> None:
     connection.execute(text(f"SET LOCAL lock_timeout = '{settings.MIGRATION_LOCK_TIMEOUT_SECONDS}s'"))
     with _bounded("Gave up after {s} s: another migration of this database is running."):
         connection.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": MIGRATION_LOCK_KEY})
+
+
+# What a downgrade through a revision would destroy for good. No override (migration 0007 design, section 8).
+_LOSS = {"0004": 0, "0006": 0}
+_WHY = {
+    "0004": "Downgrade refused: going below revision 0004 deletes audit_events, which holds {n} schema-map "
+            "decision(s). Without them a confirmed map could come back as another one. Nothing was changed.",
+    "0006": "Downgrade refused: going below revision 0006 deletes the schema map of {n} run(s), and they cannot be "
+            "worked out again. Nothing was changed.",
+}
+_OFFLINE = ("Refused: an offline (--sql) downgrade through revision {r} cannot check what it would delete. Run the "
+            "downgrade against the database instead. No SQL was written.")
+
+
+def _count_what_a_downgrade_would_lose(connection) -> None:
+    """Before any step. The SHARE locks wait for writes in progress and hold new ones back until this
+    command ends, so nothing can be added between the count and the step."""
+    def has(table: str, column: str) -> bool:
+        return bool(connection.execute(text(
+            "SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass(:t) AND attname = :c AND NOT attisdropped"),
+            {"t": table, "c": column}).first())
+
+    with _bounded("A table stayed in use for {s} s, so the migration gave up. Stop the API and the "
+                  "worker, then run it again."):
+        if has("audit_events", "action"):
+            connection.execute(text("LOCK TABLE audit_events IN SHARE MODE"))
+            _LOSS["0004"] = connection.execute(text(
+                "SELECT count(*) FROM audit_events WHERE action IN "
+                "('schema_map_repair', 'schema_map_confirmed', 'schema_map_changed') "
+                "OR (action = 'project_created' AND coalesce(detail, '{}'::jsonb) ? 'state')")).scalar()
+        if has("migration_runs", "schema_map"):
+            connection.execute(text("LOCK TABLE migration_runs IN SHARE MODE"))
+            _LOSS["0006"] = connection.execute(text(
+                "SELECT count(*) FROM migration_runs WHERE schema_map IS NOT NULL")).scalar()
+
+
+def _taken_back(step) -> tuple[str, ...]:
+    """The revisions this step goes below. A downgrade takes one at a time; a stamp jumps over several and
+    names only the first."""
+    if not step.is_stamp:
+        return step.up_revision_ids
+    return tuple(s.revision for s in step.revision_map.iterate_revisions(
+        step.up_revision_ids, (step.down_revision_ids or ("base",))[0], select_for_downgrade=True))
+
+
+def _refuse_loss(*, step, **_) -> None:
+    """After each step, inside the one transaction: raising undoes every step of the command."""
+    if not step.is_upgrade:
+        for revision in _taken_back(step):
+            if _LOSS.get(revision):
+                raise CommandError(_WHY[revision].format(n=_LOSS[revision]))
+
+
+def _refuse_offline_loss(*, step, **_) -> None:
+    if not step.is_upgrade:
+        for revision in _taken_back(step):
+            if revision in ("0004", "0006", "0007"):
+                raise CommandError(_OFFLINE.format(r=revision))
 
 
 @contextmanager
