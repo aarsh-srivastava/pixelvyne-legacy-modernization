@@ -20,7 +20,7 @@ How it is found. The code is read statement by statement, and for every statemen
 * ``raises``: the kinds of error it can raise;
 * ``late``: the kinds it can raise after it already changed something (a call to a procedure with two
   statements, a FORALL). One SQL statement is atomic in both databases, so it has none, with one exception:
-  RETURNING ... INTO a variable that may not hold the value fails once the rows are changed. What Oracle
+  RETURNING ... INTO a variable that may not hold the value, or the rows, fails once the rows are changed. What Oracle
   keeps then was not verified, so that failure counts as late too, and is marked as not verified.
 
 A sequence, loop or branch combines these. A block is reported when one of its handlers can catch a
@@ -654,12 +654,72 @@ class _Reader:
                 expressions, bulk, targets = returned
                 if not bulk:
                     kinds["too_many_rows"] = at
+                    if not self.one_row(code, scope):
+                        late["too_many_rows"] = (at, at, True)
                 if bulk or not self.targets_fit(code, expressions, targets, scope):
-                    late = {GENERAL: (at, at, True)}
+                    late[GENERAL] = (at, at, True)
         for effect in self.calls(code, scope):
             kinds |= dict.fromkeys(effect.raises, at)
             changes = at if effect.changes is not None else changes
         return Effect(changes, None, kinds, late)
+
+    def one_row(self, code: list[_Token], scope: _Scope) -> bool:
+        """Whether an INSERT, UPDATE or DELETE changes at most one row for certain: INSERT INTO ... VALUES with
+        one list, or a WHERE that sets every column of the table's primary key equal to one value, with AND."""
+        top, depth = [], 0                                            # words and commas outside brackets
+        for i, token in enumerate(code):
+            depth += (token.text == "(") - (token.text == ")")
+            if depth == 0 and (token.kind == "word" or token.text == ",") and not (i and code[i - 1].text == "."):
+                top.append((i, token.text))
+        end = max((i for i, text in top if text in ("returning", "return")), default=len(code))
+        if code[0].text == "insert":
+            values = [i for i, text in top if text == "values" and i < end]
+            return code[1].text == "into" and len(values) == 1 and not any(
+                text == "select" or (text == "," and i > values[0]) for i, text in top if i < end)
+        table, aliases = _changed_table(code)
+        where = next((i for i, text in top if text == "where"), end)
+        if not table or where >= end or any(self.masked[t.at] == '"' for t in code) \
+                or table[0] in scope.names or table[0] in scope.cursors:
+            return False
+        columns, key = self.routines.table_key(table)
+        fixed = set()
+        for left, right in _equalities(code[where + 1:end]):
+            for column, value in ((left, right), (right, left)):
+                name = _chain(column, 0) if column and column[0].kind == "word" else []
+                if (name and len(column) == 2 * len(name) - 1 and name[-1] in key
+                        and (len(name) == 1 or name[:-1] in aliases)
+                        and self.one_value(value, self.routines.column_type(table, name[-1]), columns, aliases, scope)):
+                    fixed.add(name[-1])
+        return bool(key) and fixed >= key
+
+    def one_value(self, value: list[_Token], column: str | None, columns: set[str], aliases: list[list[str]],
+                  scope: _Scope) -> bool:
+        """Whether ``value`` is a literal or a variable of a type that can equal only one key value. (A text key
+        compared with a number is converted, so '1' and '01' both match.)"""
+        family = _family(column)
+        if family is None or not value:
+            return False
+        if len(value) == 1 and value[0].kind != "word":
+            return value[0].kind == "string" and family != "date" or value[0].kind == "number" and family == "number"
+        name = _chain(value, 0) if value[0].kind == "word" else []
+        if not name or len(value) != 2 * len(name) - 1 or name[0] not in scope.names or name[0] in columns \
+                or [name[0]] in aliases:                              # in SQL a column hides a variable
+            return False
+        declared = scope.names[name[0]]
+        words = [t.text for t in declared]
+        if any(self.masked[t.at] == '"' for t in declared):
+            return False
+        chain = _chain(declared, 0) if declared and declared[0].kind == "word" else []
+        after = words[2 * len(chain) - 1:]
+        if len(name) == 2 and after == ["%", "rowtype"] and chain:
+            held = _family(self.routines.column_type(chain, name[1]))
+        elif len(name) == 1 and after[:2] == ["%", "type"] and len(chain) > 1:
+            held = _family(self.routines.column_type(chain[:-1], chain[-1]))
+        elif len(name) == 1 and "%" not in words and "." not in words:
+            held = _family(words[0] if words else None)
+        else:
+            return False
+        return held == family or (family == "number" and held == "text")
 
     def targets_fit(self, code: list[_Token], expressions: list[list[_Token]], targets: list[list[_Token]],
                     scope: _Scope) -> bool:
@@ -814,6 +874,47 @@ def _changed_table(code: list[_Token]) -> tuple[list[str], list[list[str]]]:
     if alias is None or alias.text in ("set", "where", "values", "select", "returning", "return", "partition"):
         return table, [table, table[-1:]]
     return table, [[alias.text]]
+
+
+def _equalities(condition: list[_Token]) -> list[tuple[list[_Token], list[_Token]]]:
+    """The two sides of every ``a = b`` that must hold: parts joined with AND only, also in brackets."""
+    parts, depth = [[]], 0
+    for token in condition:
+        depth += (token.text == "(") - (token.text == ")")
+        if depth == 0 and token.kind == "word" and token.text in ("or", "case", "between"):
+            return []
+        if depth == 0 and token.kind == "word" and token.text == "and":
+            parts.append([])
+        else:
+            parts[-1].append(token)
+    found = []
+    for part in parts:
+        signs = [i for i, t in enumerate(part) if t.kind == "op" and t.text == "="]
+        if len(part) > 2 and part[0].text == "(" and _closes(part) == len(part) - 1:
+            found += _equalities(part[1:-1])
+        elif len(signs) == 1:
+            found.append((part[:signs[0]], part[signs[0] + 1:]))
+    return found
+
+
+def _closes(code: list[_Token]) -> int:
+    """Where the bracket that ``code`` starts with closes, or -1."""
+    depth = 0
+    for i, token in enumerate(code):
+        depth += (token.text == "(") - (token.text == ")")
+        if depth == 0:
+            return i
+    return -1
+
+
+def _family(written: str | None) -> str | None:
+    """number, text or date; None for every other type (a BINARY_DOUBLE rounds, so two keys can equal it)."""
+    kind = re.match(r"\w*", (written or "").lower()).group()
+    if kind in _NUMBER_TYPES:
+        return "number"
+    if kind in _TEXT_TYPES - {"clob", "nclob"}:
+        return "text"
+    return "date" if kind == "date" else None
 
 
 _SIZED = re.compile(r"(n?varchar2?|n?char|number|numeric|decimal)(?:\((\d+|\*)(?:,(-?\d+)|(byte|char))?\))?")
@@ -1099,6 +1200,39 @@ class RoutineEffects:
             return None
         found = column_types_from_ddl([obj.source_code]).get(f"{schema}.{table[-1]}.{column}")
         return None if found == "INT" and re.search(r"\bLONG\b", obj.source_code, re.I) else found    # LONG reads as INT
+
+    def table_key(self, table: list[str]) -> tuple[set[str], set[str]]:
+        """(every column, the primary key's columns) from the uploaded CREATE TABLE. No key when it is not known, or
+        when it does not surely keep rows apart (disabled, not validated, checked only at the end)."""
+        import sqlglot
+        from sqlglot import exp
+
+        found = self._tables.get(table[-1], [])
+        if len(found) != 1 or found[0][0] != "table":
+            return set(), set()
+        obj = found[0][1]
+        schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()
+        if (len(table) == 2 and table[0] != schema) or '"' in obj.source_code or re.search(
+                r"\b(?:DISABLE|NOVALIDATE|DEFERRABLE|DEFERRED|RELY)\b", obj.source_code, re.I):
+            return set(), set()
+        try:
+            created = [s for s in sqlglot.parse(obj.source_code, read="oracle") if isinstance(s, exp.Create)]
+        except sqlglot.errors.ParseError:
+            return set(), set()
+        if len(created) != 1 or not isinstance(created[0].this, exp.Schema):
+            return set(), set()
+        columns, key = set(), set()
+        for item in created[0].this.expressions:
+            if isinstance(item, exp.ColumnDef):
+                columns.add(item.name.lower())
+                if item.find(exp.PrimaryKeyColumnConstraint):
+                    key.add(item.name.lower())
+            elif not isinstance(item, (exp.Constraint, exp.PrimaryKey, exp.ForeignKey, exp.UniqueColumnConstraint,
+                                       exp.CheckColumnConstraint)):
+                return set(), set()                                   # perhaps a column that was not understood
+            for primary in item.find_all(exp.PrimaryKey):
+                key |= {(c.name or c.sql()).lower() for c in primary.expressions}
+        return (columns, key) if key <= columns else (columns, set())
 
     def trigger_errors(self, words: list[str], verb: str) -> set[str]:
         """The kinds of error a change can get from triggers on the tables it names. A DELETE can reach

@@ -620,7 +620,8 @@ def _caught_errors(masked: str, report: FeatureReport, effects: RoutineEffects |
         if caught.unverified:
             report.add(CAUGHT_ERROR_UNDO, Handling.REVIEW,
                        f"the statement on line {change} can fail in a RETURNING ... INTO after the rows were changed, "
-                       "because PixelVyne cannot tell that the variable is large enough and of the right type, and the "
+                       "because PixelVyne cannot tell that it returns at most one row and that the variable is large enough "
+                       "and of the right type, and the "
                        f"handler on line {handler} catches that error: a PostgreSQL block undoes the change then, and "
                        "what Oracle keeps was not verified",
                        change, masked.splitlines()[change - 1].strip())

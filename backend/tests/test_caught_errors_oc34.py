@@ -453,8 +453,77 @@ def test_types_whose_size_is_not_what_it_seems():
              ("f", "VARCHAR2(5)"): False, ("f", "VARCHAR2(20)"): True, ("g", "VARCHAR2(8)"): True,
              ("g", "VARCHAR2(7 CHAR)"): False}
     for (column, declared), fits in cases.items():
-        code = (f"CREATE PROCEDURE p IS\n v {declared};\nBEGIN\nDELETE FROM t RETURNING {column} INTO v;\n{IGNORE}\n"
+        code = (f"CREATE PROCEDURE p IS\n v {declared};\nBEGIN\nDELETE FROM t RETURNING {column} INTO v;\n"
+                "EXCEPTION WHEN VALUE_ERROR THEN NULL;\n"
                 "END p;\n/\n")
         objects = parse_sources({"01.sql": tables, "02.sql": code})
         found = findings_in_p(objects)
         assert (found == []) is fits, (column, declared)
+
+
+# --- RETURNING ... INTO single variables from several rows -----------------------------------------
+
+KEYS = """CREATE TABLE two (a NUMBER(6), b VARCHAR2(9), c NUMBER, d DATE, CONSTRAINT two_pk PRIMARY KEY (a, b));
+CREATE TABLE txt (code VARCHAR2(9) PRIMARY KEY, c NUMBER);
+CREATE TABLE off (id NUMBER PRIMARY KEY DISABLE, c NUMBER);
+CREATE TABLE late_k (id NUMBER, c NUMBER, PRIMARY KEY (id) DEFERRABLE);
+CREATE TABLE uq (id NUMBER UNIQUE, c NUMBER);
+CREATE VIEW emp_v AS SELECT emp_id, salary FROM emp;
+"""
+ONE_DECLS = ("v NUMBER; t VARCHAR2(9); r emp%ROWTYPE; k emp.emp_id%TYPE; bd BINARY_DOUBLE; salary NUMBER; "
+             "TYPE l IS TABLE OF NUMBER; arr l;")
+
+
+def one_row_stops(statement: str, handler: str = "TOO_MANY_ROWS") -> bool:
+    code = returning(statement, ONE_DECLS, f"EXCEPTION WHEN {handler} THEN NULL;")
+    found = findings_in_p(parse_sources({"01.sql": TABLES + KEYS, "02.sql": code}))
+    assert found is not None and all(c.unverified for c in found)
+    return bool(found)
+
+
+@pytest.mark.parametrize("statement", [
+    "INSERT INTO emp (emp_id, ename) VALUES (p_id, (SELECT 'a' FROM dual)) RETURNING emp_id INTO v;",
+    "INSERT INTO emp VALUES r RETURNING emp_id INTO v;",
+    "UPDATE emp SET salary = 1 WHERE emp_id = p_id RETURNING salary INTO v;",
+    "UPDATE emp e SET e.salary = 1 WHERE 5 = e.emp_id AND e.ename LIKE 'a%' RETURNING e.salary INTO v;",
+    "DELETE FROM emp WHERE (emp_id = k) RETURNING salary INTO v;",
+    "DELETE emp WHERE ename = t AND (emp_id = r.emp_id AND salary > 1) RETURN salary INTO v;",
+    "DELETE FROM two WHERE a = p_id AND b = 'x' RETURNING c INTO v;",
+    "DELETE FROM txt WHERE code = t RETURNING c INTO v;",
+])
+def test_returning_at_most_one_row_still_converts(statement):
+    assert not one_row_stops(statement) and not one_row_stops(statement, "OTHERS")
+
+
+@pytest.mark.parametrize("statement", [
+    "UPDATE emp SET salary = 1 RETURNING salary INTO v;",
+    "UPDATE emp SET salary = 1 WHERE ename = t RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id = p_id OR ename = t RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE (emp_id = p_id OR ename = t) RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE NOT emp_id = p_id RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE NOT (emp_id = p_id) RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id >= p_id RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id IN (1, 2) RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id = ANY (SELECT id FROM log_t) RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id = emp_id RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id = salary RETURNING salary INTO v;",            # the column, not the variable
+    "DELETE FROM emp e WHERE e.emp_id = e.salary RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id = bd RETURNING salary INTO v;",                # rounded to a double
+    "DELETE FROM emp WHERE emp_id = unknown_name RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE emp_id = arr(1) RETURNING salary INTO v;",
+    "DELETE FROM emp WHERE CASE WHEN p_id = 1 AND emp_id = 2 THEN 1 ELSE 1 END = 1 RETURNING salary INTO v;",
+    "DELETE FROM two WHERE a = p_id RETURNING c INTO v;",
+    "DELETE FROM two WHERE a = p_id AND b > 'x' RETURNING c INTO v;",
+    "DELETE FROM txt WHERE code = 1 RETURNING c INTO v;",                        # '1' and '01'
+    "DELETE FROM txt WHERE code = p_id RETURNING c INTO v;",
+    "DELETE FROM off WHERE id = p_id RETURNING c INTO v;",
+    "DELETE FROM late_k WHERE id = p_id RETURNING c INTO v;",
+    "DELETE FROM uq WHERE id = p_id RETURNING c INTO v;",
+    "DELETE FROM emp_v WHERE emp_id = p_id RETURNING salary INTO v;",
+    "DELETE FROM other WHERE id = p_id RETURNING id INTO v;",
+    "INSERT INTO emp (emp_id) SELECT id FROM log_t RETURNING emp_id INTO v;",
+    "INSERT INTO emp (emp_id) VALUES (1), (2) RETURNING emp_id INTO v;",
+])
+def test_returning_perhaps_several_rows_goes_to_review(statement):
+    assert one_row_stops(statement) and one_row_stops(statement, "OTHERS")
+    assert not one_row_stops(statement, "NO_DATA_FOUND")
