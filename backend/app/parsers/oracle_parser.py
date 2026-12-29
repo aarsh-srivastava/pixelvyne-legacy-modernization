@@ -1122,10 +1122,26 @@ _PACKAGE_BODY = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?PACKAGE\s+BODY\b", re.IGNORECASE)
 _BODY_TOKEN = re.compile(r'"[^"]*"|[\w$#]+|=>|:=|<<|>>|\.\.|\{\{|[^\w\s]')
 #: Conditional compilation: the directives go, the code of every branch stays.
-_DIRECTIVE = re.compile(r"\$(?:IF|ELSIF)(?![\w$#]).{0,2000}?\$THEN(?![\w$#])|\$ERROR(?![\w$#]).{0,2000}?\$END(?![\w$#])"
+_DIRECTIVE = re.compile(r"\$(?:IF|ELSIF)(?![\w$#]).{0,500}?\$THEN(?![\w$#])|\$ERROR(?![\w$#]).{0,500}?\$END(?![\w$#])"
                         r"|\$(?:ELSE|END)(?![\w$#])", re.I | re.S)
 _ROUTINE = ("FUNCTION", "PROCEDURE")
 _MAX_NESTED_ROUTINES = 50
+
+
+#: A statement that starts with CREATE inside a package's text: PL/SQL has none, so a "/" is missing.
+_CREATE_AGAIN = re.compile(
+    r";\s*(CREATE\b(?:\s+OR\s+REPLACE)?(?:\s+(?:EDITIONABLE|NONEDITIONABLE))?\s+"
+    r"(?:(PACKAGE)(?:\s+BODY)?\s+)?((?:\"[^\"]*\"|[\w$#]+)(?:\s*\.\s*(?:\"[^\"]*\"|[\w$#]+))?))", re.I)
+
+
+def _refuse_a_hidden_create(masked: str) -> None:
+    """Only the package's own specification and body may share its text; anything else would be lost."""
+    header = re.search(r"\bPACKAGE\s+(?:BODY\s+)?((?:\"[^\"]*\"|[\w$#]+)(?:\s*\.\s*(?:\"[^\"]*\"|[\w$#]+))?)", masked, re.I)
+    own = oracle_canonical(split_reference(header.group(1))[-1]) if header else ""
+    for again in _CREATE_AGAIN.finditer(masked):
+        if not again.group(2) or oracle_canonical(split_reference(again.group(3))[-1]) != own:
+            raise PackageBodyError("the package's own text", again.start(1),
+                                   'another CREATE follows it without a "/" on a line of its own between them')
 
 
 class _BodyReader:
@@ -1155,9 +1171,10 @@ class _BodyReader:
                 words = [w.upper() for w in _BODY_TOKEN.findall(masked[position:directive.start()])]
                 k, open_blocks = 0, levels[-1]
                 while k < len(words):
-                    if words[k] in ("BEGIN", "CASE", "IF", "LOOP"):
+                    if words[k] in ("BEGIN", "CASE", "IF", "LOOP") and (
+                            _BodyReader._opens(words, k) or k == len(words) - 1):    # LOOP may end the text
                         open_blocks.append(words[k])
-                    elif words[k] == "END":
+                    elif words[k] == "END" and words[k - 1:k] != ["."]:
                         closed = open_blocks.pop() if open_blocks else ""
                         if not closed:
                             break
@@ -1226,8 +1243,12 @@ class _BodyReader:
         return self.block_end(first, i, self.tokens[first + 1].group()), True
 
     def opens(self, i: int) -> bool:
+        return self._opens(self.words, i)
+
+    @staticmethod
+    def _opens(words: list[str], i: int) -> bool:
         """Does this word open something that an END closes? LOOP is also a legal name."""
-        word, before, after = self.words[i], self.word(i - 1), self.word(i + 1)
+        word, before, after = words[i], words[i - 1] if i else "", words[i + 1] if i + 1 < len(words) else ""
         if before in (".", "%") or after == "=>":
             return False
         if word == "LOOP":
@@ -1308,6 +1329,7 @@ def extract_package_members(
         masked = mask_oracle(source, keep_positions=True)
     except ValueError:
         masked = source                     # an unclosed string or comment: read as written
+    _refuse_a_hidden_create(masked)
     body_match = _PACKAGE_BODY.search(masked)
     if not body_match:
         return []

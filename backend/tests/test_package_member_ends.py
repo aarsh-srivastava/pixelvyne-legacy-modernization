@@ -87,6 +87,7 @@ PAIR = "FUNCTION two RETURN NUMBER IS BEGIN RETURN 2; END;"
     "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN IF 1 = 1 THEN NULL; END IF; $ELSE NULL; $END RETURN 1; END;",
     "FUNCTION one RETURN NUMBER IS BEGIN FOR i IN 1..CASE WHEN 1 = 1 THEN 2 ELSE 3 END LOOP NULL; END LOOP; RETURN 1; END;",
     "FUNCTION one RETURN NUMBER IS BEGIN <<loop>> LOOP EXIT loop WHEN 1 = 1; END LOOP; RETURN 1; END;",
+    "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN x := r.end; p(loop => 1); $END RETURN 1; END;",
     "FUNCTION one RETURN NUMBER IS BEGIN $IF $$d $THEN BEGIN $IF $$e $THEN NULL; $END NULL; END;"
     " WHILE x < CASE WHEN a THEN 1 END LOOP NULL; END LOOP; $END RETURN 1; END;",
     "FUNCTION one(p SYS_REFCURSOR) RETURN t PIPELINED USING impl_t;",
@@ -105,6 +106,25 @@ def test_routines_after_or_inside_conditional_compilation_are_found():
 
 def test_other_statements_after_the_package_do_not_matter():
     assert set(members(PAIR, "\nEND q;\nGRANT EXECUTE ON q TO hr;\nCOMMIT;\nSHOW ERRORS")) == {"two"}
+
+
+@pytest.mark.parametrize("hidden", [
+    "CREATE FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;", "CREATE TABLE t (a NUMBER);",
+    "GRANT EXECUTE ON q TO hr;\nCREATE OR REPLACE VIEW v AS SELECT 1 x FROM dual;",
+    "CREATE PACKAGE other AS c CONSTANT NUMBER := 1; END other;",
+])
+def test_an_object_hidden_behind_the_package_is_refused(hidden):
+    with pytest.raises(MigrationInputError, match=r"^q\.sql line \d+: .*another CREATE follows it"):
+        parse_sources_detailed({"q.sql": HEAD + PAIR + "\nEND q;\n" + hidden + "\n"})
+    spec = "CREATE PACKAGE q AS FUNCTION two RETURN NUMBER; END q;\n"
+    with pytest.raises(MigrationInputError):
+        parse_sources_detailed({"q.sql": spec + hidden + "\n/\n" + HEAD + PAIR + "\nEND q;\n/\n"})
+
+
+def test_the_specification_may_come_before_or_after_the_body():
+    spec, body = "CREATE PACKAGE q AS FUNCTION two RETURN NUMBER; END q;", HEAD + PAIR + "\nEND q;"
+    for text in (f"{spec}\n{body}", f"{body}\n{spec}", f"{spec}\n/\n{body}\n/\n", f"{body}\n/\n{spec}\n/\n"):
+        assert "function:legacy.q.two" in {o.object_id for o in parse_sources_detailed({"q.sql": text}).objects}
 
 
 def test_a_string_in_the_specification_is_not_the_package_body():
