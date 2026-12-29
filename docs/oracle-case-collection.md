@@ -70,7 +70,14 @@ Most serious first. A failing hand-written test is a verdict whatever class the 
   actions are added to the trusted set (`validation/actions.py`) for that run only; every other check of an action
   still applies.
 * **Hand-prepared targets** (PostgreSQL): the 25 rows of `targets.py`, through the demo engine's target check.
-* The default test run runs 40 representative cases on PostgreSQL; `PV_ORACLE_CASES=all` runs all 385.
+* The default test run runs 40 representative cases on PostgreSQL; `PV_ORACLE_CASES=all` runs all 385. The default
+  is for quick feedback only: see "Before a merge" below.
+* **Columns that hold the clock** (`masked` in the test: tg-002, tg-003, rt-018). The stored value must lie between the
+  PostgreSQL server's own clock read just before and just after the test, in whole seconds, with no margin. The
+  target database of such a case gets a fixed-offset time zone in which it is about midday. So midnight is always
+  hours away, the zone has no summer time, and neither the test machine's clock nor its time zone plays a part. A
+  value that lost its time of day (`TRUNC(SYSDATE)`), an old value and a missing one all fail; a mutation test
+  proves the first for each of the three.
 * **Known findings** are strict expected failures that accept only the documented verdicts (kind, object and a
   fragment of the text). A fixed defect, a changed verdict and a broken runner all fail the suite; tests prove the
   last two.
@@ -87,6 +94,25 @@ python scripts/run_oracle_cases.py --pipeline --markdown                 # the t
 ```
 
 Two runs of the script on the same code give byte-identical JSON (checked).
+
+### Before a merge
+
+Run **every** case (`PV_ORACLE_CASES=all`, with `PV_REQUIRE_DB=1` and a throwaway PostgreSQL) before each merge that
+touches `backend/app/`, on the merged code. A green default run is not enough: the 40 default cases have missed
+changes in behaviour that the full collection shows. CI runs only the default cases, so this is a manual step.
+
+### After merge: steps still to do
+
+These belong to pull requests that are not merged yet. Until then the markers and expectations stay as they are.
+**After both #58 and #64 are merged:**
+
+1. Run every case on the merged code. The strict markers of changed cases then fail.
+2. Remove the OC-20 markers of **pk-023** and **rt-022** from `known.py`, if every object of the case now ends as the
+   case expects. If a verdict only changed, update the finding instead.
+3. Change the expectation of **dd-029** (XMLTYPE column): it says today that the whole run does not start
+   (`run: not_run`). With #58 a table that cannot be migrated stops only itself and what uses it.
+4. Leave **tg-008** as it is.
+5. Rebuild `manifest.json` and the appendix, and correct the results and OC-20 in this document.
 
 ## Results
 
@@ -410,8 +436,8 @@ the standalone `helper` too. The converted code is right (the test passes); the 
 
 * No live Oracle and no Gemini. Oracle's answers are written by hand; they can be wrong. Each is justified in the
   case's `why`, and none was computed by PostgreSQL.
-* A column that holds the clock must hold about the current time (`masked` in the test, within a day), not an exact
-  value. The harness folds the column names of both sides, so a view's exact column spelling is not checked (qn-022).
+* A column that holds the clock is checked against the server's clock during the test (see "How the cases are run"),
+  not against an exact value. The harness folds the column names of both sides, so a view's exact column spelling is not checked (qn-022).
 * Objects of uploads without tests end at best `passed_needs_review`: the collection's `pass` results for code rest on
   its own 281 tests, not on any recording. A few inputs per object prove those inputs, not the object.
 * Trigger tests run actions that the case files define, trusted for that run only.

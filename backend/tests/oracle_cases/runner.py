@@ -1,6 +1,6 @@
 """Run the Oracle case collection through PixelVyne's real analysis and pipeline, and judge each object.
 
-Two levels, both deterministic (no clock, no random order, no Gemini, no Oracle):
+Two levels, both deterministic (no random order, no Gemini, no Oracle; the clock only for masked columns, see server_clock):
 
 * ``observe_analysis``: orchestration.pipeline.analyse (parser, dependency graph, routes, readiness), with
   the case's schema map in force. No database.
@@ -200,9 +200,12 @@ def hand_answer_stages(case: Case):
             def validate(obj, cases, version):
                 outcomes = []
                 for test_case in cases:
+                    masked = answers[test_case.test_id].masked
+                    started = server_clock(env) if masked else None
                     target = _guarded("postgres", run_postgres, runner, obj, test_case, tables, by_id)
                     source = _source_answer(answers[test_case.test_id])
-                    target = clock_marked(target, answers[test_case.test_id].masked)
+                    if masked:
+                        target = clock_marked(target, masked, (started, server_clock(env)))
                     outcomes.append(compare(test_case, source, target, ordered_rows=bool(test_case.order_by)))
                 runner.rollback()
                 failed = sum(o.status is TestStatus.FAILED for o in outcomes)
@@ -237,15 +240,37 @@ def case_actions_trusted(case: Case) -> Iterator[None]:
         yield
 
 
-def clock_marked(result, masked: dict[str, set[str]]):
-    """The result with every masked column that holds about the current time replaced by CLOCK. NULL and any other
-    value stay as they are, so a stamp that never happened, or a wrong one, still differs from Oracle's answer."""
-    now = dt.datetime.now()
+def midday_zone(utc_hour: int) -> str:
+    """The fixed-offset time zone in which it is between 12:00 and 13:00 when it is ``utc_hour`` in UTC."""
+    return f"Etc/GMT{utc_hour - 12:+d}"          # these names count west of Greenwich as positive
+
+
+def server_clock(env) -> dt.datetime:
+    """The database server's clock in the time zone of the target database, whole seconds (as SYSDATE has).
+
+    Read on its own connection, so the tested session is left alone. _prepare set a time zone in which it is
+    about midday: midnight is hours away, so a value that lost its time of day can never be inside the window
+    by chance, and the zone's clock is never put forward or back. If that does not hold, nothing is judged."""
+    import psycopg
+
+    with psycopg.connect(env.runner_url.get_secret_value(), autocommit=True) as conn:
+        now = conn.execute("SELECT date_trunc('second', clock_timestamp())::timestamp").fetchone()[0]
+    if not 11 <= now.hour <= 15:
+        raise RuntimeError(f"the target's clock should be about midday, not {now:%H:%M} (is PGTZ set?)")
+    return now
+
+
+def clock_marked(result, masked: dict[str, set[str]], window: tuple[dt.datetime, dt.datetime]):
+    """The result with every masked column that holds the current time replaced by CLOCK: a value between the
+    server's clock just before and just after the test (``window``, no margin). NULL and any other value stay
+    as they are, so a stamp that never happened, a wrong one, or one that lost its time of day (TRUNC(SYSDATE))
+    still differs from Oracle's answer."""
+    first, last = window
 
     def mark(table: str, row: dict[str, Any]) -> dict[str, Any]:
-        def is_clock(column: str, value: Any) -> bool:   # a day's margin: the server's time zone may differ
-            return (column in masked.get(table, ()) and isinstance(value, dt.datetime)
-                    and abs(value.replace(tzinfo=None) - now) < dt.timedelta(days=1))
+        def is_clock(column: str, value: Any) -> bool:
+            return (column in masked.get(table, ()) and isinstance(value, dt.datetime) and value.tzinfo is None
+                    and first <= value <= last)
         return {c: CLOCK if is_clock(c, v) else v for c, v in row.items()}
 
     diffs = [d.model_copy(update={
@@ -303,6 +328,9 @@ def _prepare(admin, case: Case, sources) -> dict[str, Any]:
         admin.execute(f'GRANT USAGE, SELECT ON ALL SEQUENCES IN SCHEMA "{schema}" TO pv_runner')
     admin.commit()
     admin.autocommit = True
+    if any(t.masked for t in case.tests):        # see server_clock; for sessions opened from now on
+        hour = admin.execute("SELECT extract(hour FROM clock_timestamp() AT TIME ZONE 'UTC')::int").fetchone()[0]
+        admin.execute(f'ALTER DATABASE "{admin.info.dbname}" SET TimeZone TO \'{midday_zone(hour)}\'')
     return {"refused": dict(sorted(plan.refused.items())), "setup_errors": setup_errors}
 
 

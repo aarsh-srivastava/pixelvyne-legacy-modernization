@@ -17,6 +17,7 @@ import json
 import os
 import subprocess
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -149,12 +150,19 @@ def test_db_pipeline(case, admin_url):
     check(case.id, "pipeline", runner.judge_pipeline(case, seen))
 
 
-@pytest.mark.parametrize("case_id, object_id, test_id, before, after", [
+CLOCK_MUTATIONS = [
     ("tg-002", "trigger:legacy.emp_hire_stamp", "tg-002-a", ":NEW.hired_on := SYSDATE;", "NULL;"),
     ("tg-002", "trigger:legacy.emp_hire_stamp", "tg-002-a", ":= SYSDATE;", ":= DATE '2020-01-01';"),
     ("tg-003", "trigger:legacy.emp_salary_hist", "tg-003-a", "SYSDATE", "NULL"),
     ("rt-018", "procedure:legacy.log_event", "rt-018-a", "SYSDATE", "NULL"),
-])
+    # the time of day is lost: the right day, so a window of a day would accept it
+    ("tg-002", "trigger:legacy.emp_hire_stamp", "tg-002-a", ":= SYSDATE;", ":= TRUNC(SYSDATE);"),
+    ("tg-003", "trigger:legacy.emp_salary_hist", "tg-003-a", "SYSDATE", "TRUNC(SYSDATE)"),
+    ("rt-018", "procedure:legacy.log_event", "rt-018-a", "SYSDATE", "TRUNC(SYSDATE)"),
+]
+
+
+@pytest.mark.parametrize("case_id, object_id, test_id, before, after", CLOCK_MUTATIONS)
 def test_db_a_clock_column_still_tests_the_stamp(case_id, object_id, test_id, before, after, admin_url):
     # The value of a masked column cannot be fixed, but code that stores no time, or another time, must fail.
     case = BY_ID[case_id]
@@ -164,8 +172,37 @@ def test_db_a_clock_column_still_tests_the_stamp(case_id, object_id, test_id, be
     assert runner.observe_pipeline(mutant, admin_url)["objects"][object_id]["failed_tests"] == [test_id]
 
 
-def test_every_case_with_a_clock_column_has_a_mutation():
-    assert {c.id for c in CASES if any(t.masked for t in c.tests)} == {"tg-002", "tg-003", "rt-018"}
+def test_every_masked_test_has_a_mutation_that_loses_the_time_of_day():
+    masked = {(c.id, t.test_id) for c in CASES for t in c.tests if t.masked}
+    assert masked == {("tg-002", "tg-002-a"), ("tg-003", "tg-003-a"), ("rt-018", "rt-018-a")}
+    assert masked == {(case_id, test_id) for case_id, _, test_id, _, after in CLOCK_MUTATIONS if "TRUNC(SYSDATE)" in after}
+
+
+def test_only_the_servers_time_during_the_test_counts_as_the_clock():
+    from app.contracts.models import ExecutionResult, TableDiff
+
+    first, last = datetime(2026, 3, 29, 12, 30, 5), datetime(2026, 3, 29, 12, 30, 7)
+
+    def marked(value, column="at"):
+        result = ExecutionResult(engine="postgres", test_id="t", table_diffs=[TableDiff(table="log", inserted=[{column: value}])])
+        seen = runner.clock_marked(result, {"log": {"at"}}, (first, last))
+        return seen.table_diffs[0].inserted[0][column] == catalogue.CLOCK
+
+    assert marked(first) and marked(last) and marked(first + timedelta(seconds=1))
+    assert not marked(first, column="other")
+    for wrong in (first - timedelta(seconds=1), last + timedelta(seconds=1), first.replace(hour=0, minute=0, second=0),
+                  first - timedelta(hours=1), first + timedelta(hours=5, minutes=30), first - timedelta(days=1),
+                  first.replace(tzinfo=timezone.utc), None):
+        assert not marked(wrong), wrong
+
+
+def test_the_clock_tests_run_at_midday_whatever_the_time_is():
+    from zoneinfo import ZoneInfo
+
+    for hour in range(24):
+        for minute in (0, 59):
+            now = datetime(2026, 12, 31, hour, minute, 59, tzinfo=timezone.utc)
+            assert now.astimezone(ZoneInfo(runner.midday_zone(hour))).hour == 12
 
 
 # --- targets prepared by a person ----------------------------------------------------------------------
