@@ -275,7 +275,7 @@ class PackageSymbols:
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
     invoker_rights: bool = False              # AUTHID CURRENT_USER: names resolve in the caller's schema
     option_problem: str | None = None         # a header option that Oracle refuses or PixelVyne does not know
-    accessible_by: frozenset[str] | None = None   # ACCESSIBLE BY: the units that may use it (None: any)
+    accessible_by: frozenset[tuple[str | None, str]] | None = None   # ACCESSIBLE BY: the units that may use it (None: any)
 
 
 # The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name. Between the name and
@@ -311,8 +311,15 @@ def _sections(masked: str) -> dict[str, str]:
     return parts
 
 
-def _options(masked: str) -> tuple[str | None, frozenset[str] | None]:
-    """(what is wrong with the options of a package's headers, the names ACCESSIBLE BY lists), lower case."""
+def _accessor(unit: str) -> tuple[str | None, str]:
+    """(kind or None, [schema.]name) of one unit in an ACCESSIBLE BY list, lower case."""
+    kind = re.match(r"\s*(FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+(?=[\w$#\"])", unit, re.I)
+    name = ".".join(re.findall(_HEADER_ID, unit[kind.end():] if kind else unit)).replace('"', "").lower()
+    return (kind.group(1).lower() if kind else None, name)
+
+
+def _options(masked: str) -> tuple[str | None, frozenset[tuple[str | None, str]] | None]:
+    """(what is wrong with the options of a package's headers, the units ACCESSIBLE BY lists)."""
     problem, accessible = None, None
     for header in _PKG_HEADER.finditer(masked):
         options, at, seen = header.group(3), 0, set()
@@ -325,9 +332,7 @@ def _options(masked: str) -> tuple[str | None, frozenset[str] | None]:
                 break
             seen.add(kind)
             if kind == "accessible":
-                units = (re.sub(r"^\s*(?:FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+", "", unit, flags=re.I)
-                         for unit in option.group("by").split(","))
-                accessible = frozenset(".".join(re.findall(_HEADER_ID, unit)).replace('"', "").lower() for unit in units)
+                accessible = frozenset(_accessor(unit) for unit in option.group("by").split(","))
             at = option.end()
     return problem, accessible
 
@@ -1226,22 +1231,35 @@ def _recognised_at(report: FeatureReport, word: str) -> bool:
 
 def _package_options(masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols],
                      references: Iterable[str] | None) -> None:
-    """Options of CREATE PACKAGE that keep an object from being converted: one PixelVyne does not know, on the
-    package's own routines, and ACCESSIBLE BY, on code it does not list (Oracle refuses it, PLS-00904, but
-    PostgreSQL has no such limit, so the converted call would work)."""
-    if own in packages and packages[own].option_problem:
-        report.add("PACKAGE_OPTION", Handling.REVIEW,
-                   f"package {packages[own].name}: {packages[own].option_problem} is not known to be valid Oracle")
-    path = next((i.split(":", 1)[1].split("(")[0].split(".") for i in references or ()), None)   # [schema, name, ...]
-    names = {path[1], ".".join(path[:2])} if path else {own}
+    """Options of CREATE PACKAGE that keep an object from being converted: one PixelVyne does not know (Oracle may
+    refuse the package), on the package's own routines and on all code that uses it; and ACCESSIBLE BY, on code it
+    does not list (Oracle refuses it, PLS-00904, but PostgreSQL has no such limit, so the converted call would work)."""
+    first = next(iter(references or ()), None)
+    kind, path = first.split(":", 1) if first else (None, "")
+    path = path.split("(")[0].split(".")                          # [schema, name] or [schema, package, routine]
+    if own is not None:
+        kind = "package"                                          # ACCESSIBLE BY lists the unit, not its routines
+    names = {path[1], ".".join(path[:2])} if len(path) > 1 else {own}
     for package, symbols in packages.items():
-        if symbols.accessible_by is None or package == own or names & symbols.accessible_by:
+        if package == own:
+            if symbols.option_problem:
+                report.add("PACKAGE_OPTION", Handling.REVIEW,
+                           f"package {symbols.name}: {symbols.option_problem} is not known to be valid Oracle")
+            continue
+        listed = symbols.accessible_by is None or any(
+            name in names and wanted in (None, kind) for wanted, name in symbols.accessible_by)
+        if listed and not symbols.option_problem:
             continue
         used = re.search(rf'(?<![\w$#])"?{re.escape(package)}"?\s*\.', masked, re.I)
-        if used:
-            report.add("PACKAGE_NOT_ACCESSIBLE", Handling.REVIEW,
-                       f"it uses package {symbols.name}, whose ACCESSIBLE BY does not list it (PLS-00904 in Oracle)",
-                       line_of(masked, used.start()), " ".join(used.group(0).split()))
+        if not used:
+            continue
+        where = line_of(masked, used.start()), " ".join(used.group(0).split())
+        if symbols.option_problem:
+            report.add("PACKAGE_OPTION", Handling.REVIEW, (
+                f"it uses package {symbols.name}, whose {symbols.option_problem} is not known to be valid Oracle"), *where)
+        if not listed:
+            report.add("PACKAGE_NOT_ACCESSIBLE", Handling.REVIEW, (
+                f"it uses package {symbols.name}, whose ACCESSIBLE BY does not list it (PLS-00904 in Oracle)"), *where)
 
 
 def _package_references(

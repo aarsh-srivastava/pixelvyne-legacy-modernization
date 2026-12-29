@@ -131,6 +131,37 @@ def test_code_that_accessible_by_does_not_list_needs_a_person():
     assert read(upload() + caller("other")).routes["function:legacy.other"].value == "rules"
 
 
+@pytest.mark.parametrize("listed, passes", [
+    ("TRIGGER k", False), ("PROCEDURE k", False), ("PACKAGE k", False), ("FUNCTION k", True), ("k", True), ("function legacy.k", True),
+    ("TRIGGER k, FUNCTION k", True)])
+def test_accessible_by_compares_the_kind_of_unit(listed, passes):
+    routes = read(upload(options=f" ACCESSIBLE BY ({listed})") + caller("k")).routes
+    assert (routes["function:legacy.k"].value == "rules") is passes
+
+
+@pytest.mark.parametrize("listed, passes", [("PACKAGE z", True), ("z", True), ("FUNCTION z", False), ("FUNCTION m", False)])
+def test_accessible_by_lists_a_package_not_its_routines(listed, passes):
+    other = ("CREATE PACKAGE z AS FUNCTION m RETURN NUMBER; END;\n/\nCREATE PACKAGE BODY z AS\n"
+             "  FUNCTION m RETURN NUMBER IS BEGIN RETURN p.f(1); END m;\nEND;\n/\n")
+    routes = read(upload(options=f" ACCESSIBLE BY ({listed})") + other).routes
+    assert (routes["function:legacy.z.m"].value == "rules") is passes
+
+
+@pytest.mark.parametrize("options", [" NOSUCH", " AUTHID NOBODY", " AUTHID", " ACCESSIBLE BY ()", " DEFAULT COLLATION BINARY_CI"])
+@pytest.mark.parametrize("user, object_id", [
+    ("CREATE FUNCTION u RETURN NUMBER IS BEGIN RETURN p.c; END u;\n/\n", "function:legacy.u"),
+    ('CREATE FUNCTION u RETURN NUMBER IS BEGIN RETURN "P" . c; END u;\n/\n', "function:legacy.u"),
+    ("CREATE FUNCTION u RETURN NUMBER IS BEGIN RETURN legacy.p.c; END u;\n/\n", "function:legacy.u"),
+    ("CREATE FUNCTION u RETURN NUMBER IS v p.c%TYPE; BEGIN RETURN v; END u;\n/\n", "function:legacy.u"),
+    ("CREATE VIEW u AS SELECT p.f(1) x FROM dual;\n", "view:legacy.u"),
+    ("CREATE PACKAGE u AS FUNCTION m RETURN NUMBER; END;\n/\nCREATE PACKAGE BODY u AS\n"
+     "  FUNCTION m RETURN NUMBER IS BEGIN RETURN p.c; END m;\nEND;\n/\n", "function:legacy.u.m")])
+def test_a_bad_option_stops_every_user_of_the_package(options, user, object_id):
+    """A package of constants has no routine to stop, and its constant was put into the user's code."""
+    package = f"CREATE PACKAGE p{options} AS c CONSTANT NUMBER := 1; FUNCTION f (a NUMBER) RETURN NUMBER; END;\n/\n"
+    assert read(package + user).routes[object_id].value == "review"
+
+
 def test_a_header_that_cannot_be_read_refuses_the_upload_cleanly():
     with pytest.raises(MigrationInputError):
         read("CREATE PACKAGE p;\n/\n")
