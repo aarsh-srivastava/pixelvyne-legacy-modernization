@@ -8,12 +8,15 @@ from __future__ import annotations
 import pytest
 
 from app.contracts import Route
+from app.migration.caught_errors import RoutineEffects, caught_changes
 from app.migration.converter import OracleToPostgresConverter
+from app.migration.features import mask_oracle
 from app.orchestration.pipeline import analyse
 from app.orchestration.run_result import routes_for
 from app.contracts.pipeline import SourceFile
 from app.parsers.oracle_parser import parse_sources
 from app.validation.triage import routing_reasons
+from tests import caught_errors_model as model
 
 CODE = "CAUGHT_ERROR_UNDO"
 TABLES = """
@@ -71,6 +74,30 @@ STOPPED = {
     "FORALL": f"FORALL i IN 1..3 {INSERT}\n{IGNORE}",
     "dynamic SQL": f"EXECUTE IMMEDIATE 'DELETE FROM emp';\n{INSERT}\n{IGNORE}",
     "text too long for the variable": f"{UPDATE}\nw := 'abcdef';\n{IGNORE}",
+    "left by EXIT, the body ends in RETURN":
+        f"FOR i IN 1..3 LOOP {UPDATE} IF p_id = 1 THEN EXIT; END IF; RETURN; END LOOP;\n{INSERT}\n"
+        "EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL;",
+    "the same in WHILE, the body ends in RAISE":
+        f"WHILE p_id > 1 LOOP {UPDATE} IF p_id = 1 THEN EXIT; END IF; RAISE TOO_MANY_ROWS; END LOOP;\n{INSERT}\n"
+        "EXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL;",
+    "a plain loop left by EXIT WHEN":
+        f"LOOP {UPDATE} EXIT WHEN p_id = 1; RETURN; END LOOP;\n{INSERT}\n{IGNORE}",
+    "EXIT of an outer loop":
+        f"<<a>> LOOP LOOP {UPDATE} EXIT a; END LOOP; RETURN; END LOOP a;\n{INSERT}\n{IGNORE}",
+    "EXIT from a handler":
+        f"LOOP BEGIN {SELECT} RETURN; EXCEPTION WHEN NO_DATA_FOUND THEN {LOG} EXIT; END; END LOOP;\n{INSERT}\n{IGNORE}",
+    "CONTINUE, then the next turn fails":
+        f"FOR i IN 1..3 LOOP {UPDATE} CONTINUE WHEN p_id = 1; RETURN; END LOOP;\n{IGNORE}",
+    "CONTINUE of an outer loop":
+        f"<<a>> FOR i IN 1..3 LOOP LOOP {INSERT} CONTINUE a; END LOOP; END LOOP;\n{IGNORE}",
+    "a condition that converts": f"{UPDATE}\nIF w = 1 THEN NULL; END IF;\n{IGNORE}",
+    "a condition with arithmetic": f"{UPDATE}\nIF p_id / v > 1 THEN NULL; END IF;\n{IGNORE}",
+    "a CASE selector that converts": f"{UPDATE}\nCASE w WHEN 1 THEN NULL; ELSE NULL; END CASE;\n{IGNORE}",
+    "a loop to a variable, which can be null": f"{UPDATE}\nFOR i IN 1..v LOOP NULL; END LOOP;\n{IGNORE}",
+    "a value that may not fit in an inner declaration":
+        f"{UPDATE}\nDECLARE d NUMBER(1) := p_id; BEGIN NULL; END;\n{IGNORE}",
+    "text whose bytes may not fit": f"{UPDATE}\nw := '\u00e4\u00f6';\n{IGNORE}",
+    "PUT_LINE of a call": f"{UPDATE}\nDBMS_OUTPUT.PUT_LINE(TO_NUMBER(w));\n{IGNORE}",
     "nextval between": f"{UPDATE}\nv := emp_seq.NEXTVAL;\n{INSERT}\n{IGNORE}",
 }
 
@@ -95,6 +122,12 @@ HARMLESS = {
         "EXCEPTION WHEN NO_DATA_FOUND THEN p_status := 'none';",
     "either one change or the other": f"IF p_id = 1 THEN {UPDATE} ELSE {INSERT} END IF;\n{IGNORE}",
     "return after the change": f"IF p_id = 1 THEN {UPDATE} RETURN; END IF;\n{INSERT}\n{IGNORE}",
+    "a number compared": f"{INSERT}\nIF p_id > 5 AND NOT (v = -1 OR p_id <= v) THEN NULL; END IF;\n{IGNORE}",
+    "a test for NULL": f"{INSERT}\nIF v IS NOT NULL THEN p_status := 'ok'; END IF;\n{IGNORE}",
+    "a plain loop with one change in a block of its own":
+        f"LOOP BEGIN {INSERT} {IGNORE} END; EXIT WHEN p_id = 1; END LOOP;",
+    "a plain loop left after its only change": f"LOOP {INSERT} EXIT; END LOOP;\n{IGNORE}",
+    "a loop with numbers after the change": f"{INSERT}\nFOR i IN 1..3 LOOP NULL; END LOOP;\n{IGNORE}",
     "nextval is not undone in Oracle or PostgreSQL": f"v := emp_seq.NEXTVAL;\n{INSERT}\n{IGNORE}",
 }
 
@@ -171,6 +204,41 @@ BEGIN
 END;
 /
 """
+
+
+def test_a_message_after_the_change_does_not_stop_it():
+    for message in ("'saved'", "v"):
+        assert reasons(proc(f"{INSERT}\nDBMS_OUTPUT.PUT_LINE({message});\n{IGNORE}")) == {}
+
+
+def test_a_function_checks_its_return_value():
+    code = ("CREATE OR REPLACE FUNCTION f(p_id IN NUMBER) RETURN NUMBER IS\n  t VARCHAR2(9);\nBEGIN\n"
+            f"{INSERT}\nRETURN t;\nEXCEPTION WHEN OTHERS THEN RETURN 0;\nEND f;\n/\n")
+    assert "f" in reasons(code)
+    assert reasons(code.replace("RETURN t;", "RETURN p_id;")) == {}
+
+
+def test_a_raised_exception_with_an_error_number_is_caught_by_that_error_s_handler():
+    body = f"{UPDATE}\nIF p_id = 1 THEN RAISE e_dup; END IF;\nEXCEPTION WHEN DUP_VAL_ON_INDEX THEN NULL;"
+    assert "p" in reasons(proc(body, decls="e_dup EXCEPTION; PRAGMA EXCEPTION_INIT(e_dup, -1);"))
+
+
+def test_random_control_flow_has_no_missed_case():
+    """caught_errors_model runs each program by both databases' rules: whenever they can differ, a routine of
+    the program must be stopped."""
+    diverging = 0
+    for seed in range(1000):
+        routines, source = model.program(seed)
+        if not model.diverges(routines, seed, 40):
+            continue
+        diverging += 1
+        objects = parse_sources({"1.sql": source})
+        effects = RoutineEffects(objects)
+        found = [caught_changes(mask_oracle(o.source_code, keep_positions=True), effects, None, o.source_code)
+                 for o in objects if o.type.value in ("function", "procedure", "trigger")]
+        assert len(found) == 4 and None not in found, source
+        assert any(found), f"seed {seed} is missed:\n{source}"
+    assert diverging >= 60
 
 
 def test_a_trigger_body_is_checked_like_a_routine():

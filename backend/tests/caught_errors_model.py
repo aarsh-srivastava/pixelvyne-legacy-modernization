@@ -135,10 +135,11 @@ def _text(node, pad: str) -> str:
     raise AssertionError(kind)
 
 
-def program(seed: int, depth: int = 3) -> tuple[dict[str, tuple], str]:
+def program(seed: int, depth: int = 2) -> tuple[dict[str, tuple], str]:
     """({routine: its block}, the source): p1, which uses q1, f1, a local procedure and log_t's trigger."""
     rng = random.Random(seed)
     writer, routines, source = _Writer(rng), {}, [TABLES]
+    helpers = 0.4 if seed % 2 else 0.0       # a stopped helper stops p1 too, which would hide a mistake in p1
     variables = "v NUMBER;\n  w VARCHAR2(3);\n  b BOOLEAN;\n  " + OWN
 
     def body(block) -> str:
@@ -148,20 +149,20 @@ def program(seed: int, depth: int = 3) -> tuple[dict[str, tuple], str]:
     def unit(head: str, name: str, block: tuple, local: str = "") -> str:
         return f"CREATE OR REPLACE {head} IS\n  {variables}\n{local}{body(block)[:-4]}END {name};\n/\n"
 
-    trigger = writer.block(1, chance=0.5)
+    trigger = writer.block(1, chance=helpers)
     trigger = (*trigger[:2], [n for n in trigger[2] if "log_t" not in str(n)] or [("do", "NULL;", "none", ())],
                [(n, [c for c in code if "log_t" not in str(c)] or [("do", "NULL;", "none", ())])
                 for n, code in trigger[3]])
     routines["trigger"] = trigger
     source.append(f"CREATE OR REPLACE TRIGGER log_trg BEFORE INSERT ON log_t FOR EACH ROW\nDECLARE\n  p_id NUMBER;\n"
                   f"  {variables}\n{body(trigger)}\n/\n")
-    routines["q1"] = writer.block(depth - 1, chance=0.4)
+    routines["q1"] = writer.block(depth - 1, chance=helpers)
     source.append(unit("PROCEDURE q1(p_id IN NUMBER)", "q1", routines["q1"]))
     writer.calls, writer.function = ["q1"], True
-    routines["f1"] = writer.block(depth - 2, chance=0.3)
+    routines["f1"] = writer.block(depth - 2, chance=helpers)
     source.append(unit("FUNCTION f1(p_id IN NUMBER) RETURN NUMBER", "f1", routines["f1"]))
     writer.calls, writer.function = ["q1", "f1"], False
-    routines["loc"] = writer.block(1, chance=0.3)
+    routines["loc"] = writer.block(1, chance=helpers)
     local = f"  PROCEDURE loc(p_id IN NUMBER) IS\n{body(routines['loc'])}\n"
     writer.calls = ["q1", "f1", "loc"]
     routines["p1"] = writer.block(depth, chance=0.9)
