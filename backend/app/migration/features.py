@@ -31,6 +31,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
+from app.contracts import MigrationInputError
 from app.migration.allow_list import (
     ALLOWED_FUNCTIONS,
     ALLOWED_WORDS,
@@ -273,12 +274,24 @@ class PackageSymbols:
     members: frozenset[str]
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
     invoker_rights: bool = False              # AUTHID CURRENT_USER: names resolve in the caller's schema
+    option_problem: str | None = None         # a header option that Oracle refuses or PixelVyne does not know
+    accessible_by: frozenset[str] | None = None   # ACCESSIBLE BY: the units that may use it (None: any)
 
 
-# The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name.
+# The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name. Between the name and
+# IS or AS stand the options: AUTHID, ACCESSIBLE BY (...), DEFAULT COLLATION and SHARING, in any order.
+_HEADER_ID = r'(?:"[^"]+"|[\w$#]+(?![\w$#]))'
 _PKG_HEADER = re.compile(
-    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE\s+(BODY\s+)?"
-    r"(?:[\w$#\"]+\s*\.\s*)?([\w$#\"]+)\s+(?:AS|IS)\b", re.I)
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE(?:\s+(BODY)(?![\w$#]))?"
+    rf"(?:\s+|(?=\"))(?:{_HEADER_ID}\s*\.\s*)?({_HEADER_ID})"
+    r"((?:\"[^\"]*\"|(?!(?<![\w$#])(?:AS|IS)(?![\w$#]))[^;\"])*)(?<![\w$#])(?:AS|IS)(?![\w$#])", re.I)
+_ACCESSOR = rf"(?:(?:FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+)?(?:{_HEADER_ID}\s*\.\s*)?{_HEADER_ID}"
+#: The options Oracle takes in a specification. A body takes SHARING only.
+_PKG_OPTION = re.compile(
+    r"\s*(?:(?P<authid>AUTHID)\s+(?:CURRENT_USER|DEFINER)(?![\w$#])"
+    rf"|(?P<accessible>ACCESSIBLE)\s+BY\s*\((?P<by>\s*{_ACCESSOR}(?:\s*,\s*{_ACCESSOR})*\s*)\)"
+    r"|(?P<collation>DEFAULT)\s+COLLATION\s+USING_NLS_COMP(?![\w$#])"
+    r"|(?P<sharing>SHARING)\s*=\s*(?:METADATA|NONE)(?![\w$#]))\s*", re.I)
 _MEMBER = re.compile(r"\b(?:FUNCTION|PROCEDURE)\s+([A-Za-z_][\w$#]*)", re.I)
 _LITERAL = re.compile(r"^(?:-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|'x'|''|NULL|TRUE|FALSE)$", re.I)
 _DECLARATION = re.compile(
@@ -296,6 +309,27 @@ def _sections(masked: str) -> dict[str, str]:
         end = headers[k + 1].start() if k + 1 < len(headers) else len(masked)
         parts["body" if match.group(1) else "spec"] = masked[match.end():end]
     return parts
+
+
+def _options(masked: str) -> tuple[str | None, frozenset[str] | None]:
+    """(what is wrong with the options of a package's headers, the names ACCESSIBLE BY lists), lower case."""
+    problem, accessible = None, None
+    for header in _PKG_HEADER.finditer(masked):
+        options, at, seen = header.group(3), 0, set()
+        while options[at:].strip():
+            option = _PKG_OPTION.match(options, at)
+            kind = option.lastgroup if option and option.lastgroup != "by" else "accessible"
+            if option is None or kind in seen or header.group(1) and kind != "sharing":
+                words = " ".join(options[at:].split())
+                problem = problem or f"{'body' if header.group(1) else 'specification'} option {words}"
+                break
+            seen.add(kind)
+            if kind == "accessible":
+                units = (re.sub(r"^\s*(?:FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+", "", unit, flags=re.I)
+                         for unit in option.group("by").split(","))
+                accessible = frozenset(".".join(re.findall(_HEADER_ID, unit)).replace('"', "").lower() for unit in units)
+            at = option.end()
+    return problem, accessible
 
 
 def _declarations(section: str) -> list[str]:
@@ -343,10 +377,11 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
     masked = mask_oracle(source)
     names = [m.group(2).strip('"').lower() for m in _PKG_HEADER.finditer(masked)]
     if not names:
-        raise ValueError("not a package: no CREATE PACKAGE header found")
+        raise MigrationInputError("a CREATE PACKAGE statement has a header PixelVyne cannot read. Nothing was migrated.")
     name = names[0]
     sections = _sections(masked)
-    members = frozenset(m.group(1).lower() for m in _MEMBER.finditer(masked))
+    problem, accessible = _options(masked)
+    members = frozenset(m.group(1).lower() for part in sections.values() for m in _MEMBER.finditer(part))  # not ACCESSIBLE BY's
     others = [_masked_or_as_written(s) for s in other_sources]
 
     variables: dict[str, PackageVariable] = {}
@@ -375,7 +410,8 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
                 assigned=assigned,
             )
     return PackageSymbols(name, variables, members, tuple(other_declarations),
-                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)))
+                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)), option_problem=problem,
+                          accessible_by=accessible)
 
 
 def literal_value(source: str, package: PackageSymbols, variable: str) -> str:
@@ -561,6 +597,7 @@ def detect_features(
 
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
+    _package_options(masked, report, package and package.lower(), packages, references)
     _unknown_constructs(masked, report, packages, names)
     if references is not None:
         references = list(references)
@@ -922,8 +959,13 @@ def package_symbols(objects: Iterable) -> dict[str, PackageSymbols]:
     objects = list(objects)
     upload = upload_schema()
     own = [o for o in objects if o.object_id.split(":", 1)[1].split(".")[0] == upload]
-    return {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in own if x is not o])
-            for o in own if getattr(o.type, "value", o.type) == "package"}
+    found = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in own if x is not o])
+             for o in own if getattr(o.type, "value", o.type) == "package"}
+    for name, symbols in found.items():
+        if symbols.name != name:              # BODY"P": read as a package called body
+            raise MigrationInputError(f"PixelVyne cannot tell the name of package {symbols.name} from its header. "
+                                      "Nothing was migrated.")
+    return found
 
 
 def known_names(objects: Iterable) -> set[str]:
@@ -1180,6 +1222,26 @@ def _recognised_at(report: FeatureReport, word: str) -> bool:
         word in re.findall(r"[A-Z_$#]+", (f.text or "").upper()) or f.feature in (word, _PART_OF.get(word))
         for f in report.findings
     )
+
+
+def _package_options(masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols],
+                     references: Iterable[str] | None) -> None:
+    """Options of CREATE PACKAGE that keep an object from being converted: one PixelVyne does not know, on the
+    package's own routines, and ACCESSIBLE BY, on code it does not list (Oracle refuses it, PLS-00904, but
+    PostgreSQL has no such limit, so the converted call would work)."""
+    if own in packages and packages[own].option_problem:
+        report.add("PACKAGE_OPTION", Handling.REVIEW,
+                   f"package {packages[own].name}: {packages[own].option_problem} is not known to be valid Oracle")
+    path = next((i.split(":", 1)[1].split("(")[0].split(".") for i in references or ()), None)   # [schema, name, ...]
+    names = {path[1], ".".join(path[:2])} if path else {own}
+    for package, symbols in packages.items():
+        if symbols.accessible_by is None or package == own or names & symbols.accessible_by:
+            continue
+        used = re.search(rf'(?<![\w$#])"?{re.escape(package)}"?\s*\.', masked, re.I)
+        if used:
+            report.add("PACKAGE_NOT_ACCESSIBLE", Handling.REVIEW,
+                       f"it uses package {symbols.name}, whose ACCESSIBLE BY does not list it (PLS-00904 in Oracle)",
+                       line_of(masked, used.start()), " ".join(used.group(0).split()))
 
 
 def _package_references(
