@@ -395,3 +395,78 @@ def test_scanning_from_lists_stays_linear():
     reads, _ = extract_table_references(flat)
     assert len(reads) == 60_000
     assert time.perf_counter() - started < 15    # 2 s alone; a busy CI machine needs room
+
+
+# ================================================================== 3. a comment in a foreign key
+
+_KEY_COLUMNS = "id NUMBER(6) PRIMARY KEY, dept_id NUMBER(4)"
+#: (the parent's CREATE TABLE, the child's columns and keys with ``{c}`` right after REFERENCES, the parent's
+#: object_id, whether the DDL plan can create both tables: it refuses a case-sensitive parent)
+FOREIGN_KEYS = {
+    "inline column key": (
+        "dept", "id NUMBER(6) PRIMARY KEY, dept_id NUMBER(4) REFERENCES{c}dept (id)", "table:legacy.dept", True),
+    "inline key without columns": (
+        "dept", "id NUMBER(6) PRIMARY KEY, dept_id NUMBER(4) REFERENCES{c}dept", "table:legacy.dept", True),
+    "table-level key": (
+        "dept", _KEY_COLUMNS + ", CONSTRAINT emp_fk FOREIGN KEY (dept_id) REFERENCES{c}dept (id)",
+        "table:legacy.dept", True),
+    "key into another schema": (
+        "hr.dept", _KEY_COLUMNS + ", CONSTRAINT emp_fk FOREIGN KEY (dept_id) REFERENCES{c}hr.dept (id)", "table:hr.dept", True),
+    "quoted name": (
+        '"DEPT"', _KEY_COLUMNS + ', CONSTRAINT emp_fk FOREIGN KEY (dept_id) REFERENCES{c}"DEPT" (id)', "table:legacy.dept", True),
+    "quoted mixed-case name": (
+        '"Dept"', _KEY_COLUMNS + ', CONSTRAINT emp_fk FOREIGN KEY (dept_id) REFERENCES{c}"Dept" (id)', "table:legacy.dept", False),
+}
+
+
+def _key_results(parent: str | None, child: str, comment: str) -> dict:
+    """What the parser, the readiness report and the DDL plan say about the child table."""
+    from dataclasses import asdict
+
+    from app.orchestration.readiness import build_readiness
+    from app.orchestration.run_result import routes_for
+    from app.parsers.dependency_analyzer import analyze_dependencies
+    from app.parsers.references import references_by_line
+    from app.schema.ddl import plan_schema
+
+    files = {"b_child.sql": f"CREATE TABLE emp ({child.format(c=comment)});\n"}
+    if parent is not None:
+        files["a_parent.sql"] = f"CREATE TABLE {parent} (id NUMBER(4) PRIMARY KEY);\n"
+    with schema_map_in_use({"legacy": "public", "hr": "hr_target"}):
+        result = parse_sources_detailed(files)
+        graph = analyze_dependencies(result.objects)
+        refs = references_by_line(result.objects, graph, result.locations, result.declared_names,
+                                  result.declared_schemas)
+        readiness = build_readiness(result.objects, routes_for(result.objects), graph, refs, result.locations)
+        plan = plan_schema(files.values(), expected_tables=sorted(o.object_id for o in result.objects),
+                           expected_sequences=[])
+    return {"parser": asdict(result) | {"objects": [o.model_dump(mode="json") for o in result.objects]},
+            "readiness": readiness.model_dump(mode="json"), "plan": asdict(plan)}
+
+
+@pytest.mark.parametrize("comment", ["/*c*/", "/* REFERENCES other */", "/*a*//*b*/"])
+@pytest.mark.parametrize("key", FOREIGN_KEYS)
+def test_a_comment_after_references_changes_no_result(key, comment):
+    parent, child, parent_id, planned = FOREIGN_KEYS[key]
+    plain, commented = _key_results(parent, child, " "), _key_results(parent, child, comment)
+    for part in plain:
+        assert commented[part] == plain[part], part
+    # ... and the shared result is the right one, not the same mistake twice
+    emp = next(o for o in commented["parser"]["objects"] if o["object_id"] == "table:legacy.emp")
+    assert emp["depends_on"] == [parent_id]
+    if planned:
+        assert not commented["plan"]["refused"]
+        assert commented["plan"]["references"] == [("table:legacy.emp", parent_id)]
+    else:
+        assert "table:legacy.emp" in commented["plan"]["refused"]       # refused, the key is not dropped
+
+
+@pytest.mark.parametrize("key", FOREIGN_KEYS)
+def test_a_comment_after_references_does_not_hide_a_missing_table(key):
+    _, child, parent_id, _ = FOREIGN_KEYS[key]
+    plain, commented = _key_results(None, child, " "), _key_results(None, child, "/*c*/")
+    assert commented == plain
+    missing = parent_id.replace("table:", "unresolved:")
+    entry = next(e for e in commented["readiness"]["objects"] if e["object_id"] == "table:legacy.emp")
+    assert missing in entry["blocked_by"]
+    assert "table:legacy.emp" in commented["plan"]["refused"]
