@@ -10,12 +10,55 @@ from __future__ import annotations
 import random
 from dataclasses import dataclass, field
 
+#: Where Oracle's grammar takes a name from outside the code, {n} being a quoted name. In a declaration ...
+DECLARED = (
+    "{v} {n};", "{v} NUMBER := {n}(1);", "{v} NUMBER := {n};", "{v} NUMBER := pk.{n};", "{v} {n}.id%TYPE;", "{v} {n}.t0.id%TYPE;",
+    "{v} CONSTANT NUMBER := {n}.c;", '{v} {n}."Id"%TYPE;', "{v} {n}.t_rec;", "TYPE {v} IS TABLE OF {n} INDEX BY PLS_INTEGER;",
+    "TYPE {v} IS RECORD (a NUMBER, b {n});", "SUBTYPE {v} IS {n};", "TYPE {v} IS REF CURSOR RETURN {n}%ROWTYPE;",
+    "CURSOR {v} IS SELECT {n}(id) c FROM t0;", "CURSOR {v}(a {n}.t) IS SELECT 1 c FROM t0;", "{v} t0@{n}%ROWTYPE;",
+    "CURSOR {v} RETURN {n}%ROWTYPE IS SELECT id FROM t0;", "{v} NUMBER DEFAULT NVL({n}.f(1), 0);",
+    "PROCEDURE {v}(a {n}) IS BEGIN NULL; END;", "FUNCTION {v} RETURN {n} IS BEGIN RETURN NULL; END;",
+    "PROCEDURE {v} IS BEGIN {n}; END;", "PROCEDURE {v}(a NUMBER := {n}) IS BEGIN NULL; END;")
+#: ... and in a statement.
+STATED = (
+    "{n};", "{n}(1);", "{n}.p;", "legacy.{n}(v);", "v := {n};", "v := {n}(1) + 1;", "v := {n}.c;", "v := 1 + {n}.f(v);", "{n}.g := 1;",
+    'DELETE {n}."EMPLOYEES";', "DELETE FROM {n}.t0;", "UPDATE ({n}) SET id = 1;", "UPDATE {n}.t0 SET id = 1;", "UPDATE t0 SET id = {n};",
+    "UPDATE t0 SET id = {n}(id), x = 1;", "INSERT INTO t0 (id) VALUES ({n});", "INSERT INTO t0 (id) SELECT {n}(1) FROM dual;",
+    "INSERT INTO ({n}) VALUES (1);", "DELETE FROM t0@{n};", "DELETE FROM t0 WHERE id = {n};", "DELETE FROM t0 WHERE {n}.f(id) = 1;",
+    "DELETE FROM t0 a WHERE EXISTS (SELECT 1 FROM {n} b WHERE b.id = a.id);", "SELECT {n} INTO v FROM dual;",
+    "SELECT MAX({n}(id)) INTO v FROM t0;", "SELECT id INTO v FROM t0 ORDER BY {n};", "SELECT CAST(id AS {n}) INTO v FROM t0;",
+    "SELECT 1 INTO v FROM t0 a, {n};", "SELECT 1 INTO v FROM t0 a JOIN t0 b ON a.id = b.id, {n} c;", "SELECT 1 INTO v FROM TABLE({n}(1));",
+    "SELECT 1 INTO v FROM ONLY ({n});", "SELECT 1 INTO v FROM t0 a WHERE a.id IN (1, {n});",
+    "SELECT 1 INTO v FROM (({n} a JOIN t0 b ON 1 = 1));",
+    "SELECT {n}.NEXTVAL INTO v FROM dual;", "SELECT 1 INTO v FROM t0 GROUP BY {n}(id);", "SELECT 1 INTO v FROM t0 PARTITION ({n});",
+    "MERGE INTO t0 a USING {n} b ON (a.id = b.id) WHEN MATCHED THEN UPDATE SET a.x = 1;", "IF {n} THEN NULL; END IF;",
+    "IF v = 1 THEN {n}; ELSE NULL; END IF;", "CASE v WHEN {n} THEN NULL; ELSE NULL; END CASE;", "WHILE {n}(1) LOOP NULL; END LOOP;",
+    "FOR i IN 1..{n} LOOP NULL; END LOOP;", "FOR i IN {n} LOOP NULL; END LOOP;", "FOR i IN {n}.c LOOP NULL; END LOOP;",
+    "LOOP EXIT WHEN {n}(1); END LOOP;", "OPEN {n}.c;", "RAISE {n}.e;", "BEGIN NULL; EXCEPTION WHEN {n}.e THEN NULL; END;",
+    "LOCK TABLE t0, {n} IN SHARE MODE;", "dbms_output.put_line({n});", "DECLARE a {n}; BEGIN NULL; END;",
+    "v := CASE WHEN v = 1 THEN {n} ELSE 2 END;",
+    "SELECT 1 INTO v FROM t0 a, (SELECT {n}.c FROM dual) b;", "SELECT 1 INTO v FROM t0 START WITH id = 1 CONNECT BY PRIOR id = {n};")
+#: The same name as the code's own, in a block of its own just before: it says nothing about the use after it.
+DECOYS = ("DECLARE {n} NUMBER; BEGIN {n} := 1; END;", "FOR {n} IN 1..2 LOOP v := {n}; END LOOP;", "SELECT 1 {n} INTO v FROM dual;",
+          "SELECT {n}.id INTO v FROM t0 {n};", "<<{n}>> LOOP EXIT {n}; END LOOP {n};",
+          "DECLARE CURSOR a({n} NUMBER) IS SELECT {n} c FROM dual; BEGIN OPEN a({n} => 1); END;",
+          "FOR r IN (SELECT id AS {n} FROM t0 ORDER BY {n}) LOOP v := 1; END LOOP;")
+#: Statements that are no object.
+LOOSE = ("ALTER TABLE t0 MODIFY (id DEFAULT {n}(1));", "ALTER TABLE t0 RENAME TO {n};",
+    "PROMPT keys\nALTER TABLE t0 ADD FOREIGN KEY (id) REFERENCES {n};",
+         "CREATE MATERIALIZED VIEW mv AS SELECT {n}(id) c FROM t0;", "CREATE INDEX ix ON t0 ({n}(id));", "RENAME {n} TO t9;",
+         "CREATE TYPE ty AS TABLE OF {n};\n/", "GRANT SELECT ON {n} TO x;", "CREATE SYNONYM sz FOR {n};",
+    "INSERT INTO t0 SELECT 1 FROM {n};",
+         "CREATE FORCE VIEW fv AS SELECT 1 c FROM {n};", "BEGIN\n  {n};\nEND;\n/", "COMMENT ON TABLE {n} IS 'x';", "DROP TABLE {n};",
+         "CREATE GLOBAL TEMPORARY TABLE gt (a {n});", "ALTER TRIGGER {n} DISABLE;", "ANALYZE TABLE {n} COMPUTE STATISTICS;")
+
 BAD_NAMES = ("My Table", "ORDER LINES", "a-b", "Emp.Old", "50% off", "É t", "it's", "My  Table")
 
 
 @dataclass
 class Item:
-    kind: str                                   # table, view, sequence, function, procedure, trigger, package
+    #: table, view, sequence, function, procedure, trigger, package; "outside": something the upload only names
+    kind: str
     name: str
     package: str | None = None
     bad: bool = False
@@ -40,7 +83,7 @@ class Upload:
     files: dict[str, str]
     items: list[Item]                           # members included
     reached: set[str]                           # ids of what must not pass (bad names have none)
-    missed_members: set[str]                    # members the parser does not find (END without a name)
+    refused: bool                               # a statement that is no object has a bad name
 
 
 def _spelled(rng: random.Random, item: Item, *, own: bool = False) -> str:
@@ -109,6 +152,12 @@ def _change(rng, item: Item, verb: str) -> str:
 def _use(rng, item: Item) -> tuple[str, str]:
     """(a declaration, a statement) that use ``item``; one of them is empty."""
     name = _spelled(rng, item)
+    if item.kind == "outside":
+        own = f"g{rng.randrange(10**6)}"
+        if rng.random() < 0.35:
+            return rng.choice(DECLARED).format(n=name, v=own), ""
+        decoy = rng.choice(DECOYS).format(n=name) + " " if rng.random() < 0.4 else ""
+        return "", decoy + rng.choice(STATED).format(n=name)
     if item.kind in ("table", "view"):
         return rng.choice((("", _query(rng, item, "v") + ";"), (f"r{rng.randrange(10**6)} {name}%ROWTYPE;", ""),
                            (f"r{rng.randrange(10**6)} {name}.id%TYPE;", ""), ("", f"LOCK TABLE {name} IN SHARE MODE;"),
@@ -176,8 +225,13 @@ def upload(seed: int) -> Upload:
         items.append(Item("table", f"T{i}"))
     items += [Item("sequence", "SQ1")]
     items += [b for b in bads]
+    if rng.random() < 0.6:
+        bads.append(Item("outside", rng.choice(("My Func", "MY PKG", "x-y", "p q")), bad=True, declared=False))
+        items.append(bads[-1])
     tables = [i for i in items if i.kind == "table" and i.declared]
     for table in tables:
+        if not table.bad and rng.random() < 0.15:
+            table.uses = some(("outside",), 1)
         others = [t for t in tables if t is not table]
         for _ in range(rng.randrange(2)):
             parent = pick(("table",))
@@ -185,10 +239,11 @@ def upload(seed: int) -> Upload:
                 parent = rng.choice(others) if others else None
             if parent is not None:
                 action = rng.choice(("", "CASCADE", "SET NULL"))
-                (table.altered if rng.random() < 0.3 and not table.bad else table.parents).append((parent, action))
+                outside = table.bad or (parent.bad and rng.random() < 0.95)       # in an ALTER it refuses the upload
+                (table.altered if rng.random() < 0.3 and not outside else table.parents).append((parent, action))
 
     def fill(item: Item) -> Item:
-        item.uses = some(("table", "view", "sequence", "function", "procedure"), 2)
+        item.uses = some(("table", "view", "sequence", "function", "procedure", "outside"), 2)
         item.changes = [(t, rng.choice(("INSERT", "UPDATE", "DELETE", "MERGE"))) for t in some(("table", "view"), 1)]
         return item
 
@@ -198,14 +253,14 @@ def upload(seed: int) -> Upload:
     for i in range(rng.randrange(6, 14)):
         roll = rng.random()
         if roll < 0.2:
-            items.append(Item("view", f"V{i}", uses=some(("table", "view", "function"), 2) or [items[0]]))
+            items.append(Item("view", f"V{i}", uses=some(("table", "view", "function", "outside"), 2) or [items[0]]))
         elif roll < 0.4:
             target = pick(("table", "table", "view"))
             items.append(fill(Item("trigger", f"TR{i}", on=target)))
         elif roll < 0.6:
             package = Item("package", f"PK{i}")
             if rng.random() < 0.3:                 # code of the package itself
-                package.uses = some(("table", "view", "function"), 1)
+                package.uses = some(("table", "view", "function", "outside"), 1)
             package.members = []
             for m in range(rng.randrange(1, 4)):
                 member = fill(Item(rng.choice(("function", "procedure")), f"M{i}_{m}", package=package.name))
@@ -221,14 +276,14 @@ def upload(seed: int) -> Upload:
             items.append(routine)
 
     for n, item in enumerate(i for i in items if i.kind in ("table", "view", "sequence")):
-        if rng.random() < 0.15:
+        if rng.random() < (0.02 if item.bad else 0.15):
             item.synonym = f"SY{n}"
             synonyms.append(f"CREATE {rng.choice(('', 'OR REPLACE ', 'PUBLIC '))}SYNONYM sy{n} FOR "
                             f"{_spelled(rng, item, own=True)};")
     # A call into a package also runs its own code; a member can be reached only that way.
     reached = _reached(items)
     source: list[str] = []
-    missed: set[str] = set()
+    refused = any(i.bad and i.synonym for i in items) or any(p.bad for i in items for p, _ in i.altered)
     for item in items:
         if not item.declared or item.package:          # a member is written with its package
             continue
@@ -236,6 +291,10 @@ def upload(seed: int) -> Upload:
         create = rng.choice(("CREATE", "CREATE OR REPLACE", "create"))
         if item.kind == "table":
             lines = ["id NUMBER(6)", "x VARCHAR2(10) DEFAULT 'a, b'"]
+            for used in item.uses:
+                n = _spelled(rng, used)
+                lines.append(rng.choice((f"o1 {n}", f"o2 NUMBER DEFAULT {n}.NEXTVAL", f"o3 NUMBER AS ({n}(id))",
+                                         f"o4 NUMBER CHECK (o4 > {n}(1))", f'"O w" {n}.ty', f"o5 NUMBER DEFAULT {n}.f")))
             for n, (parent, action) in enumerate(item.parents):
                 lines.append(f"p{n} NUMBER {rng.choice(('', 'CONSTRAINT k%d ' % rng.randrange(10**6)))}REFERENCES "
                              f"{_spelled(rng, parent, own=True)} (id)" + (f" ON DELETE {action}" if action else ""))
@@ -246,7 +305,8 @@ def upload(seed: int) -> Upload:
         elif item.kind == "sequence":
             source.append(f"CREATE SEQUENCE {name};")
         elif item.kind == "view":
-            parts = [_query(rng, u) if u.kind != "function" else f"SELECT {u.package + '.' if u.package else ''}{u.name}() c FROM dual"
+            parts = [f"SELECT {_spelled(rng, u)}(1) c FROM dual" if u.kind == "outside" else
+                     _query(rng, u) if u.kind != "function" else f"SELECT {u.package + '.' if u.package else ''}{u.name}() c FROM dual"
                      for u in item.uses]
             source.append(f"{create} VIEW {name} AS\n" + "\nUNION ALL\n".join(parts) + ";")
         elif item.kind == "trigger":
@@ -259,7 +319,10 @@ def upload(seed: int) -> Upload:
             place = rng.choice(("spec", "body", "init"))
             in_spec, in_body, init = "", "", ""
             for used in own:
-                if used.kind == "function":
+                if used.kind == "outside":
+                    text = f"  {rng.choice(DECLARED).format(n=_spelled(rng, used), v=f'g{rng.randrange(10**6)}')}\n"
+                    text = text if place != "spec" or " IS BEGIN" not in text else f"  g{rng.randrange(10**6)} {_spelled(rng, used)};\n"
+                elif used.kind == "function":
                     text = f"  g{rng.randrange(10**6)} NUMBER := {used.package + '.' if used.package else ''}{used.name}();\n"
                 else:
                     text = f"  CURSOR c{rng.randrange(10**6)} IS {_query(rng, used)};\n"
@@ -276,14 +339,16 @@ def upload(seed: int) -> Upload:
             source.append(f"{create} PACKAGE {name} AS\n{in_spec}{spec}END {item.name};\n/\n"
                           f"{create} PACKAGE BODY {name} AS\n  g_v NUMBER;\n{in_body}{body}\n"
                           + (f"BEGIN\n{init}" if init.strip() else "") + f"END {item.name};\n/")
-            missed |= {m.id for m in item.members if not m.end_name}
         else:
             source.append(_routine(rng, item, f"{create} {_header(item, name)} IS") + "\n/")
     source += alters + synonyms
+    if rng.random() < 0.08:
+        refused = True
+        source.append(rng.choice(LOOSE).format(n=f'"{rng.choice(BAD_NAMES)}"'))
     if rng.random() < 0.5:
         rng.shuffle(source)
     cut = rng.randrange(len(source) + 1)
     # In front of a routine such a line makes the parser cut the routine at its semicolons.
     setting = "SET DEFINE OFF\n" if source[0].startswith("CREATE TABLE") else ""
     files = {"01.sql": setting + "\n".join(source[:cut]) + "\n", "02.sql": "\n".join(source[cut:]) + "\n"}
-    return Upload(files, items, {i.id for i in items if id(i) in reached and not i.bad}, missed)
+    return Upload(files, items, {i.id for i in items if id(i) in reached and not i.bad}, refused)

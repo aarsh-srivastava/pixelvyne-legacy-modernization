@@ -26,6 +26,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from app.contracts import MigrationInputError, normalize_identifier
+from app.parsers.quoted_uses import is_supported, outside_names, quoted_unsupported
 
 _PREFIX = "unsupported_name_"
 _STAND_IN = re.compile(r"\bunsupported_name_[0-9a-f]{12}\b", re.I)
@@ -33,14 +34,6 @@ _STAND_IN = re.compile(r"\bunsupported_name_[0-9a-f]{12}\b", re.I)
 
 class UnclearNameUse(MigrationInputError):
     """The upload uses a name no object id can hold in a way that does not tell which objects it reaches."""
-
-
-def is_supported(written: str) -> bool:
-    try:
-        normalize_identifier(written)
-    except ValueError:
-        return False
-    return True
 
 
 def object_name(written: str) -> str:
@@ -85,6 +78,7 @@ _SYNONYM = re.compile(rf"\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\
                       rf"\s+FOR\s+{_QUALIFIED}\s*(?:@\s*[\w$#.]+)?\s*;?\s*$", re.I)
 _ALTER_TABLE = re.compile(rf"\s*ALTER\s+TABLE\s*{_QUALIFIED}", re.I)
 _INDEX = re.compile(rf"\s*CREATE\s+(?:UNIQUE\s+|BITMAP\s+)?INDEX\s*{_QUALIFIED}\s*ON\s*{_QUALIFIED}(?=\s*\()", re.I)
+_RENAME = re.compile(r"\bRENAME\b", re.I)               # the new name would have to be followed
 _REFERENCES = re.compile(rf"\bREFERENCES\s*{_QUALIFIED}", re.I)
 _ON_DELETE = re.compile(r"\bON\s+DELETE\b", re.I)
 _TRIGGER_TABLE_END = frozenset({"DECLARE", "BEGIN", "COMPOUND", "CALL", "WHEN", "REFERENCING", "FOR", "FOLLOWS",
@@ -130,31 +124,6 @@ def _without_column_names(code: str) -> str:
     for start, end in spans:
         code = _blank(code, start, end)
     return code
-
-
-_QUOTED = re.compile(rf"(?:{_NAME}\s*\.\s*)?(\"[^\"]+\")")
-_TABLE_BEFORE = re.compile(r"\b(?:FROM|JOIN|UPDATE|DELETE|TABLE|REFERENCES|ONLY\s*\(?|SYNONYM\s[^;]*?\bFOR)\s*$", re.I)
-_TABLE_AFTER = re.compile(rf"\s*(?:%\s*ROWTYPE|\.\s*{_NAME}\s*%\s*TYPE|\.\s*(?:NEXTVAL|CURRVAL))\b", re.I)
-_INTO_OR_USING = re.compile(r"\b(?:INTO|USING)\s*$", re.I)
-_WRITES = re.compile(r"\b(?:INSERT|MERGE)\b", re.I)
-_LOCK = re.compile(r"\bLOCK\s+TABLE\b", re.I)
-
-
-def table_names(code: str) -> set[str]:
-    """The names no object id can hold that stand where a table or sequence does, also where the parser reads no
-    table: DELETE "My Table", INSERT ALL INTO, LOCK TABLE, %ROWTYPE and %TYPE. A quoted column or alias
-    (AS "Total pay") is none. ``code``: comments and strings masked."""
-    found, locks = set(), _LOCK.search(code) is not None
-    for match in _QUOTED.finditer(code) if '"' in code else ():
-        written = match.group(1)
-        if is_supported(written):
-            continue
-        before = code[max(0, match.start() - 200):match.start()]
-        statement = code[code.rfind(";", 0, match.start()) + 1:match.start()]
-        if (_TABLE_BEFORE.search(before) or _TABLE_AFTER.match(code, match.end()) or (locks and _LOCK.search(statement))
-                or (_INTO_OR_USING.search(before) and _WRITES.search(statement))):
-            found.add(written[1:-1])
-    return found
 
 
 def _changes_rows(code: str) -> bool:
@@ -251,6 +220,30 @@ def _without_sqlplus(text: str) -> str:
     return text
 
 
+def used_names(units: Iterable[Unit], loose: Iterable[tuple[str, str]], *, create: re.Pattern) -> set[str]:
+    """Every name no object id can hold that an object takes from outside its own code (quoted_uses.py). Raises
+    UnclearNameUse when a statement that is no object has one: nothing says for certain whom that concerns."""
+    found: set[str] = set()
+    loose = list(loose)
+    for unit in units:
+        if not quoted_unsupported("\n".join(unit.parts)):
+            continue
+        code = _masked(unit.source, unit.object_id)
+        heads = list(create.finditer(unit.source)) if unit.kind == "package" else [create.search(unit.source)]
+        for head in heads:
+            code = _blank(code, head.start(), head.end())
+        loose += [(f"the text before {unit.object_id}", part[:head.start()]) for part in unit.parts
+                  if (head := create.search(part))]
+        found |= outside_names(code[heads[0].start():] if unit.kind != "package" else code, unit.kind)
+    for where, text in loose:
+        text = _without_sqlplus(text)
+        if quoted_unsupported(text) and outside_names(_masked(text, where), ""):
+            raise UnclearNameUse(f"{where}: a statement that defines no object PixelVyne reads uses a name it cannot "
+                                 "handle (letters, digits, _, $ and # only), so nothing says for certain which objects "
+                                 "that name concerns")
+    return found
+
+
 def find_blocked(units: Iterable[Unit], loose: Iterable[tuple[str, str]], unsupported: set[str], *,
                  create: re.Pattern) -> dict[str, set[str]]:
     """{object id: the unsupported names it uses or reaches}. ``loose``: (where, text) of every statement that is
@@ -264,15 +257,14 @@ def find_blocked(units: Iterable[Unit], loose: Iterable[tuple[str, str]], unsupp
     synonyms: list[_Node] = []
 
     def other_statement(where: str, text: str) -> None:
-        code = _masked(text, where)
-        code = _without_sqlplus(code)
+        code = _masked(_without_sqlplus(text), where)
         if not code.strip(" \t\r\n;") or _HARMLESS.match(code) and not _SECOND_STATEMENT.search(
                 re.sub(r"(?i)\bGRANT\b.*?\bTO\b", " ", code, flags=re.S)):
             return
         if synonym := _SYNONYM.match(code):
             names = _parts(synonym.group(1))
             synonyms.append(_Node([], "synonym", names[-1], "", "", uses=set(_parts(synonym.group(2)))))
-        elif (table := _ALTER_TABLE.match(code)) and len(_SECOND_STATEMENT.findall(code)) == 1:
+        elif (table := _ALTER_TABLE.match(code)) and not _RENAME.search(code) and len(_SECOND_STATEMENT.findall(code)) == 1:
             name = _parts(table.group(1))[-1]
             altered[name] = altered.get(name, "") + "\n" + code[table.end():]
         elif (index := _INDEX.match(code)) and len(_SECOND_STATEMENT.findall(code)) == 1:

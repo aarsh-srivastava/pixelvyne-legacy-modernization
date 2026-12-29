@@ -1825,8 +1825,8 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
 
 def _stop_unsupported_names(objects: list[IRObject], units: list[unsupported_names.Unit],
                             loose: list[tuple[str, str]]) -> None:
-    """When a table, view or sequence is used or declared under a name no object id can hold, give every object
-    that uses or reaches it the name's marker as a dependency: features sends those to a person."""
+    """When an object uses or declares a name no object id can hold, give every object that uses or reaches it the
+    name's marker as a dependency: features sends those to a person."""
     used = {part for obj in objects for name in (obj.name, *obj.reads_tables, *obj.writes_tables, *obj.depends_on)
             if has_stand_in(name) for part in re.split(r"[.:]", name) if has_stand_in(part)}
     texts = [text for unit in units for text in unit.parts] + [text for _, text in loose]
@@ -1835,12 +1835,7 @@ def _stop_unsupported_names(objects: list[IRObject], units: list[unsupported_nam
     if not used and not written:
         return
     names = {name for name in written if unsupported_names.stand_in(name) in used}
-    for unit in units:
-        if '"' in unit.source:
-            names |= unsupported_names.table_names(_blank_strings(unit.source))
-    for _, text in loose:                    # a key or a synonym outside the objects can lead to one
-        if '"' in text and re.match(r"\s*(?:ALTER\s+TABLE|CREATE\s[^;]*?\bSYNONYM)\b", text, re.I):
-            names |= {n for n in unsupported_names.table_names(_blank_strings(text))}
+    names |= unsupported_names.used_names(units, loose, create=CREATE_PATTERN)
     if not names and not used:
         return
     if not {unsupported_names.stand_in(name) for name in names} >= used:

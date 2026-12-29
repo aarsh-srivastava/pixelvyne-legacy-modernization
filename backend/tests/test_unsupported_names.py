@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import contextlib
 import logging
+import re
 
 import pytest
 
@@ -14,7 +15,7 @@ from app.migration.postgres_deployer import DeployResult
 from app.orchestration.pipeline import PipelineEngine, analyse
 from app.orchestration.stages import ObjectStages
 from tests.contract_fakes import FakeSchemaMigrator
-from tests.test_pipeline_engine import ENV, FakeStages, one_test
+from tests.test_pipeline_engine import ENV, SAMPLE, FakeStages, one_test
 from tests.unsupported_names_model import upload
 
 BASE = """CREATE TABLE emp (emp_id NUMBER(6) PRIMARY KEY, ename VARCHAR2(40));
@@ -149,7 +150,6 @@ WRITE = proc("wr", "DELETE emp;")
     ('CREATE TABLE ch (id NUMBER REFERENCES "My Table");\n' + proc("a", "DELETE ch;") + WRITE, {"ch", "a"}),
     ('CREATE TABLE ch (id NUMBER, FOREIGN KEY (id) REFERENCES"My Table" ON DELETE CASCADE);\n' + WRITE, {"ch"}),
     ('CREATE TABLE "My Table" (id NUMBER REFERENCES emp ON DELETE CASCADE);\n' + READ + WRITE, {"*", "wr"}),
-    ('ALTER TABLE emp ADD CONSTRAINT f FOREIGN KEY (emp_id) REFERENCES "My Table";\n' + READ, {"emp", "rd"}),
     # a cascade that reaches a trigger
     ('CREATE TABLE ch (id NUMBER REFERENCES emp ON DELETE CASCADE);\n'
      'CREATE TRIGGER t AFTER DELETE ON ch BEGIN DELETE "My Table"; END;\n/\n' + READ + WRITE, {"t", "wr"}),
@@ -157,9 +157,9 @@ WRITE = proc("wr", "DELETE emp;")
      'CREATE TRIGGER t AFTER UPDATE ON ch BEGIN DELETE "My Table"; END;\n/\n' + READ + WRITE, {"t", "wr"}),
     ('CREATE TABLE ch (id NUMBER REFERENCES emp);\nCREATE TRIGGER t AFTER DELETE ON ch BEGIN DELETE "My Table"; END;\n/\n'
      + READ + WRITE, {"t"}),
-    # synonyms
-    ('CREATE SYNONYM s FOR "My Table";\n' + proc("a", "LOCK TABLE s IN SHARE MODE;") + WRITE, {"a"}),
-    ('CREATE PUBLIC SYNONYM s2 FOR s;\nCREATE SYNONYM s FOR "My Table";\n' + proc("a", "NULL;", "r s2%ROWTYPE;"), {"a"}),
+    # synonyms of what is stopped
+    ('CREATE VIEW v AS SELECT 1 x FROM "My Table";\nCREATE PUBLIC SYNONYM s2 FOR s;\nCREATE SYNONYM s FOR v;\n'
+     + proc("a", "LOCK TABLE s2 IN SHARE MODE;") + WRITE, {"v", "a"}),
     ('CREATE TRIGGER t AFTER DELETE ON emp BEGIN DELETE "My Table"; END;\n/\nCREATE SYNONYM s FOR emp;\n'
      + proc("a", "DELETE s;"), {"t", "a"}),
     # SQL given as text, and a caller that passes it
@@ -170,9 +170,9 @@ WRITE = proc("wr", "DELETE emp;")
     ('CREATE SEQUENCE "My Seq";\n' + proc("a", 'SELECT "My Seq".CURRVAL INTO v FROM dual;', "v NUMBER;"), {"*", "a"}),
     ('CREATE FUNCTION f RETURN NUMBER IS BEGIN DELETE "My Table"; RETURN 1; END f;\n/\n'
      "CREATE TABLE q (a NUMBER, b NUMBER AS (f()));\n" + proc("a", "DELETE q;"), {"f", "q", "a"}),
-    # rows, rights and indexes of a script say nothing about objects
-    (DEFINED + 'INSERT INTO "My Table" VALUES (1);\nGRANT SELECT ON "My Table" TO x;\nCREATE INDEX i ON "My Table"(id);\n'
-     + READ + WRITE, {"*"}),
+    # rows, rights and indexes of a script that do not have the name say nothing about objects
+    (DEFINED + "INSERT INTO emp VALUES (1, 'a');\nGRANT SELECT ON emp TO x;\nCREATE INDEX i ON emp(ename);\n"
+     'SELECT COUNT(*) "Rows in emp" FROM emp;\n' + READ + WRITE, {"*"}),
 ])
 def test_what_reaches_the_name_is_stopped_and_nothing_else(code, reached):
     assert names(code) == reached
@@ -180,10 +180,11 @@ def test_what_reaches_the_name_is_stopped_and_nothing_else(code, reached):
 
 @pytest.mark.parametrize("code, words", [
     ('CREATE PROCEDURE a IS BEGIN DELETE "My Table"; END a;\nCREATE PROCEDURE b IS BEGIN NULL; END b;\n/\n', '"/"'),
-    (USER + 'CREATE FORCE VIEW fv AS SELECT * FROM "My Table";\n', "does not read"),
+    (USER + 'CREATE FORCE VIEW fv AS SELECT * FROM "My Table";\n', "defines no object"),
     ('CREATE VIEW v AS SELECT * FROM "My Table";\nCREATE MATERIALIZED VIEW mv AS SELECT * FROM v;\n', "does not read"),
     ('CREATE TRIGGER t AFTER LOGON ON DATABASE BEGIN DELETE "My Table"; END;\n/\n', "which table fires it"),
-    (USER + 'ALTER TABLE "My Table" ADD FOREIGN KEY (x) REFERENCES emp ON DELETE CASCADE;\n', "does not read"),
+    (USER + 'ALTER TABLE "My Table" ADD FOREIGN KEY (x) REFERENCES emp ON DELETE CASCADE;\n', "defines no object"),
+    ('CREATE VIEW v AS SELECT 1 x FROM "My Table";\nALTER VIEW v COMPILE;\nRENAME v TO w;\n', "does not read"),
     ('SET DEFINE OFF\nCREATE PROCEDURE a IS\n  r "My Table"%ROWTYPE;\nBEGIN\n  NULL;\nEND a;\n/\n', "may be missing"),
     ("CREATE TABLE unsupported_name_0123456789ab (x NUMBER);\n", "PixelVyne's own"),
 ])
@@ -231,13 +232,177 @@ def test_a_run_ends_these_objects_as_needs_human_and_passes_the_rest():
     assert len(result.tickets) == 5 and len(deployer.code) == 1
 
 
+@pytest.mark.parametrize("text", [
+    'ALTER TABLE "My Table" MODIFY (x NUMBER);', 'PROMPT keys\nALTER TABLE emp ADD FOREIGN KEY (emp_id) REFERENCES "My Table";',
+    'ALTER TABLE emp ADD CONSTRAINT f FOREIGN KEY (emp_id) REFERENCES "My Table";', 'ALTER TABLE emp RENAME TO "My Table";',
+    'RENAME emp TO "My Table";', 'ALTER TABLE emp MODIFY (ename DEFAULT "My Func"(1));', 'CREATE SYNONYM s FOR "My Table";',
+    'CREATE INDEX i ON emp ("My Func"(ename));', 'CREATE MATERIALIZED VIEW mv AS SELECT "My Func"(1) x FROM emp;',
+    'GRANT SELECT ON "My Table" TO x;', 'INSERT INTO "My Table" VALUES (1);', 'DROP TABLE "My Table";',
+    'BEGIN\n  "My Proc";\nEND;\n/', 'GRANT SELECT ON emp TO "My User"\n',
+])
+def test_a_name_in_a_statement_that_is_no_object_refuses_the_upload(text):
+    with pytest.raises(MigrationInputError, match="defines no object|holds another"):
+        analysed(OTHER + text + "\n")
+
+
+DELETES = 'CREATE OR REPLACE PROCEDURE names_it IS\nBEGIN\n  DELETE FROM "My Table";\nEND names_it;\n/\n'
+
+
+def sample_stops(old: str, new: str) -> set[str]:
+    """What the payroll sample stops with ``new`` for ``old`` in one place, and a procedure that names a table."""
+    assert sum(text.count(old) for text in SAMPLE.values()) >= 1, old
+    done, files = False, {}
+    for name, text in SAMPLE.items():
+        files[name] = text if done else text.replace(old, new, 1)
+        done = done or old in text
+    found = analyse([SourceFile.of(n, t) for n, t in {**files, "99.sql": DELETES}.items()])
+    return stopped(found) - stopped(analyse([SourceFile.of(n, t) for n, t in SAMPLE.items()]))
+
+
+def package_head() -> str:
+    text = next(text for text in SAMPLE.values() if "PACKAGE BODY payroll_pkg" in text)
+    return text[text.index("CREATE OR REPLACE PACKAGE BODY payroll_pkg"):].split("\n")[0]
+
+
+def test_a_member_of_an_unsupported_package_stops_the_function_that_uses_it():
+    text = next(text for text in SAMPLE.values() if re.search(r"FUNCTION\s+get_emp_grade", text))
+    code = text[re.search(r"FUNCTION\s+get_emp_grade", text).start():]
+    begin = code[:code.index("BEGIN") + 5]
+    assert "get_emp_grade" in sample_stops(begin, begin + '\n  zz := "My Pkg".c;')
+
+
+@pytest.mark.parametrize("code", ['g "My Tab"."ID"%TYPE;', 'g "My Type";', 'g NUMBER := "My Func"(1);', 'g NUMBER := "My Pkg".c;',
+                                  'g "My Schema".employees.emp_id%TYPE;'])
+def test_the_payroll_package_with_a_name_in_its_own_code_stops_every_member(code):
+    members = {o.object_id.split(".", 1)[1] for o in analyse([SourceFile.of(n, t) for n, t in SAMPLE.items()]).objects
+               if o.package == "payroll_pkg"}
+    assert members and members <= sample_stops(package_head(), f"{package_head()}\n  {code}")
+
+
+@pytest.mark.parametrize("init", ['"My Proc";', 'DELETE "My Schema"."EMPLOYEES";', 'UPDATE ("My Tab") SET id = 1;'])
+def test_a_name_in_the_initialization_stops_every_member_and_who_calls_them(init):
+    code = USER + package(init=f"BEGIN\n  {init}\n") + proc("x", "pk.m2;")
+    assert names(code) == {"a", "pk.m1", "pk.m2", "x"}
+
+
+def body(declared: str, statements: str) -> str:
+    return f"(p NUMBER) IS\n v NUMBER; {declared}\nBEGIN\n {statements}\nEND x;"
+
+
+@pytest.mark.parametrize("declared, statements, outside", [
+    ('g "My Tab"."ID"%TYPE;', '', 'My Tab'),
+    ('g "My Type";', '', 'My Type'),
+    ('g NUMBER := "My Func"(1);', '', 'My Func'),
+    ('g NUMBER := "My Pkg".c;', '', 'My Pkg'),
+    ('g "My Schema".employees.emp_id%TYPE;', '', 'My Schema'),
+    ('', '"My Proc";', 'My Proc'),
+    ('', 'DELETE "My Schema"."EMPLOYEES";', 'My Schema'),
+    ('', 'UPDATE ("My Tab") SET id=1;', 'My Tab'),
+    ('', 'v := "My Pkg".c;', 'My Pkg'),
+    ('', 'v := CAST(v AS "My T");', 'My T'),
+    ('', 'SELECT CAST(p AS "My T") INTO v FROM dual;', 'My T'),
+    ('', 'SELECT "My Func" INTO v FROM dual;', 'My Func'),
+    ('', 'SELECT PRIOR "My F" INTO v FROM dual;', 'My F'),
+    ('', 'SELECT 1 INTO v FROM emp a, "My T";', 'My T'),
+    ('', 'SELECT 1 INTO v FROM emp a JOIN dept d ON 1=1, "My T";', 'My T'),
+    ('', 'DECLARE "My F" NUMBER; BEGIN NULL; END; v := "My F";', 'My F'),
+    ('', 'FOR "My F" IN 1..2 LOOP NULL; END LOOP; v := "My F";', 'My F'),
+    ('"My T" NUMBER;', 'DELETE FROM "My T";', 'My T'),
+    ('"My T" NUMBER;', 'SELECT 1 INTO v FROM "My T";', 'My T'),
+    ('"My T" NUMBER;', 'LOCK TABLE emp, "My T" IN SHARE MODE;', 'My T'),
+    ('"My T" NUMBER;', 'v := "My T".NEXTVAL;', 'My T'),
+    ('', 'v := emp@"My Link".x;', 'My Link'),
+    ('', 'SELECT 1 INTO v FROM emp "E x", (SELECT "E x".c FROM dual);', 'E x'),
+    ('PROCEDURE q("A b" NUMBER) IS BEGIN NULL; END;', 'v := "A b";', 'A b'),
+    ('PROCEDURE q("A b" NUMBER);', 'v := "A b";', 'A b'),
+    ('CURSOR c("A b" NUMBER) IS SELECT 1 x FROM dual;', 'v := "A b";', 'A b'),
+    ('', 'UPDATE emp SET x = "My F";', 'My F'),
+    ('', 'UPDATE emp SET x = "My F"(1), y = 2;', 'My F'),
+    ('', 'INSERT INTO emp (id) VALUES ("My F");', 'My F'),
+    ('', 'v := pk."My F";', 'My F'),
+    ('', 'SELECT e."My F"(1) INTO v FROM emp e;', 'My F'),
+    ('', 'RAISE "My E";', 'My E'),
+    ('g "My T" NOT NULL := 1;', '', 'My T'),
+    ('TYPE t IS TABLE OF "My T";', '', 'My T'),
+    ('', 'IF v = 1 THEN "My P"; END IF;', 'My P'),
+    ('', 'CASE v WHEN 1 THEN "My P"; END CASE;', 'My P'),
+    ('', '<<"L x">> "My P"("L x");', 'My P|L x'),
+    ('', 'MERGE INTO emp USING "My T" ON (1=1) WHEN MATCHED THEN UPDATE SET a=1;', 'My T'),
+])
+def test_a_name_from_outside_is_found_in_every_position(declared, statements, outside):
+    from app.parsers.quoted_uses import outside_names
+
+    assert outside_names(body(declared, statements), "procedure") == set(outside.split("|"))
+
+
+@pytest.mark.parametrize("declared, statements", [
+    ('"A b" NUMBER; "A c" "A b"%TYPE;', '"A b" := "A c" + 1;'),
+    ('CURSOR "C x" IS SELECT 1 "T x" FROM dual; r "C x"%ROWTYPE;', 'OPEN "C x"; v := r."T x";'),
+    ('TYPE "T x" IS RECORD ("F x" NUMBER, b DATE); r "T x";', 'r."F x" := 1;'),
+    ('"E x" EXCEPTION;', 'RAISE "E x"; EXCEPTION WHEN "E x" THEN NULL;'),
+    ('PROCEDURE "Q x" IS BEGIN NULL; END;', '"Q x";'),
+    ('PROCEDURE q("A b" NUMBER) IS BEGIN v := "A b"; END q;', 'q("A b" => 1);'),
+    ('"V x" NUMBER;', 'UPDATE emp SET x = 1 RETURNING x INTO "V x";'),
+    ('"V x" NUMBER;', 'SELECT x INTO "V x" FROM emp;'),
+    ('', 'FOR "R x" IN (SELECT a "C x" FROM emp) LOOP v := "R x"."C x"; END LOOP;'),
+    ('', '<<"L x">> LOOP EXIT "L x"; END LOOP "L x";'),
+    ('', 'SELECT "E x"."C x" INTO v FROM emp "E x" WHERE "E x".id = 1;'),
+    ('', 'UPDATE emp e SET e."C x" = 1, "D x" = 2 WHERE e."C x" = 2;'),
+    ('', 'INSERT INTO emp ("C x", b) VALUES (1, 2);'),
+    ('', 'SELECT COUNT(*) INTO v FROM (SELECT CASE WHEN a = 1 THEN 1 END "C x", 2 AS "D x" FROM emp ORDER BY "C x");'),
+    ('', 'DECLARE "I x" NUMBER; BEGIN "I x" := 1; END;'),
+    ('', 'UPDATE emp SET ("C x", b) = (SELECT 1, 2 FROM dual);'),
+    ('', 'MERGE INTO emp "T x" USING dual d ON ("T x".id = 1) WHEN NOT MATCHED THEN INSERT ("C x") VALUES (1);'),
+])
+def test_what_the_code_declares_itself_is_not_from_outside(declared, statements):
+    from app.parsers.quoted_uses import outside_names
+
+    assert outside_names(body(declared, statements), "procedure") == set()
+
+
+@pytest.mark.parametrize("kind, code, outside", [
+    ('procedure', '("A b" IN NUMBER, c "My T") IS BEGIN c := "A b"; END;', 'My T'),
+    ('function', '("A b" NUMBER) RETURN NUMBER IS BEGIN RETURN "A b"; END;', ''),
+    ('function', ' RETURN "My T" IS BEGIN RETURN 1; END;', 'My T'),
+    ('view', ' AS SELECT a "T x", SUM(b) OVER (PARTITION BY c) "U x", \'k\' "V x" FROM emp e WHERE a = 1 GROUP BY a ORDER BY "T x"', ''),
+    ('view', '("A x", b) AS SELECT "My F", 2 FROM emp', 'My F'),
+    ('table', '("A x" NUMBER, b "My T", c NUMBER DEFAULT "My S".NEXTVAL, CONSTRAINT "K x" PRIMARY KEY ("A x"), CHECK '
+     '("A x" > 1), FOREIGN KEY (b) REFERENCES emp ("P x"))', 'My T|My S'),
+    ('table', '(a NUMBER REFERENCES "My P", b NUMBER AS ("My F"(a)), c NUMBER AS ("My G"))', 'My P|My F|My G'),
+    ('trigger', 'BEFORE INSERT ON emp FOR EACH ROW BEGIN :NEW."C x" := 1; "My P"; END;', 'My P'),
+    ('trigger', 'BEFORE INSERT ON "My T" BEGIN NULL; END;', 'My T'),
+    ('package', ' AS "V x" NUMBER; PROCEDURE a("P x" NUMBER); END k;\n\n AS g NUMBER := "V x"; PROCEDURE a("P x" '
+     'NUMBER) IS BEGIN g := "P x" + "V x"; END a; BEGIN "My P"; END k;', 'My P'),
+    ('', 'ALTER TABLE e MODIFY (d DEFAULT "My F"(1))', 'My F'),
+    ('', 'CREATE INDEX i ON e("My F"(x))', 'My F'),
+    ('', 'RENAME e TO "My T"', 'My T'),
+    ('', 'ALTER TABLE e RENAME TO "My T"', 'My T'),
+    ('', 'GRANT SELECT ON "My T" TO x', 'My T'),
+    ('', 'SELECT COUNT(*) "Rows n" FROM emp;', ''),
+    ('', 'INSERT INTO "My T" VALUES (1);', 'My T'),
+    ('', 'COMMENT ON COLUMN emp."C x" IS \'x\'', ''),
+    ('', 'ALTER TABLE e ADD CONSTRAINT "K x" UNIQUE (a)', ''),
+    ('', '"A x" NUMBER;', 'A x'),
+])
+def test_headers_views_tables_triggers_packages_and_other_statements(kind, code, outside):
+    from app.parsers.quoted_uses import outside_names
+
+    assert outside_names(code, kind) == set(filter(None, outside.split("|")))
+
+
 def test_random_uploads_never_pass_an_object_that_names_or_reaches_one():
     """unsupported_names_model draws the relations, writes them as source, and follows them itself."""
     logging.getLogger("sqlglot").setLevel(logging.ERROR)
-    reached = free = passed = 0
+    reached = free = passed = refused = 0
     for seed in range(400):
         drawn = upload(seed)
-        found = analyse([SourceFile.of(name, text) for name, text in drawn.files.items()])
+        files = [SourceFile.of(name, text) for name, text in drawn.files.items()]
+        if drawn.refused:                                      # a statement that is no object has such a name
+            with pytest.raises(MigrationInputError):
+                analyse(files)
+            refused += 1
+            continue
+        found = analyse(files)
         ends = {f"{o.type.value}:legacy.{n}" for o in found.objects if (n := o.object_id.split(".", 1)[1]) in stopped(found)}
         there = {o.object_id for o in found.objects if o.type.value != "package"}
         missed = (drawn.reached & there) - ends
@@ -248,7 +413,7 @@ def test_random_uploads_never_pass_an_object_that_names_or_reaches_one():
         others = {i for i in there - drawn.reached if "unsupported_name_" not in i}
         free += len(others)
         passed += len(others - marked)
-    assert reached > 1500 and passed / free > 0.9
+    assert refused > 20 and reached > 1500 and passed / free > 0.9
 
 
 CHILD = 'CREATE TABLE ch (id NUMBER PRIMARY KEY REFERENCES "My Table");\n'
