@@ -612,3 +612,95 @@ def findings_of(code: str):
     objects = parse_sources({"01.sql": TABLES, "02.sql": code})
     member = next(o for o in objects if o.name == "p")
     return caught_changes(mask_oracle(member.source_code, keep_positions=True), RoutineEffects(objects), "k", member.source_code)
+
+
+@pytest.mark.parametrize("change", [
+    "ALTER TABLE IF EXISTS emp DROP PRIMARY KEY;", "alter table if exists legacy.emp drop primary key;", "RENAME emp TO emp_old;",
+    "RENAME other TO emp;", "ALTER TABLE other RENAME TO emp;",
+    "BEGIN EXECUTE IMMEDIATE 'ALTER TABLE ' || t || ' DROP PRIMARY KEY'; END;\n/", "BEGIN run(q'[ALTER ]' || t); END;\n/",
+    "BEGIN run('ALTER TABLE em' || 'p DROP PRIMARY KEY'); END;\n/",
+    "BEGIN run('ALTER ' || 'TABLE emp DROP PRIMARY KEY'); END;\n/", "BEGIN run('ALTER TABLE legacy.' || t); END;\n/",
+    "BEGIN run('RENAME ' || t || ' TO x'); END;\n/", "ALTER TABLE &tab DROP PRIMARY KEY;", "BEGIN run('ALTER TABLE emp' || x); END;\n/",
+])
+def test_a_renamed_table_or_a_change_that_cannot_be_read_is_not_certain(change):
+    assert p_stops(change + "\n")
+
+
+def test_a_change_of_another_table_or_kind_that_can_be_read_stops_nothing():
+    for change in ("ALTER TABLE IF EXISTS log_t DROP PRIMARY KEY;", "RENAME log_t TO log_old;", "ALTER SESSION SET x = 1;",
+                   "BEGIN run('ALTER TABLE log_t DROP COLUMN msg'); END;\n/", "ALTER TABLE log_t RENAME COLUMN msg TO emp;"):
+        assert not p_stops(change + "\n"), change
+
+
+#: A type name declared again; what happens after the change; the variable's declaration.
+REDECLARED = [
+    ("SUBTYPE integer IS PLS_INTEGER RANGE 0..5;", "x := 9;", "x INTEGER;"),
+    ("SUBTYPE number IS NUMBER(1);", "x := 99;", "x NUMBER;"), ('SUBTYPE "NUMBER" IS PLS_INTEGER RANGE 0..5;', "x := 9;", "x NUMBER;"),
+    ("SUBTYPE varchar2 IS STANDARD.VARCHAR2(2);", "x := 'abc';", "x VARCHAR2(9);"), ("SUBTYPE date IS NUMBER;", "x := SYSDATE;", "x DATE;"),
+    ("SUBTYPE number IS PLS_INTEGER RANGE 0..5;", "x := NULL;\n    x := y;", "x INTEGER; y INTEGER;"),
+    ("SUBTYPE number IS VARCHAR2(9);", "IF x > 1 THEN NULL; END IF;", "x NUMBER;"),
+    ("SUBTYPE integer IS PLS_INTEGER RANGE 0..5;", "DECLARE z INTEGER := 9; BEGIN NULL; END;", "x NUMBER;"),
+]
+
+
+@pytest.mark.parametrize("declared, after, decls", REDECLARED)
+@pytest.mark.parametrize("place", ["spec", "body", "local"])
+def test_an_assignment_to_a_type_that_is_declared_again_can_fail(declared, after, decls, place):
+    def package(spec: str = "", body: str = "", local: str = "") -> str:
+        return f"""CREATE OR REPLACE PACKAGE k AS
+  {spec}
+  PROCEDURE p;
+END k;
+/
+CREATE OR REPLACE PACKAGE BODY k AS
+  {body}
+  PROCEDURE p IS
+    {local}
+    {decls}
+  BEGIN
+    UPDATE emp SET salary = 1 WHERE emp_id = 5;
+    {after}
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END p;
+END k;
+/
+"""
+    if declared.startswith("SUBTYPE number IS PLS") and "INTEGER; y" in decls:
+        assert not findings_of(package(**{place: declared}))          # another type's name changes nothing
+        return
+    assert not findings_of(package())
+    assert findings_of(package(**{place: declared}))
+
+
+def test_parameters_and_return_values_of_such_a_type_can_fail_too():
+    code = """CREATE OR REPLACE PACKAGE BODY k AS
+  SUBTYPE integer IS PLS_INTEGER RANGE 0..5;
+  %s
+    UPDATE emp SET salary = 1 WHERE emp_id = 5;
+    %s
+  EXCEPTION WHEN OTHERS THEN %s;
+  END p;
+END k;
+/
+"""
+    for parts in (("PROCEDURE p(x OUT INTEGER) IS\n  BEGIN", "x := 9;", "NULL"),
+                  ("FUNCTION p RETURN INTEGER IS\n  BEGIN", "RETURN 9;", "RETURN 0")):
+        assert findings_of(code % parts)
+        assert not findings_of((code % parts).replace("SUBTYPE integer IS PLS_INTEGER RANGE 0..5;", ""))
+
+
+def test_the_payroll_package_with_a_type_declared_again_goes_to_review():
+    from tests.test_pipeline_engine import SAMPLE
+
+    def route(subtype: str) -> Route:
+        files = dict(SAMPLE)
+        name = next(n for n, text in files.items() if "PACKAGE BODY payroll_pkg" in text)
+        text = files[name].replace("PACKAGE BODY payroll_pkg AS", f"PACKAGE BODY payroll_pkg AS\n  {subtype}")
+        start = text.index("PROCEDURE close_month (p_pay_month IN DATE, p_total OUT NUMBER) IS", text.index("PACKAGE BODY"))
+        end = text.index("END close_month;", start)
+        body = ("  x INTEGER;\n  BEGIN\n    UPDATE employees SET salary = salary + 1 WHERE emp_id = 1;\n    x := 9;\n"
+                "  EXCEPTION WHEN OTHERS THEN p_total := -1;\n  ")
+        files[name] = text[:text.index("\n", start) + 1] + body + text[end:]
+        return routes_for(parse_sources(files))["procedure:legacy.payroll_pkg.close_month"]
+    assert route("") is Route.RULES
+    assert route("SUBTYPE integer IS PLS_INTEGER RANGE 0..5;") is Route.REVIEW

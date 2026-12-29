@@ -311,13 +311,15 @@ class _Reader:
                 self.pos += 1
                 self.at()
             self.pos += 1
+            for name in scope.params & scope.names.keys():
+                scope.names[name] = self.known_type(scope.names[name])
         while self.word() not in ("is", "as"):
             self.at()
             if self.tokens[self.pos].text == ";":
                 self.pos += 1
                 return True
             if self.word() == "return":
-                scope.returns = [self.tokens[i] for i in range(self.pos + 1, min(self.pos + 2, len(self.tokens)))]
+                scope.returns = self.known_type(self.tokens[self.pos + 1:self.pos + 2])
             self.pos += 1
         self.pos += 1
         return False
@@ -352,9 +354,9 @@ class _Reader:
                 scope.exceptions[first] = False
             else:
                 cut = next((i for i, t in enumerate(item) if t.text in (":=", "default")), len(item))
-                scope.names[first] = item[1:cut]
+                scope.names[first] = self.known_type(item[1:cut])
                 scope.params.discard(first)
-                if cut < len(item) and not _safe_assignment(item[1:cut], item[cut + 1:], scope, parameter=False):
+                if cut < len(item) and not _safe_assignment(scope.names[first], item[cut + 1:], scope, parameter=False):
                     effect = effect.then(self.expression(item[cut + 1:], scope, at)).then(_raising(at, GENERAL))
         return effect
 
@@ -663,6 +665,13 @@ class _Reader:
             kinds |= dict.fromkeys(effect.raises, at)
             changes = at if effect.changes is not None else changes
         return Effect(changes, None, kinds, late)
+
+    def known_type(self, declared: list[_Token]) -> list[_Token]:
+        """The type as written, or one that nothing is known about when the code or its package declares that name
+        itself: after SUBTYPE integer IS PLS_INTEGER RANGE 0..5, an INTEGER cannot hold every number."""
+        if declared and self.shadowed(declared[0].text):
+            return [_Token("word", "redeclared type", declared[0].at)]
+        return declared
 
     def shadowed(self, name: str) -> bool:
         """Whether a declaration of this code or of its package has the name, so that it may not be the table or
