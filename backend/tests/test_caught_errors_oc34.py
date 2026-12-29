@@ -297,3 +297,164 @@ def test_a_long_chain_of_calls_and_recursion_end():
     chain.append(proc(f"c0(p_id, p_status);\n{IGNORE}"))
     objects = parse_sources({"01.sql": TABLES, "02.sql": "\n".join(chain)})
     assert routes_for(objects)["procedure:legacy.p"] is Route.REVIEW
+
+
+# --- RETURNING ... INTO a variable that may not hold the value -------------------------------------
+
+def findings_in_p(objects):
+    source = next(o.source_code for o in objects if o.name == "p")
+    return caught_changes(mask_oracle(source, keep_positions=True), RoutineEffects(objects))
+
+
+def returning(statement: str, decls: str, handler: str = IGNORE) -> str:
+    return proc(f"{statement}\n{handler}", decls=decls)
+
+
+SET = "UPDATE emp SET salary = 1 WHERE emp_id = p_id"
+MAY_NOT_FIT = {
+    "a smaller number": (f"{SET} RETURNING salary INTO v;", "v NUMBER(3);"),
+    "fewer decimals": (f"{SET} RETURNING salary INTO v;", "v NUMBER(10,1);"),
+    "fewer digits, more decimals": (f"{SET} RETURNING salary INTO v;", "v NUMBER(10,4);"),
+    "an integer": (f"{SET} RETURNING salary INTO v;", "v PLS_INTEGER;"),
+    "a shorter text": (f"{SET} RETURNING ename INTO v;", "v VARCHAR2(39);"),
+    "text into a number": (f"{SET} RETURNING ename INTO v;", "v NUMBER;"),
+    "a number into text": (f"{SET} RETURNING salary INTO v;", "v VARCHAR2(200);"),
+    "bytes for a column whose unit is not known": (f"{SET} RETURNING ename INTO v;", "v VARCHAR2(40 BYTE);"),
+    "NOT NULL": (f"{SET} RETURNING salary INTO v;", "v NUMBER NOT NULL := 0;"),
+    "NOT NULL with the column's type": (f"{SET} RETURNING salary INTO v;", "v emp.salary%TYPE NOT NULL := 0;"),
+    "another column's type": (f"{SET} RETURNING salary INTO v;", "v emp.emp_id%TYPE;"),
+    "another table's column": (f"{SET} RETURNING emp_id INTO v;", "v log_t.id%TYPE;"),
+    "an expression": (f"{SET} RETURNING salary * 2 INTO v;", "v NUMBER;"),
+    "a column that is not in the upload": (f"{SET} RETURNING bonus INTO v;", "v NUMBER;"),
+    "a table that is not in the upload": ("DELETE FROM other WHERE x = 1 RETURNING x INTO v;", "v NUMBER;"),
+    "the second of two": (f"{SET} RETURNING emp_id, ename INTO v, w;", "v NUMBER; w VARCHAR2(3);"),
+    "a record": (f"{SET} RETURNING emp_id, ename INTO r;", "r emp%ROWTYPE;"),
+    "a field of a record type": (f"{SET} RETURNING ename INTO r.n;", "TYPE t IS RECORD (n VARCHAR2(3)); r t;"),
+    "another field": (f"{SET} RETURNING ename INTO r.salary;", "r emp%ROWTYPE;"),
+    "BULK COLLECT": (f"{SET} RETURNING ename BULK COLLECT INTO t;", "TYPE x IS TABLE OF VARCHAR2(3); t x;"),
+    "an OUT parameter": (f"{SET} RETURNING ename INTO p_status;", "v NUMBER;"),
+    "a package variable": (f"{SET} RETURNING ename INTO some_pkg.g_name;", "v NUMBER;"),
+    "an unknown name": (f"{SET} RETURNING ename INTO g_name;", "v NUMBER;"),
+    "INSERT": ("INSERT INTO emp (emp_id) VALUES (p_id) RETURNING ename INTO v;", "v VARCHAR2(3);"),
+    "DELETE": ("DELETE FROM emp WHERE emp_id = p_id RETURNING ename INTO v;", "v VARCHAR2(3);"),
+    "DELETE without FROM": ("DELETE emp WHERE emp_id = p_id RETURNING ename INTO v;", "v VARCHAR2(3);"),
+    "RETURN": (f"{SET} RETURN ename INTO v;", "v VARCHAR2(3);"),
+    "a cursor with the table's name": (f"{SET} RETURNING ename INTO r.ename;",
+                                       "CURSOR emp IS SELECT 'a' ename FROM log_t; r emp%ROWTYPE;"),
+    "a record with the table's name": (f"{SET} RETURNING ename INTO v;",
+                                       "TYPE t IS RECORD (ename VARCHAR2(1)); emp t; v emp.ename%TYPE;"),
+    "a comment after RETURNING": (f"{SET} RETURNING/* a */ename INTO v;", "v VARCHAR2(3);"),   # the parser drops it
+    "a comment before INTO": (f"{SET} RETURNING ename/* a */INTO v;", "v VARCHAR2(3);"),
+    "a variable of an inner block": (f"DECLARE v VARCHAR2(3); BEGIN {SET} RETURNING ename INTO v; END;",
+                                     "v VARCHAR2(40);"),
+    "a quoted column": (f'{SET} RETURNING "Ename" INTO v;', "v emp.ename%TYPE;"),
+    "a quoted table": ('UPDATE "Emp" SET salary = 1 RETURNING ename INTO v;', "v emp.ename%TYPE;"),
+}
+
+
+@pytest.mark.parametrize("statement, decls", MAY_NOT_FIT.values(), ids=MAY_NOT_FIT)
+def test_returning_into_a_variable_that_may_not_fit_goes_to_review(statement, decls):
+    objects = parse_sources({"01.sql": TABLES, "02.sql": returning(statement, decls)})
+    assert routes_for(objects)["procedure:legacy.p"] is Route.REVIEW
+    found = findings_in_p(objects)
+    assert [(c.change == c.failure, c.unverified) for c in found] == [(True, True)]
+
+
+FITS = {
+    "the column's own type": (f"{SET} RETURNING ename INTO v;", "v emp.ename%TYPE;"),
+    "the same with an alias": (
+        "UPDATE emp e SET e.salary = 1 WHERE e.emp_id = p_id RETURNING e.ename INTO v;", "v emp.ename%TYPE := 'a';"),
+    "a field of the table's row": (f"{SET} RETURNING ename INTO r.ename;", "r emp%ROWTYPE;"),
+    "a number without a size": (f"{SET} RETURNING salary INTO v;", "v NUMBER;"),
+    "the same size": (f"{SET} RETURNING salary INTO v;", "v NUMBER(10,2);"),
+    "a larger number": (f"{SET} RETURNING emp_id, salary INTO v, w;", "v INTEGER; w NUMBER(12,3);"),
+    "a number that fits an integer": (f"{SET} RETURNING emp_id INTO v;", "v PLS_INTEGER;"),
+    "the same length": (f"{SET} RETURNING ename INTO v;", "v VARCHAR2(40);"),
+    "the length in letters": (f"{SET} RETURNING ename INTO v;", "v VARCHAR2(40 CHAR);"),
+    "four bytes a letter": (f"{SET} RETURNING ename INTO v;", "v VARCHAR2(160 BYTE);"),
+    "INSERT": ("INSERT INTO emp (emp_id) VALUES (p_id) RETURNING emp_id INTO v;", "v NUMBER;"),
+    "INSERT with a schema": ("INSERT INTO legacy.emp (emp_id) VALUES (p_id) RETURNING emp_id INTO v;", "v NUMBER;"),
+    "DELETE": ("DELETE FROM emp WHERE emp_id = p_id RETURN emp_id INTO v;", "v NUMBER;"),
+}
+
+
+@pytest.mark.parametrize("statement, decls", FITS.values(), ids=FITS)
+def test_returning_into_a_variable_that_fits_still_converts(statement, decls):
+    objects = parse_sources({"01.sql": TABLES, "02.sql": returning(statement, decls)})
+    assert routes_for(objects)["procedure:legacy.p"] is Route.RULES, routing_reasons(objects)
+
+
+SMALL = f"{SET} RETURNING ename INTO w;"
+SMALL_DECLS = "w VARCHAR2(3); v NUMBER;"
+
+
+def test_returning_without_a_handler_that_can_catch_the_error_is_not_affected():
+    for handler in ("", "EXCEPTION WHEN NO_DATA_FOUND THEN NULL;", "EXCEPTION WHEN OTHERS THEN RAISE;"):
+        assert reasons_any(returning(SMALL, SMALL_DECLS, handler)) == set(), handler
+    alone = proc(SMALL, "helper", SMALL_DECLS)
+    assert reasons_any(alone, proc("helper(p_id, p_status);")) == set()
+
+
+def reasons_any(*code: str) -> set[str]:
+    """The stopped routines, whichever words the reason has."""
+    objects = parse_sources({"01.sql": TABLES, "02.sql": "\n".join(code)})
+    return {o.name for o in objects if CODE.lower() in str(routing_reasons(objects).get(o.object_id, "")).lower()
+            or "handler" in routing_reasons(objects).get(o.object_id, "")}
+
+
+def test_a_handler_further_out_counts():
+    assert "p" in reasons_any(returning(f"BEGIN {SMALL} END;", SMALL_DECLS))
+    assert "p" in reasons_any(returning(f"BEGIN {SMALL} EXCEPTION WHEN NO_DATA_FOUND THEN NULL; END;", SMALL_DECLS))
+    assert "p" in reasons_any(returning(f"BEGIN {SMALL} EXCEPTION WHEN OTHERS THEN RAISE; END;", SMALL_DECLS))
+    helper = proc(SMALL, "helper", SMALL_DECLS)
+    assert reasons_any(helper, proc(f"helper(p_id, p_status);\n{IGNORE}")) == {"p"}
+
+
+def test_several_rows_for_one_variable_are_an_error_too():
+    body = f"{LOG}\n{SET} RETURNING salary INTO v;\nEXCEPTION WHEN TOO_MANY_ROWS THEN NULL;"
+    assert "p" in reasons(proc(body))
+
+
+def test_the_reason_does_not_say_what_oracle_keeps():
+    for body in (SMALL, f"BEGIN {SMALL} EXCEPTION WHEN OTHERS THEN RAISE; END;", "helper(p_id);"):
+        helper = proc(SMALL, "helper", SMALL_DECLS).replace(", p_status OUT VARCHAR2", "")
+        objects = parse_sources({"01.sql": TABLES, "02.sql": helper
+                                 + returning(body, SMALL_DECLS)})
+        reason = routing_reasons(objects)["procedure:legacy.p"]
+        assert "RETURNING" in reason and "what Oracle keeps was not verified" in reason
+        assert "Oracle keeps what" not in reason
+    # a change of its own before it is known to be lost, whatever happens to the second one
+    assert "p" in reasons(returning(f"{LOG}\n{SMALL}", SMALL_DECLS))
+
+
+def test_a_variable_of_the_package_goes_to_review():
+    package = f"""CREATE OR REPLACE PACKAGE k AS
+  PROCEDURE a(p_id IN NUMBER);
+END k;
+/
+CREATE OR REPLACE PACKAGE BODY k AS
+  g VARCHAR2(40);
+  PROCEDURE a(p_id IN NUMBER) IS
+  BEGIN
+    {SET} RETURNING ename INTO g;
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END a;
+END k;
+/
+"""
+    assert "a" in reasons_any(package)
+
+
+def test_types_whose_size_is_not_what_it_seems():
+    tables = """CREATE TABLE t (a LONG, b NUMBER(*,2), c NUMBER, d CHAR(3), e DATE, f VARCHAR2(5 CHAR), g VARCHAR2(8 BYTE));
+"""
+    cases = {("a", "NUMBER"): False, ("b", "NUMBER(38,2)"): True, ("b", "NUMBER(38)"): False, ("c", "NUMBER(38)"): False,
+             ("c", "DECIMAL"): False, ("d", "VARCHAR2(3)"): True, ("d", "VARCHAR2(2)"): False, ("e", "DATE"): True,
+             ("f", "VARCHAR2(5)"): False, ("f", "VARCHAR2(20)"): True, ("g", "VARCHAR2(8)"): True,
+             ("g", "VARCHAR2(7 CHAR)"): False}
+    for (column, declared), fits in cases.items():
+        code = (f"CREATE PROCEDURE p IS\n v {declared};\nBEGIN\nDELETE FROM t RETURNING {column} INTO v;\n{IGNORE}\n"
+                "END p;\n/\n")
+        objects = parse_sources({"01.sql": tables, "02.sql": code})
+        found = findings_in_p(objects)
+        assert (found == []) is fits, (column, declared)
