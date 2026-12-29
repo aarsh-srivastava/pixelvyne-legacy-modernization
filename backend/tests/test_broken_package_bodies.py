@@ -43,7 +43,7 @@ END p;
 /
 CREATE OR REPLACE PACKAGE BODY p AS
  {body}
- PROCEDURE a ({bhead or head}) IS x NUMBER; {decl}
+ PROCEDURE a ({bhead or head}) IS x NUMBER; w DATE; TYPE n_list IS TABLE OF NUMBER; ns n_list; {decl}
  BEGIN {stmt} END a;
  PROCEDURE good (p_n NUMBER) IS BEGIN NULL; END good;
  {after}
@@ -57,6 +57,29 @@ def readiness(text: str):
 
 
 INVALID_STATEMENTS = [
+    'FORALL i IN 1..3 UPDATE t SET amt = 1;',
+    'FORALL i IN 1..3 UPDATE t SET amt = i;',
+    'SELECT 1 INTO x FROM t a, t b JOIN t c ON c.id = a.id;',
+    'SELECT ROWNUM, COUNT(*) INTO x, x FROM t;',
+    'SELECT DISTINCT sq.NEXTVAL INTO x FROM t;',
+    'INSERT INTO t (id) SELECT id FROM t RETURNING id INTO x;',
+    'INSERT INTO t (twice) VALUES (1);',
+    "INSERT INTO t VALUES (1, 2, 'x');",
+    'UPDATE v SET amt = 1;',
+    'BEGIN NULL; EXCEPTION WHEN NO_DATA_FOUND THEN NULL; WHEN NO_DATA_FOUND THEN NULL; END;',
+    'x := CASE WHEN x = 1 THEN NULL END;',
+    'x := NULLIF(NULL, 1);',
+    'x := CASE WHEN x = 1 THEN TRUE ELSE 2 END;',
+    'SELECT * INTO x FROM t;',
+    'SELECT *, 1 INTO x FROM dual;',
+    'x := +;',
+    'x := f(p_n => 1);',
+    'x := ns;',
+    'ns := NULL; x := ns(1, 2);',
+    'SELECT id FROM t INTO x;',
+    'IF TRUE > FALSE THEN NULL; END IF;',
+    'DECLARE PRAGMA AUTONOMOUS_TRANSACTION; BEGIN NULL; END;',
+    'FOR UPDATE IN 1..2 LOOP NULL; END LOOP;',
     'x := nope;',
     'SELECT nope INTO x FROM t;',
     'SELECT t.nope INTO x FROM t;',
@@ -102,6 +125,15 @@ INVALID_STATEMENTS = [
     'SELECT COUNT(*) INTO x FROM t, nope;',
 ]
 INVALID_DECLARATIONS = [
+    'TYPE r IS RECORD (a NUMBER, a NUMBER);',
+    'TYPE c IS TABLE OF SYS_REFCURSOR;',
+    'e EXCEPTION; PRAGMA EXCEPTION_INIT(e, -1403);',
+    'n NUMBER NOT NULL := 1; m n%TYPE;',
+    'TYPE r1 IS RECORD (a NUMBER); TYPE r2 IS RECORD (a NUMBER); a1 r1; a2 r2 := a1;',
+    'PROCEDURE q (a NUMBER, b NUMBER := a) IS BEGIN NULL; END;',
+    'PROCEDURE q (a NUMBER) IS a NUMBER; BEGIN NULL; END;',
+    'PROCEDURE q (a NUMBER := 1, a NUMBER := 2) IS BEGIN NULL; END;',
+    'PROCEDURE q; PROCEDURE q IS BEGIN NULL; END;',
     'y nope;',
     'y t.nope%TYPE;',
     'y nope%ROWTYPE;',
@@ -109,6 +141,10 @@ INVALID_DECLARATIONS = [
     'CURSOR c IS SELECT nope FROM t;',
 ]
 INVALID_PACKAGES = [
+    dict(bhead='p_n IN NUMBER'),
+    dict(head='p_n NUMBER := 1', bhead='p_n NUMBER'),
+    dict(body='rc SYS_REFCURSOR;'),
+    dict(head="p_c VARCHAR2 := 'a'", bhead="p_c VARCHAR2 := 'b'"),
     dict(decl='r t%ROWTYPE;', stmt='r.nope := 1;'),
     dict(spec='g NUMBER := later; later NUMBER;'),
     dict(spec='FUNCTION m RETURN NUMBER;'),
@@ -131,6 +167,18 @@ INVALID_PACKAGES = [
     dict(spec='PROCEDURE q(a nope);', after='PROCEDURE q(a nope) IS BEGIN NULL; END;'),
 ]
 VALID_STATEMENTS = [
+    'SELECT t.id, t.amt INTO x, x FROM t;',
+    'FORALL i IN 1..3 UPDATE t SET amt = ns(i) WHERE id = ns(i);',
+    'BEGIN pr(1); EXCEPTION WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN RAISE; WHEN OTHERS THEN pr(SQLCODE); END;',
+    '<<o>> LOOP LOOP EXIT o WHEN x > 1; CONTINUE o; END LOOP; END LOOP o;',
+    "EXECUTE IMMEDIATE 'select 1 from t where id = :1' INTO x USING p_n;",
+    'SELECT DISTINCT amt INTO x FROM t ORDER BY amt;',
+    'SELECT id, SUM(amt) INTO x, x FROM t WHERE amt > 1 GROUP BY id HAVING COUNT(*) > 1 ORDER BY 2 DESC NULLS LAST;',
+    "SELECT TRUNC(d, 'MM'), COUNT(*) INTO w, x FROM (SELECT SYSDATE d FROM t) GROUP BY TRUNC(d, 'MM');",
+    'INSERT INTO t (id, amt) SELECT sq.NEXTVAL, a.amt FROM t a WHERE a.id NOT IN (SELECT b.id FROM t b WHERE b.amt = a.amt);',
+    'UPDATE t a SET (amt, nm) = (SELECT b.amt, b.nm FROM t b WHERE b.id = a.id) WHERE id = 1 RETURNING amt INTO x;',
+    'x := x * -1 + (-p_n);',
+    'x := NVL(NULL, 1);',
     'x := f(1);',
     'x := f(b => 1, a => 2);',
     'x := f(1, b => 2);',
@@ -150,38 +198,23 @@ VALID_STATEMENTS = [
     'SELECT vid INTO x FROM v ORDER BY vid;',
     'SELECT SUM(amt) tot INTO x FROM t GROUP BY id HAVING SUM(amt) > 1 ORDER BY tot;',
     "UPDATE t SET amt = 1, nm = 'x' WHERE id = p_n;",
-    "INSERT INTO t VALUES (1, 2, 'x');",
     'INSERT INTO legacy.t (id) VALUES (1);',
-    'SELECT COUNT(*) INTO x FROM t WHERE ROWID IS NOT NULL;',
-    'SELECT a.id INTO x FROM t a WHERE (a.id, a.amt) IN (SELECT b.id, b.amt FROM t b);',
     'IF x = 1 THEN pr(1); ELSIF x = 2 THEN x := 1; ELSE pr(2); END IF;',
     'CASE x WHEN 1 THEN pr(1); ELSE pr(2); END CASE;',
     'x := CASE WHEN x = 1 THEN f(1) ELSE f(2) END;',
-    'a.x := 1;',
     'SELECT s.i INTO x FROM (SELECT id i FROM t) s;',
     'WHILE x < 3 LOOP x := x + 1; END LOOP;',
     'x := MOD(x, 2) + ABS(-1) + 1e3 + .5;',
-    'x := 5 MOD 2;',
     "x := TO_NUMBER(TO_CHAR(SYSDATE, 'YYYY'));",
-    'DBMS_LOCK.SLEEP(1);',
-    'x := DBMS_UTILITY.GET_TIME;',
-    'SELECT amt + id total INTO x FROM t a JOIN v b ON a.id = b.vid LEFT JOIN t c ON c.id = b.vid;',
+    'SELECT c.amt + id total INTO x FROM t a JOIN v b ON a.id = b.vid LEFT JOIN (SELECT amt, nm FROM t) c ON c.amt = b.vid;',
     'SELECT "ID" INTO x FROM T;',
-    'GOTO done; <<done>> NULL;',
     'x := p_n; RETURN;',
-    'SELECT MAX(amt) KEEP (DENSE_RANK LAST ORDER BY id) INTO x FROM t;',
-    "SELECT COUNT(*) INTO x FROM user_tables WHERE table_name = 'X';",
-    'LOCK TABLE t IN EXCLUSIVE MODE;',
-    'SELECT t.*, 1 INTO x FROM t;',
-    'SELECT r.no_matter INTO x FROM t@far r;',
     "SELECT 1 INTO x FROM t WHERE nm LIKE 'a%' ESCAPE '\\';",
     'x := SQL%ROWCOUNT;',
     'FOR r IN (SELECT id AS k FROM t UNION ALL SELECT vid FROM v) LOOP x := r.k; END LOOP;',
     'SELECT CAST(id AS VARCHAR2(10)) INTO x FROM t;',
     "SELECT TRUNC(SYSDATE) - DATE '2020-01-01' INTO x FROM dual;",
-    'UPDATE (SELECT id, amt FROM t) SET amt = 1;',
     'DELETE t WHERE id = 1;',
-    'SELECT id INTO x FROM t WHERE id = ANY (SELECT vid FROM v);',
 ]
 VALID_DECLARATIONS = [
     'y t.id%TYPE;',
@@ -193,17 +226,34 @@ VALID_DECLARATIONS = [
     'e EXCEPTION; PRAGMA EXCEPTION_INIT(e, -1);',
     'CURSOR c (k NUMBER) IS SELECT id FROM t WHERE amt = k; r c%ROWTYPE;',
     "y VARCHAR2(10 CHAR) := 'a';",
-    'y SYS.ODCINUMBERLIST;',
     '"My x" NUMBER;',
 ]
 VALID_PACKAGES = [
     dict(spec='g NUMBER := 1; h g%TYPE := g + 1;'),
     dict(body='FUNCTION q RETURN NUMBER; g NUMBER;', after='FUNCTION q RETURN NUMBER IS BEGIN RETURN g; END;'),
-    dict(bhead='p_n IN NUMBER'),
-    dict(head='p_n NUMBER := 1', bhead='p_n NUMBER'),
     dict(init='BEGIN good(1); '),
     dict(spec='CURSOR c RETURN t%ROWTYPE;', body='CURSOR c RETURN t%ROWTYPE IS SELECT * FROM t;'),
     dict(spec='TYPE r IS RECORD (a NUMBER); FUNCTION m RETURN r;', after='FUNCTION m RETURN r IS v r; BEGIN v.a := 1; RETURN v; END;'),
+]
+#: Valid Oracle that the reader does not know: it cannot be told from invalid code, so it stops the package too.
+NOT_UNDERSTOOD = [
+    'SELECT COUNT(*) INTO x FROM t WHERE ROWID IS NOT NULL;',
+    'SELECT a.id INTO x FROM t a WHERE (a.id, a.amt) IN (SELECT b.id, b.amt FROM t b);',
+    'a.x := 1;',
+    'x := 5 MOD 2;',
+    'DBMS_LOCK.SLEEP(1);',
+    'x := DBMS_UTILITY.GET_TIME;',
+    'GOTO done; <<done>> NULL;',
+    'SELECT MAX(amt) KEEP (DENSE_RANK LAST ORDER BY id) INTO x FROM t;',
+    "SELECT COUNT(*) INTO x FROM user_tables WHERE table_name = 'X';",
+    'LOCK TABLE t IN EXCLUSIVE MODE;',
+    'SELECT r.no_matter INTO x FROM t@far r;',
+    'UPDATE (SELECT id, amt FROM t) SET amt = 1;',
+    'SELECT id INTO x FROM t WHERE id = ANY (SELECT vid FROM v);',
+    'MERGE INTO t a USING v b ON (a.id = b.vid) WHEN MATCHED THEN UPDATE SET a.amt = 1;',
+    '$IF 1 = 1 $THEN NULL; $END',
+    'SELECT SUM(amt) OVER (ORDER BY id) INTO x FROM t;',
+    'SELECT id INTO x FROM t START WITH id = 1 CONNECT BY PRIOR id = amt;',
 ]
 INVALID = [*(dict(stmt=s) for s in INVALID_STATEMENTS), *(dict(decl=d) for d in INVALID_DECLARATIONS), *INVALID_PACKAGES]
 VALID = [*(dict(stmt=s) for s in VALID_STATEMENTS), *(dict(decl=d) for d in VALID_DECLARATIONS), *VALID_PACKAGES]
@@ -221,6 +271,14 @@ def test_an_invalid_part_stops_every_routine_and_every_caller(parts):
 def test_valid_code_stops_nothing(parts):
     report = readiness(package(**parts) + CALLER)
     assert report.cannot_proceed == [] and not any("incomplete" in f.detail for f in report.findings)
+
+
+@pytest.mark.parametrize("statement", NOT_UNDERSTOOD)
+def test_what_is_not_understood_stops_the_package_with_its_place(statement):
+    report = readiness(package(stmt=statement))
+    assert GOOD in report.cannot_proceed
+    found = [f for f in report.findings if f.object_id == A and f.blocks]
+    assert found and found[0].line is not None and found[0].text
 
 
 def test_the_reason_names_the_routine_and_the_line():
@@ -273,8 +331,7 @@ def test_a_caller_of_a_broken_body_does_not_break_its_own_package(parts, own_com
     assert report.entry("procedure:legacy.z.own").can_proceed is own_compiles
 
 
-@pytest.mark.parametrize("stmt", ["EXECUTE IMMEDIATE 'x';", "MERGE INTO t a USING v b ON (a.id = b.vid) WHEN MATCHED THEN "
-                                  "UPDATE SET a.amt = 1;", "x := MONTHS_BETWEEN(SYSDATE, SYSDATE);", "COMMIT;"])
+@pytest.mark.parametrize("stmt", ["EXECUTE IMMEDIATE 'x';", "x := MONTHS_BETWEEN(SYSDATE, SYSDATE);", "COMMIT;"])
 def test_valid_oracle_without_a_rule_stops_only_its_own_routine(stmt):
     text = package(stmt=stmt)
     assert GOOD in readiness(text).can_proceed
