@@ -169,7 +169,8 @@ are written by hand there (no live Oracle runs are authorised).
   `ALTER TABLE ... ADD CONSTRAINT`, `GRANT`, seed rows, anonymous blocks, `@script`, and anything PixelVyne has
   never heard of. Rows, grants and comments of one table share one warning. It stands on the object the statement
   names, else on the first of the file. It stops nothing, so a person has to judge what the missing statement
-  means. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
+  means. **Open:** a table whose `ALTER TABLE ... ADD CONSTRAINT` was not read still ends `passed`, with the warning
+  beside it. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
 * **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
   one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
 * **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is

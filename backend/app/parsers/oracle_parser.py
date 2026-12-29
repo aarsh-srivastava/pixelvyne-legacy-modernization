@@ -1338,7 +1338,8 @@ class UnreadStatement:
     """A statement of the upload that became no object, or did so only ``partly``. ``what``: its kind in words
     (ALTER TABLE); ``names``: the name it is about, as written; ``text``: its first line without strings, rows
     or passwords; ``lines``: where it starts, several for the grants, comments and rows of one table;
-    ``unclosed``: a string or comment in it runs to the end of the file."""
+    ``unclosed``: a string or comment in it runs to the end of the file; ``dash``: a SQL*Plus command that ends
+    in a dash, with a statement on the next line."""
 
     file: str
     lines: tuple[int, ...]
@@ -1347,6 +1348,7 @@ class UnreadStatement:
     text: str
     partly: bool = False
     unclosed: bool = False
+    dash: bool = False
 
 
 #: Listed once for each table, with every line: an upload can hold thousands.
@@ -1360,16 +1362,18 @@ def _unread_statements(filename: str, statements: list[SourceStatement],
     found: dict[object, UnreadStatement] = {}
     for number, statement in enumerate(statements):
         match = CREATE_PATTERN.match(statement.code.lstrip()) if statement.command is None else None
-        end = read.get((statement.line, get_object_kind(match), oracle_canonical(match.group("name")))) if match else None
+        # taken out, so that a second CREATE of the same name on the line is not covered by the first
+        end = read.pop((statement.line, get_object_kind(match), oracle_canonical(match.group("name"))), None) if match else None
         partly = end is not None and end < statement.end
         if end is not None and not partly and not statement.unclosed:
             continue
         what, names, text = described(statement)
-        key = (what, names) if _COUNTED.match(what) and not statement.unclosed else number
+        key = (what, names) if _COUNTED.match(what) and not (statement.unclosed or statement.dash) else number
         if key in found:
             found[key] = replace(found[key], lines=(*found[key].lines, statement.line))
         else:
-            found[key] = UnreadStatement(filename, (statement.line,), what, names, text, partly, statement.unclosed)
+            found[key] = UnreadStatement(filename, (statement.line,), what, names, text, partly, statement.unclosed,
+                                         statement.dash)
     return list(found.values())
 
 

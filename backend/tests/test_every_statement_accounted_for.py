@@ -262,6 +262,77 @@ def test_windows_line_ends_change_nothing():
     assert [(u.what, u.lines) for u in parsed.unread] == [("GRANT", (9,))] and len(parsed.objects) == 3
 
 
+# ================================================================== 6. the review of 5355325
+
+CASES = {
+    "initial value": "  a NUMBER := CASE WHEN p = 1 THEN 1 ELSE 2 END;\n",
+    "nested": "  a NUMBER := CASE WHEN p = 1 THEN CASE p WHEN 1 THEN 3 END ELSE 2 END;\n",
+    "cursor": "  CURSOR c IS SELECT CASE WHEN n = 1 THEN 2 END x FROM emp;\n",
+    "local function": "  FUNCTION g(q NUMBER := CASE WHEN 1 = 1 THEN 1 END) RETURN NUMBER IS\n  BEGIN\n    RETURN q;\n  END;\n",
+}
+
+
+@pytest.mark.parametrize("word", ["col", "def", "run", "var", "start", "copy", "x"])
+@pytest.mark.parametrize("declared", CASES.values(), ids=CASES)
+@pytest.mark.parametrize("head", ["CREATE FUNCTION f(p NUMBER) RETURN NUMBER IS\n",
+                                  "CREATE FUNCTION f(p NUMBER := CASE WHEN 1 = 1 THEN 1 END) RETURN NUMBER IS\n",
+                                  "CREATE TRIGGER f BEFORE INSERT ON emp FOR EACH ROW DECLARE\n",
+                                  "CREATE PACKAGE BODY f IS\n"], ids=["function", "default", "trigger", "package"])
+def test_a_case_in_the_declarations_does_not_end_the_unit(head, declared, word):
+    """The END of the CASE was taken for the end of the routine, and the next line for a SQL*Plus command, which
+    is deleted: a declaration was lost."""
+    unit = head + declared + f"  {word} NUMBER(1) := 1;\nBEGIN\n  NULL;\nEND;\n"
+    parsed = parse_sources_detailed({"1.sql": EMP + unit + "/\n"})
+    assert parsed.unread == ()
+    assert next(o for o in parsed.objects if o.name == "f").source_code == unit.strip()
+
+
+@pytest.mark.parametrize("line", ["col NUMBER;", "SHOW ERRORS", "SET DEFINE OFF", "COMMIT;", "run"])
+def test_no_line_is_taken_out_after_a_unit_without_its_slash(line):
+    """Where only the scanner's own reading says that the unit is over, a line is reported and stays."""
+    parsed = parse_sources_detailed({"1.sql": F.replace("/\n", "") + line + "\n"})
+    assert [u.lines for u in parsed.unread] == [(7,)]
+    assert line in parsed.objects[0].source_code
+
+
+@pytest.mark.parametrize("command", ["REM -------", "PROMPT ---- tables -", "SET UNDERLINE -", "REM a -\nREM b -"])
+def test_a_statement_after_a_command_that_ends_in_a_dash_is_read_and_the_command_is_listed(command):
+    """To SQL*Plus the dash makes the next line part of the command. That is seldom meant."""
+    line = 2 + command.count("\n")
+    for after, objects in (("CREATE TABLE b (x NUMBER);", 2), ("ALTER TABLE emp ADD CONSTRAINT c CHECK (n > 0);", 1)):
+        text = EMP + command + "\n" + after + "\n"
+        parsed = parse_sources_detailed({"1.sql": text})
+        assert len(parsed.objects) == objects
+        assert (command.split()[0], line) in unread(text)
+        assert any(f.line == line and "ends in a dash" in f.detail for f in findings(text))
+    assert unread(EMP + command + "\nREM\n" + F) == []
+
+
+@pytest.mark.parametrize("text, lost", [
+    (F.replace("END;\n/", "END; INSERT INTO emp VALUES (1, 1);\n/"), [("INSERT", 6)]),
+    ("CREATE FUNCTION g RETURN NUMBER IS BEGIN RETURN 1; END; CREATE TABLE q (x NUMBER);\n", [("CREATE TABLE", 1)]),
+    (EMP + "SET ECHO OFF; ALTER TABLE emp ADD (z NUMBER);\n", [("ALTER TABLE", 2)]),
+    (EMP + "SET SQLPROMPT 'a;b'\n", []),
+    (EMP + "COMMIT\nALTER TABLE emp ADD (z NUMBER);\n", [("ALTER TABLE", 3)]),
+    (EMP + "COMMIT nonsense;\n", [("COMMIT", 2)]),
+    (EMP + "ROLLBACK TO SAVEPOINT a;\nSAVEPOINT b;\nSET TRANSACTION READ ONLY;\nCOMMIT COMMENT 'x';\n", []),
+    ("CREATE TABLE a (x NUMBER); CREATE TABLE a (x NUMBER, y NUMBER);\n", [("CREATE TABLE", 1)]),
+    (PACKAGE + "EXEC a\n", [("EXEC", 15)]),
+    (PACKAGE + "BEGIN\n  p.a;\nEND;\n/\n", [("anonymous block", 15)]),
+    ("CREATE PACKAGE p IS\n  PROCEDURE a;\nEND;\nEXEC p.a\n", [("EXEC", 4)]),
+    ("CREATE TRIGGER c FOR INSERT ON emp COMPOUND TRIGGER\n  AFTER STATEMENT IS\n  BEGIN\n    NULL;\n  END AFTER STATEMENT;\n"
+     "END;\nBEGIN\n  NULL;\nEND;\n/\n", [("anonymous block", 7)]),
+    ("\ufeff" + EMP, []),
+])
+def test_what_shares_a_line_or_follows_without_a_slash_is_listed(text, lost):
+    assert unread(text) == lost
+
+
+def test_a_create_after_a_command_on_the_same_line_is_read():
+    parsed = parse_sources_detailed({"1.sql": "SET ECHO OFF; CREATE TABLE b (x NUMBER);\n"})
+    assert [o.object_id for o in parsed.objects] == ["table:legacy.b"] and parsed.unread == ()
+
+
 def test_a_large_upload_is_scanned_in_time():
     import time
 
