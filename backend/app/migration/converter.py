@@ -89,6 +89,7 @@ from app.contracts.models import (
     RepairContext,
 )
 from app.contracts.object_ids import parse_object_id
+from app.migration.caught_errors import RoutineEffects
 from app.migration.features import (
     FeatureReport,
     Handling,
@@ -159,6 +160,7 @@ class OracleToPostgresConverter:
         self._packages = package_symbols(objects)
         self._quoted = quoted_case_names(objects)
         self._names = known_names(objects)
+        self._effects = RoutineEffects(objects)
         self._columns = column_types(objects)
 
     # --- the contract ------------------------------------------------------------------
@@ -204,7 +206,7 @@ class OracleToPostgresConverter:
         report = detect_features(obj.source_code, package=obj.package, packages=self._packages,
                                  names=self._names, columns=self._columns,
                                  references=[obj.object_id, *obj.depends_on],
-                                 unsupported=self._quoted)
+                                 unsupported=self._quoted, effects=self._effects)
         if report.handling is Handling.REVIEW:
             return self._result(obj, version, error=report.review_reason(), needs_review=True,
                                 failure="review_required")

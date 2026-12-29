@@ -31,6 +31,7 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
+from app.migration.caught_errors import RoutineEffects, caught_changes
 from app.migration.allow_list import (
     ALLOWED_FUNCTIONS,
     ALLOWED_WORDS,
@@ -503,6 +504,7 @@ def detect_features(
     columns: Mapping[str, str] | None = None,
     references: Iterable[str] | None = None,
     unsupported: Mapping[str, str] | None = None,
+    effects: RoutineEffects | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -518,6 +520,10 @@ def detect_features(
     schema the project's schema map leaves out, or one using such an object, goes to review
     (``OUTSIDE_SCHEMA_MAP``), as does a routine outside the upload schema (see
     ``schema_map_findings``).
+
+    ``effects`` says what the uploaded routines and triggers can do (``RoutineEffects(objects)``), to find a
+    handler that would undo changes Oracle keeps (``CAUGHT_ERROR_UNDO``, see caught_errors.py). Without it
+    a called procedure counts as changing data.
 
     Each finding carries the line of its first occurrence in ``source``.
     """
@@ -562,6 +568,7 @@ def detect_features(
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)
+    _caught_errors(masked, report, effects, package)
     if references is not None:
         references = list(references)
         for detail in schema_map_findings(references):
@@ -598,6 +605,26 @@ def detect_features(
     return report
 
 
+def _caught_errors(masked: str, report: FeatureReport, effects: RoutineEffects | None, package: str | None) -> None:
+    """OC-34: Oracle keeps what a block changed before the error its handler catches; PL/pgSQL undoes it."""
+    found = caught_changes(masked, effects, package)
+    if found is None:
+        report.add(CAUGHT_ERROR_UNDO, Handling.REVIEW,
+                   "it has an exception handler, and PixelVyne could not read the code well enough to tell whether "
+                   "the block changes data before the error it catches (Oracle keeps those changes, a PostgreSQL "
+                   "block undoes them)")
+        return
+    for caught in found:
+        handler, change, failure = (line_of(masked, i) for i in (caught.handler, caught.change, caught.failure))
+        what = (f"the change on line {change} can be followed by an error on line {failure}" if caught.change
+                != caught.failure else f"the statement on line {change} can fail after it already changed data")
+        report.add(CAUGHT_ERROR_UNDO, Handling.REVIEW,
+                   f"{what}, which the handler on line {handler} catches: Oracle keeps what the block changed before "
+                   "the error, a PostgreSQL block with an exception handler undoes it",
+                   change, masked.splitlines()[change - 1].strip())
+
+
+CAUGHT_ERROR_UNDO = "CAUGHT_ERROR_UNDO"
 OUTSIDE_SCHEMA_MAP = "OUTSIDE_SCHEMA_MAP"
 INVOKER_RIGHTS = "INVOKER_RIGHTS"
 QUOTED_NAME = "QUOTED_NAME"

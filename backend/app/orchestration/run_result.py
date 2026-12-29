@@ -35,6 +35,7 @@ from app.contracts import (
     status_for_schema,
 )
 from app.contracts.readiness import redact
+from app.migration.caught_errors import RoutineEffects
 from app.migration.features import Handling, package_symbols, column_types, detect_features, known_names, quoted_case_names
 
 _ROUTE_BY_HANDLING = {Handling.RULE: Route.RULES, Handling.LLM: Route.GEMINI, Handling.REVIEW: Route.REVIEW}
@@ -55,6 +56,7 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
     packages = package_symbols(objects)
     columns = column_types(objects)
     unsupported = quoted_case_names(objects)
+    effects = RoutineEffects(objects)
     routes = {}
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
@@ -64,7 +66,7 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
         else:
             handling = detect_features(obj.source_code, package=obj.package, packages=packages,
                                        names=names, columns=columns, references=[obj.object_id, *obj.depends_on],
-                                       unsupported=unsupported).handling
+                                       unsupported=unsupported, effects=effects).handling
             routes[obj.object_id] = _ROUTE_BY_HANDLING[handling]
     return routes
 
