@@ -38,7 +38,8 @@ def test_a_fault_of_the_package_itself_stops_every_routine(upload, fault):
     assert going_on(with_package_fault(upload, fault), upload) == []
 
 
-#: Changes after which the package still goes on, each one read by a person: the result is valid Oracle.
+#: Changes after which the package still goes on. Each result was compared with the original and is valid Oracle by its
+#: documented rules; none was compiled on Oracle.
 STILL_VALID = {
     ("payroll", 21): 'delete SUM (line 24)',
     ("payroll", 23): 'delete SUM (line 24)',
@@ -51,7 +52,7 @@ STILL_VALID = {
 
 
 @pytest.mark.parametrize("upload", UPLOADS)
-def test_a_random_change_goes_on_only_where_the_result_was_read_and_is_valid(upload):
+def test_a_random_change_goes_on_only_where_the_result_is_known_to_be_valid(upload):
     found = {}
     for seed in range(120):
         files, what = mutated(upload, seed)
