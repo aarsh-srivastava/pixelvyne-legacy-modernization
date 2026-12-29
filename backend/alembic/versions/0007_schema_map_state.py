@@ -72,6 +72,10 @@ _RESERVED = frozenset("""
 """.split())
 
 
+def _is_text_map(raw: Any) -> bool:
+    return isinstance(raw, dict) and all(isinstance(value, str) for value in raw.values())
+
+
 def _canonical(raw: Any) -> dict[str, str] | None:
     """The map in the form the API stores, or None if the API could not have accepted it. The upload schema
     is not known here, but some schema must map to public, because the upload schema always does."""
@@ -175,18 +179,21 @@ def _recorded(event: Any) -> tuple[dict[str, str] | None, str, int] | None:
     version, state = detail.get("version"), detail.get("state")
     if event.target_type != "project" or type(version) is not int or not 0 < version < 2**31 - 1:
         return None
-    signed_in = event.user_id is not None and event.actor == event.email
-    person = signed_in or (event.user_id is None and event.actor == "local-developer")       # logins off
+    # An email, as the API writes it. Not compared with users: the address can change, and a deleted user
+    # leaves no id. "local-developer" is the API with logins off.
+    email = event.actor == event.actor.lower() and re.fullmatch(r"[^@\s]+@[^@\s]+", event.actor) is not None
+    signed_in = email and event.user_id is not None
+    person = email or (event.user_id is None and event.actor == "local-developer")
     texts = {key for key, value in detail.items() if isinstance(value, str) and value.strip()}
     before = detail.get("before")
-    was_a_map = isinstance(before, dict) and bool(before) and all(isinstance(v, str) for v in before.values())
+    was_a_map = bool(before) and _is_text_map(before)
     if event.action == ACTION:
         stored = detail.get("new_map")
         trusted = (event.user_id is None and event.actor == ACTOR and {"origin", "reason"} <= texts
                    and {"case", "previous_map"} <= set(detail) and isinstance(detail.get("evidence"), dict))
     elif event.action == "project_created":
         stored = detail.get("schema_map")
-        trusted = person and version == 1 and {"name", "source"} <= texts and state != UNVERIFIED
+        trusted = person and version == 1 and isinstance(detail.get("name"), str) and "source" in texts and state != UNVERIFIED
     else:
         stored = detail.get("after")
         if "state" in detail:
@@ -208,12 +215,11 @@ def _latest_events(conn: Any) -> dict[str, Any]:
     """Each project's latest decision event. A creation event without a state is none: code before 0007
     wrote it. Equal times: the higher version."""
     return {e.target_id: e for e in conn.execute(sa.text(
-        "SELECT DISTINCT ON (target_id) e.id, at, user_id, email, actor, action, target_type, target_id, detail "
-        "FROM audit_events e LEFT JOIN users u ON u.id = e.user_id "
+        "SELECT DISTINCT ON (target_id) id, at, user_id, actor, action, target_type, target_id, detail FROM audit_events "
         "WHERE action IN (:repair, 'schema_map_confirmed', 'schema_map_changed') "
         "OR (action = 'project_created' AND coalesce(detail, '{}'::jsonb) ? 'state') "
         "ORDER BY target_id, at DESC, CASE WHEN jsonb_typeof(detail->'version') = 'number' "
-        "THEN (detail->>'version')::numeric END DESC NULLS LAST, e.id"), {"repair": ACTION})}
+        "THEN (detail->>'version')::numeric END DESC NULLS LAST, id"), {"repair": ACTION})}
 
 
 def _column_default(conn: Any) -> Any:
@@ -243,7 +249,7 @@ def unrecorded_maps(conn: Any) -> str | None:
                                   "WHERE schema_map IS NOT NULL ORDER BY name, id")):
         event = events.get(str(p.id))
         record = _recorded(event) if event is not None else None
-        untouched = p.schema_map_version == 1 and list((p.schema_map or {}).values()) == ["public"]
+        untouched = p.schema_map_version == 1 and _is_text_map(p.schema_map) and list(p.schema_map.values()) == ["public"]
         if not (_explained(p, record, column_default) if record else untouched):
             lost.append(f"{p.name} ({p.id})")
     if not lost:
@@ -287,8 +293,9 @@ def _decide(conn: Any, p: Any, event: Any, db: dict[str, Any]) -> dict[str, Any]
                 "state": MISSING if new_map is None else state, "version": version, "evidence": evidence}
 
     def kept(case: Any, origin: str, reason: str) -> dict[str, Any]:
+        # What is not an object of text to text is no map: missing, and the audit entry keeps it.
         # Cases 1 to 4 get a new version, so a change based on a version read before 0007 is refused.
-        return decided(case, origin, reason, p.schema_map, UNVERIFIED,
+        return decided(case, origin, reason, p.schema_map if _is_text_map(p.schema_map) else None, UNVERIFIED,
                        p.schema_map_version + (case in (3, 4)))
 
     if event is not None:

@@ -711,6 +711,41 @@ def test_M2_every_kind_of_record_needs_its_exact_shape_and_actor(db, action, det
     assert db.state(project)[:2] == (HR, ESTABLISHED if trusted else UNVERIFIED)
 
 
+@pytest.mark.parametrize("later", ["email changed", "user deleted"])
+@pytest.mark.parametrize("stateless", [True, False])
+def test_M2_a_real_record_outlives_a_change_of_its_user(db, later, stateless):
+    db.old("upgrade", "0006")
+    project, user = db.project("p", LEGACY), db.user()
+    db.old_put(project, HR, user=user, event=False)
+    db.event(project, {k: CHANGE[k] for k in ("before", "after", "version")} if stateless else CHANGE, user=user)
+    db.sql("UPDATE users SET email = 'new@example.com'" if later == "email changed" else "DELETE FROM users")
+    db.alembic("upgrade", "head")
+    # Code at 0006 wrote no state, so the design asks for a user id, and deleting the user removes it.
+    lost = stateless and later == "user deleted"
+    assert db.state(project) == (HR, UNVERIFIED if lost else ESTABLISHED, 2)
+
+
+@pytest.mark.parametrize("malformed", [["legacy"], "legacy", 5, {"legacy": 1}, {"legacy": None}])
+def test_M2_a_malformed_map_is_missing_and_can_be_set(db, malformed):
+    db.old("upgrade", "0006")
+    project = db.project("p", malformed)
+    db.alembic("upgrade", "head")
+    assert db.state(project) == (*MISSING, 2)
+    assert db.repair(project)["previous_map"] == malformed
+    with app_on(db) as api:
+        assert api.get(f"/api/v1/projects/{project}/schema-map").json()["state"] == "missing"
+        _put(api, project, HR)
+
+
+def test_M8_a_project_named_with_spaces_keeps_its_creation_record(db):
+    db.alembic("upgrade", "head")
+    with app_on(db) as api:
+        project = api.post("/api/v1/projects", json={"name": "  "}).json()["id"]
+    db.alembic("downgrade", "0006")
+    db.alembic("upgrade", "head")
+    assert db.state(project) == (LEGACY, ESTABLISHED, 1)
+
+
 def test_G4_a_refused_purge_does_not_name_a_revision_it_would_not_go_below(db):
     _one_decision(db)
     with pytest.raises(CommandError, match="stamp --purge") as caught:
