@@ -188,7 +188,7 @@ def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
     for source in sources:
         try:
             statements = sqlglot.parse(source, read="oracle")
-        except sqlglot.errors.ParseError:
+        except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):    # a table cut inside a string
             continue
         for stmt in statements:
             if isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE":

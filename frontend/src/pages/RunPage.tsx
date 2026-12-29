@@ -4,7 +4,7 @@ import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
-import { NOT_TESTED_LABEL, NOT_TESTED_REASON, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownUntested, statusLabel } from '../status'
+import { NOT_TESTED_LABEL, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownUntested, statusLabel, untestedReason } from '../status'
 import { FINISHED, type MigrationRun, type ObjectOutcome, type Run } from '../types'
 
 export const POLL_MS = 1500
@@ -164,7 +164,7 @@ function ObjectRow({ o, run, open, hasTicket, toggle }: { o: ObjectOutcome; run:
         <td>{routeLabel(o)}</td>
         <td>{shownUntested(o) ? <Badge status="deployed_not_tested">{NOT_TESTED_LABEL}</Badge>
           : <Badge status={o.status}>{statusLabel(o)}</Badge>}</td>
-        <td className="why">{shownUntested(o) ? NOT_TESTED_REASON : (o.reason ?? '—')}
+        <td className="why">{shownUntested(o) ? untestedReason(o) : (o.reason ?? '—')}
           {hasTicket ? <div><a href={href.ticket(run.id, o.object_id)}>Open ticket</a></div> : null}
           {o.blocked_by.length ? <div className="muted small">blocked by {o.blocked_by.map(shortName).join(', ')}</div> : null}
         </td>
@@ -208,7 +208,10 @@ function Readiness({ result }: { result: MigrationRun }) {
 }
 
 function Tickets({ run, result }: { run: Run; result: MigrationRun }) {
-  if (result.tickets.length === 0) return <div className="card"><Empty>No tickets: nothing needs a person.</Empty></div>
+  const signOffs = result.objects.filter((o) => o.status === 'passed_needs_review').length
+  if (result.tickets.length === 0) return <div className="card"><Empty>{signOffs === 0
+    ? 'No tickets: nothing needs a person.'
+    : `No tickets, but ${signOffs} object(s) still need a person's sign-off: see the Objects tab.`}</Empty></div>
   return (
     <div className="card">
       <table className="table">

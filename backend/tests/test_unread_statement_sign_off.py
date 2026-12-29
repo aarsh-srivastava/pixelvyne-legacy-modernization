@@ -1,0 +1,331 @@
+"""What an unread statement can have changed never ends plain ``passed`` (approved by the project's reviewer, 30 Dec).
+
+PixelVyne lists the statements it does not read (test_every_statement_accounted_for.py). An ALTER TABLE ... ADD
+CONSTRAINT or a unique index among them changes a table whose target was then compared with half a definition. Such
+an object, and what depends on it, ends ``passed_needs_review`` at best (app/migration/unverified.py, contract 0.9).
+
+The schema migrator here calls every table ready and every test passes: the worst case, because only the engine's own
+rules can keep an object from passing.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+from pathlib import Path
+
+import pytest
+from pydantic import ValidationError
+
+from app.contracts import (
+    CONTRACT_VERSION,
+    MigrationInputError,
+    MigrationOptions,
+    MigrationRun,
+    ObjectStatus,
+    RunStatus,
+    SourceFile,
+)
+from app.contracts.readiness import TicketStatus
+from app.migration.prepared_target import PreparedTargetSchema
+from app.orchestration import migration_runs
+from app.orchestration.human_fix import verify_fix
+from app.orchestration.pipeline import PipelineEngine
+from app.orchestration.stages import recorded_stages
+from app.parsers.oracle_parser import parse_sources_detailed
+from app.reporting.run_report import render_run_report
+from tests import test_human_fix as human_fix
+from tests.test_human_fix import target  # noqa: F401 - a fixture
+from tests.test_pipeline_engine import FakeStages, run, statuses
+
+FIXTURE = Path(__file__).parent / "fixtures" / "migration_run_sample.json"
+T, LONE, CNT, OTHER = "table:legacy.t", "table:legacy.lone", "function:legacy.cnt_t", "function:legacy.cnt_lone"
+TABLES = "CREATE TABLE t (id NUMBER(4), code VARCHAR2(9));\nCREATE TABLE lone (id NUMBER(4) PRIMARY KEY);\n"
+PASSED, REVIEW, HUMAN = "passed", "passed_needs_review", "needs_human"
+
+
+def count(name: str, table: str) -> str:
+    return (f"CREATE OR REPLACE FUNCTION {name} RETURN NUMBER AS v NUMBER; BEGIN\n"
+            f"  SELECT COUNT(*) INTO v FROM {table}; RETURN v; END;\n/\n")
+
+
+CODE = count("cnt_t", "t") + count("cnt_lone", "lone")
+ADD_KEY = "ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY (id);\n"
+
+
+def result_of(ddl: str, code: str = CODE, **kwargs):
+    result = run({"1.sql": ddl, "2.sql": code}, stages=FakeStages(**kwargs))
+    assert result.status is RunStatus.COMPLETED
+    return result
+
+
+def reason(result, object_id: str) -> str:
+    return next(o.reason for o in result.objects if o.object_id == object_id)
+
+
+# ================================================================== the table itself
+
+@pytest.mark.parametrize("statement, what", [
+    (ADD_KEY, "ALTER TABLE"),
+    ("ALTER TABLE t ADD CONSTRAINT t_ck CHECK (id > 0);\n", "ALTER TABLE"),
+    ("ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (id) REFERENCES lone (id);\n", "ALTER TABLE"),
+    ("ALTER TABLE t ADD UNIQUE (code);\n", "ALTER TABLE"),
+    ("ALTER TABLE t MODIFY code NOT NULL;\n", "ALTER TABLE"),
+    ("ALTER TABLE t DROP COLUMN code;\n", "ALTER TABLE"),
+    ("alter table legacy.t add constraint t_pk primary key (id);\n", "ALTER TABLE"),
+    ('ALTER TABLE "T" ADD CONSTRAINT t_pk PRIMARY KEY (id);\n', "ALTER TABLE"),
+    ("CREATE UNIQUE INDEX t_ux ON t (code);\n", "CREATE UNIQUE INDEX"),
+    ("CREATE UNIQUE INDEX t_ux ON legacy.t (UPPER(code));\n", "CREATE UNIQUE INDEX"),
+    ("CREATE INDEX t_ix ON t (code);\n", "CREATE INDEX"),
+    ("DROP TABLE t;\n", "DROP TABLE"),
+    ("RENAME t TO t2;\n", "RENAME"),
+])
+def test_a_table_that_an_unread_statement_changes_needs_a_sign_off(statement, what):
+    result = result_of(TABLES + statement)
+    assert statuses(result) == {T: REVIEW, CNT: REVIEW, LONE: PASSED, OTHER: PASSED}
+    said = reason(result, T)
+    assert said.startswith("Needs sign-off: ") and f"{what} (1.sql line 3)" in said
+    assert "not verified to match the Oracle definition" in said
+    assert "as the Oracle DDL defines it" not in said
+
+
+def test_a_table_read_only_in_part_needs_a_sign_off():
+    """The parser ends a table at a line that ends in a semicolon, also inside a string: the key is lost."""
+    ddl = (TABLES.replace("code VARCHAR2(9)", "code VARCHAR2(9) DEFAULT 'a;\nb', PRIMARY KEY (id)"))
+    [found] = parse_sources_detailed({"1.sql": ddl}).unread
+    assert found.partly
+    result = result_of(ddl)
+    assert statuses(result) == {T: REVIEW, CNT: REVIEW, LONE: PASSED, OTHER: PASSED}
+    assert "read only in part" in reason(result, T) and "CREATE TABLE (1.sql line 1)" in reason(result, T)
+
+
+def test_a_table_read_in_full_that_matches_still_passes():
+    result = result_of(TABLES)
+    assert set(statuses(result).values()) == {PASSED}
+
+
+@pytest.mark.parametrize("statement", [
+    "INSERT INTO t VALUES (1, 'a');\n", "GRANT SELECT ON t TO app;\n", "COMMENT ON TABLE t IS 'x';\n", "COMMIT;\n",
+    "CREATE TYPE ty AS OBJECT (a NUMBER);\n/\n", "CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;\n",
+    "CREATE GLOBAL TEMPORARY TABLE tmp (id NUMBER);\n", "ALTER TABLE elsewhere ADD x NUMBER;\n",
+    "TRUNCATE TABLE t;\n", "ALTER INDEX t_ix REBUILD;\n", "SET DEFINE OFF\n", "PROMPT made\n",
+])
+def test_a_statement_that_changes_no_uploaded_definition_downgrades_nothing(statement):
+    assert set(statuses(result_of(TABLES + statement)).values()) == {PASSED}
+
+
+def test_dropping_an_object_before_it_is_created_is_only_the_usual_clean_up():
+    assert set(statuses(result_of("DROP TABLE t;\n" + TABLES)).values()) == {PASSED}
+
+
+# ================================================================== a known problem stays a problem
+
+def test_a_known_mismatch_still_needs_a_person():
+    ddl = "CREATE TABLE t (id NUMBER(4), body XMLTYPE);\nCREATE TABLE lone (id NUMBER(4) PRIMARY KEY);\n" + ADD_KEY
+    result = result_of(ddl)
+    assert statuses(result)[T] == HUMAN and statuses(result)[CNT] != PASSED
+    assert statuses(result)[OTHER] == PASSED
+
+
+def test_a_failing_routine_on_such_a_table_still_needs_a_person():
+    result = result_of(TABLES + ADD_KEY, fail={CNT})
+    assert statuses(result) == {T: REVIEW, CNT: HUMAN, LONE: PASSED, OTHER: PASSED}
+
+
+# ================================================================== what depends on it
+
+def test_everything_that_depends_on_the_table_needs_the_sign_off_and_names_it():
+    ddl = (TABLES + "CREATE TABLE kid (id NUMBER(4) PRIMARY KEY, t_id NUMBER(4) REFERENCES t (id));\n" + ADD_KEY)
+    code = (CODE + "CREATE VIEW v_t AS SELECT id FROM t;\n/\n" + count("cnt_view", "v_t")
+            + "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN :NEW.code := 'a'; END;\n/\n")
+    result = result_of(ddl, code)
+    assert statuses(result) == {
+        T: REVIEW, "table:legacy.kid": REVIEW, CNT: REVIEW, "view:legacy.v_t": REVIEW, "function:legacy.cnt_view": REVIEW,
+        "trigger:legacy.trg": REVIEW, LONE: PASSED, OTHER: PASSED}
+    for user in ("table:legacy.kid", CNT, "view:legacy.v_t", "function:legacy.cnt_view", "trigger:legacy.trg"):
+        assert f"{T}, changed by ALTER TABLE (1.sql line 4)" in reason(result, user)
+
+
+@pytest.mark.parametrize("statement, object_id", [
+    ("DROP TRIGGER trg;\n", "trigger:legacy.trg"), ("ALTER TRIGGER trg DISABLE;\n", "trigger:legacy.trg"),
+    ("DROP FUNCTION cnt_t;\n", CNT), ("DROP VIEW v_t;\n", "view:legacy.v_t"),
+])
+def test_other_kinds_of_objects_are_covered_too(statement, object_id):
+    code = (CODE + "CREATE VIEW v_t AS SELECT id FROM t;\n/\n"
+            "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN :NEW.code := 'a'; END;\n/\n")
+    result = result_of(TABLES, code + statement)
+    assert statuses(result)[object_id] == REVIEW and statuses(result)[OTHER] == PASSED
+
+
+def test_compiling_an_object_changes_nothing():
+    assert set(statuses(result_of(TABLES, CODE + "ALTER FUNCTION cnt_t COMPILE;\n")).values()) == {PASSED}
+
+
+def test_a_dropped_package_changes_its_routines():
+    package = ("CREATE PACKAGE p AS\n  FUNCTION f RETURN NUMBER;\nEND p;\n/\nCREATE PACKAGE BODY p AS\n"
+               "  FUNCTION f RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n  END f;\nEND p;\n/\n")
+    result = result_of(TABLES, CODE + package + "DROP PACKAGE p;\n")
+    assert statuses(result)["function:legacy.p.f"] == REVIEW and statuses(result)[CNT] == PASSED
+
+
+# ================================================================== scope: everything, or a refusal
+
+@pytest.mark.parametrize("statement", [
+    "BEGIN EXECUTE IMMEDIATE 'ALTER TABLE t ADD x NUMBER'; END;\n/\n", "EXEC fix_all\n", "@more.sql\n",
+    "ALTER SESSION SET CURRENT_SCHEMA = hr;\n", "FROBNICATE TABLE t;\n",
+])
+def test_a_statement_that_can_change_anything_asks_for_a_sign_off_of_everything(statement):
+    result = result_of(TABLES + statement)
+    assert set(statuses(result).values()) == {REVIEW}
+    assert "(1.sql line 3" in reason(result, LONE)
+
+
+@pytest.mark.parametrize("statement", [
+    "ALTER TABLE a.b.t ADD x NUMBER;\n", "ALTER TABLE ;\n", "CREATE UNIQUE INDEX t_ux (code);\n",
+])
+def test_a_change_whose_target_cannot_be_read_never_passes(statement):
+    with pytest.raises(MigrationInputError, match="1.sql line 3: .*cannot read which one.*Nothing was migrated"):
+        result_of(TABLES + statement)
+
+
+def test_a_name_that_may_be_a_synonym_can_mean_any_object():
+    result = result_of(TABLES + "CREATE SYNONYM s FOR t;\nALTER TABLE s ADD x NUMBER;\n")
+    assert PASSED not in statuses(result).values()
+
+
+# ================================================================== the counts, the reports and the exit code
+
+def migrate_script():
+    path = Path(__file__).resolve().parents[2] / "scripts" / "migrate.py"
+    spec = importlib.util.spec_from_file_location("migrate_script_sign_off", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+def test_the_counts_the_json_and_the_exit_code_keep_the_sign_off_apart():
+    result = result_of(TABLES + ADD_KEY)
+    counts = result.metrics.objects
+    assert (counts.total, counts.passed, counts.passed_needs_review) == (4, 2, 2)
+    assert result.contract_version == CONTRACT_VERSION == "0.9"
+    stored = result.model_dump(mode="json")
+    assert MigrationRun.model_validate(stored) == result
+    assert {o["object_id"]: o["status"] for o in stored["objects"]}[T] == REVIEW
+    code, said = migrate_script().exit_status(result)
+    assert code == 3 and "2 object(s) await" in said
+    assert migrate_script().exit_status(result_of(TABLES))[0] == 0
+
+
+def test_the_html_report_never_says_that_nothing_is_left():
+    page = render_run_report(result_of(TABLES + ADD_KEY))
+    assert "ALTER TABLE (1.sql line 3)" in page and "passed, needs sign-off" in page
+    assert "2 of 4 objects passed what could be checked but still need a person&#x27;s sign-off" in page \
+        or "2 of 4 objects passed what could be checked but still need a person's sign-off" in page
+    assert "nothing needs a person" not in page and "Contract 0.9." in page
+    clean = render_run_report(result_of(TABLES))
+    assert "nothing needs a person" in clean and "what could be checked" not in clean
+
+
+def test_an_object_without_a_test_still_says_what_was_not_read():
+    result = run({"1.sql": TABLES + ADD_KEY, "2.sql": CODE}, stages=FakeStages(), tests_for=lambda *a: [])
+    assert "it depends on what PixelVyne did not read completely" in reason(result, CNT)
+    assert render_run_report(result).count("changed by ALTER TABLE (1.sql line 3)") >= 2      # evidence and overview
+
+
+# ================================================================== contract 0.9 and the runs of 0.8
+
+def stored_08() -> dict:
+    return json.loads(FIXTURE.read_text(encoding="utf-8")) | {"contract_version": "0.8"}
+
+
+def test_a_run_of_0_8_loads_and_renders_unchanged():
+    stored = stored_08()
+    before = json.dumps(stored, sort_keys=True)
+    loaded = MigrationRun.model_validate(stored)
+    assert json.dumps(loaded.model_dump(mode="json"), sort_keys=True) == before        # its version too
+    page = migration_runs.report_html(stored)
+    assert "Contract 0.8." in page and "Contract 0.9." not in page
+    assert json.dumps(stored, sort_keys=True) == before
+
+
+def move(stored: dict, outcome: dict, status: str) -> None:
+    """Another status for this outcome, with metrics that agree."""
+    for counts in (stored["metrics"]["objects"], stored["metrics"]["by_type"][outcome["type"]]):
+        counts[outcome["status"]] -= 1
+        counts[status] += 1
+    outcome["status"] = status
+
+
+def with_table_status(stored: dict, status: str) -> dict:
+    table = next(o for o in stored["objects"] if o["type"] == "table" and o["status"] == PASSED)
+    move(stored, table, status)
+    return stored
+
+
+def test_a_run_of_0_8_is_still_held_to_the_rules_of_0_8():
+    stored = with_table_status(stored_08(), REVIEW)
+    with pytest.raises(ValidationError, match="the schema result makes it"):
+        MigrationRun.model_validate(stored)
+    assert MigrationRun.model_validate(stored | {"contract_version": "0.9"})
+
+
+def test_a_table_that_is_not_ready_can_never_be_said_to_pass():
+    stored = result_of("CREATE TABLE t (id NUMBER(4), body XMLTYPE);\nCREATE TABLE lone (id NUMBER(4));\n").model_dump(mode="json")
+    table = next(o for o in stored["objects"] if o["object_id"] == T)
+    assert table["status"] == HUMAN
+    move(stored, table, REVIEW)
+    stored["metrics"]["needs_human"] = []
+    with pytest.raises(ValidationError, match="the schema result makes it"):
+        MigrationRun.model_validate(stored)
+
+
+@pytest.mark.parametrize("version", ["0.7", "0.10", "1.0", None])
+def test_a_run_of_any_other_version_is_refused_with_a_message(version):
+    with pytest.raises(migration_runs.UnreadableRun, match="cannot turn into a report.*JSON download still works"):
+        migration_runs.report_html(stored_08() | {"contract_version": version})
+    if version:
+        with pytest.raises(ValidationError, match="must be migrated"):
+            MigrationRun.model_validate(stored_08() | {"contract_version": version})
+
+
+def test_status_values_are_the_contracts():
+    assert (PASSED, REVIEW, HUMAN) == tuple(s.value for s in (ObjectStatus.PASSED, ObjectStatus.PASSED_NEEDS_REVIEW,
+                                                               ObjectStatus.NEEDS_HUMAN))
+
+
+# ================================================================== on PostgreSQL, with the real check of the target
+
+EMPLOYEES, TRIGGER = "table:legacy.employees", human_fix.TRIGGER
+UNREAD = {"99_keys.sql": "ALTER TABLE employees ADD CONSTRAINT emp_ck CHECK (base_salary > 0);\n"}
+
+
+def on_postgres(env, stages):
+    files = [SourceFile.of(name, text) for name, text in (human_fix.SAMPLE | UNREAD).items()]
+    return files, PipelineEngine(stages, oracle_answers="recorded").run_migration(
+        files, MigrationOptions(max_repair_attempts=1), env, schema=PreparedTargetSchema(), run_id="signoff")
+
+
+def test_the_sample_with_an_unread_constraint_on_postgres(target):
+    _, result = on_postgres(target, recorded_stages)
+    ends = statuses(result)
+    assert ends[EMPLOYEES] == REVIEW and ends["table:legacy.departments"] == PASSED
+    assert ends["function:legacy.get_emp_grade"] == REVIEW and ends["sequence:legacy.payroll_run_seq"] == PASSED
+    assert "ALTER TABLE (99_keys.sql line 1)" in reason(result, EMPLOYEES)
+    assert migrate_script().exit_status(result)[0] in (1, 3)
+
+
+def test_a_target_that_differs_still_stops_the_run(target):
+    import psycopg
+    with psycopg.connect(human_fix.ADMIN_URL.rsplit("/", 1)[0] + "/" + target.database_name, autocommit=True) as admin:
+        admin.execute("ALTER TABLE employees DROP COLUMN base_salary CASCADE")
+    _, result = on_postgres(target, recorded_stages)
+    assert result.status is RunStatus.NOT_RUN and statuses(result)[EMPLOYEES] not in (PASSED, REVIEW)
+
+
+def test_a_fix_verified_against_such_a_table_is_not_plainly_verified(target):
+    files, broken = on_postgres(target, human_fix.broken_stages)
+    (ticket,) = [t for t in broken.tickets if t.object_id == TRIGGER]
+    result = verify_fix(broken, ticket.ticket_id, human_fix.GOOD, sources=files, env=target, engine=human_fix._engine())
+    assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE
+    assert f"{EMPLOYEES}, changed by ALTER TABLE (99_keys.sql line 1)" in result.reason
+    assert result.retested and PASSED not in {r.after for r in result.retested if r.how == "converted and tested"}

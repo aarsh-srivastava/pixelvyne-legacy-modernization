@@ -441,6 +441,7 @@ _TWO_WORDS = re.compile(r"(?:ALTER|DROP|TRUNCATE|COMMENT\s+ON|SET)\s+(?:PUBLIC\s
                         r"|(?:PACKAGE|TYPE)\s+(?=BODY\b))?[\w$#]+", re.IGNORECASE)
 _TARGETS = [re.compile(p, re.IGNORECASE) for p in (
     rf"(?:ALTER|DROP|TRUNCATE)\s+(?:TABLE|VIEW|SEQUENCE|TRIGGER|FUNCTION|PROCEDURE|PACKAGE(?:\s+BODY)?)\s+(?:IF\s+EXISTS\s+)?({_PATH})",
+    rf"RENAME\s+({_PATH})\s+TO\s",
     rf"COMMENT\s+ON\s+[\w$#]+\s+({_PATH})",
     rf"(?:INSERT\s+INTO|MERGE\s+INTO|DELETE\s+FROM|DELETE(?!\s+FROM\b)|UPDATE|LOCK\s+TABLE)\s*({_PATH})",
     rf"CREATE\s+(?:OR\s+REPLACE\s+)?(?:PUBLIC\s+)?SYNONYM\s+{_PATH}\s+FOR\s+({_PATH})",

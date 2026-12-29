@@ -83,3 +83,8 @@ export function deployedWithoutTest(o: Pick<ObjectOutcome, 'repair'>): boolean {
 export function shownUntested(o: Pick<ObjectOutcome, 'repair' | 'status'>): boolean {
   return deployedWithoutTest(o) && (o.status === 'passed' || o.status === 'passed_needs_review')
 }
+
+/** Why an object shown as untested is not a pass; what PixelVyne did not read is said first (as the HTML report). */
+export function untestedReason(o: Pick<ObjectOutcome, 'reason'>): string {
+  return o.reason?.startsWith('Needs sign-off: ') ? `${o.reason} ${NOT_TESTED_REASON}` : NOT_TESTED_REASON
+}

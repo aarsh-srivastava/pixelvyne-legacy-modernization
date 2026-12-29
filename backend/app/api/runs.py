@@ -126,6 +126,9 @@ def download_report(run_id: uuid.UUID, format: Literal["html", "json"] = "html",
     if format == "json":
         return Response(json.dumps(result, indent=2), media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{name}.json"'})
-    html = runs.report_html(result)
+    try:
+        html = runs.report_html(result)
+    except runs.UnreadableRun as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     return Response(html, media_type="text/html",
                     headers={"Content-Disposition": f'attachment; filename="{name}.html"'})

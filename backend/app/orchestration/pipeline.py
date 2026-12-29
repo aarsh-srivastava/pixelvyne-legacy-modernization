@@ -30,8 +30,8 @@ import hashlib
 import logging
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from app.safe_errors import describe
@@ -43,6 +43,8 @@ from app.contracts import (
     ObjectType,
     ProgressSink,
     ReadinessReport,
+    RepairOutcome,
+    RepairRun,
     RunStatus,
     SchemaMigrationResult,
     SchemaMigrator,
@@ -167,6 +169,7 @@ class Analysis:
     references: dict
     readiness: ReadinessReport
     routes: dict = None          # object_id -> Route, from the dialect's detect
+    changed: dict = field(default_factory=dict)   # Detection.changed
 
     @property
     def objects(self) -> list:
@@ -182,7 +185,44 @@ def analyse(sources: list[SourceFile], dialect: SourceDialect = ORACLE) -> Analy
     parsed = dialect.parse({s.name: s.text for s in sources})
     graph = analyze_dependencies(parsed.objects)
     found = dialect.detect(parsed, graph)
-    return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes)
+    return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes, dict(found.changed))
+
+
+def sign_offs(analysis: Analysis, reach=None) -> dict[str, str]:
+    """{object_id: why it may not end plain passed}: what an unread statement can change, and what depends on it
+    in any way that would block it (failure_paths), had the statement's object failed."""
+    from app.migration.unverified import dependant_reason, own_reason
+
+    changed = analysis.changed
+    if not changed:
+        return {}
+    kinds = {o.object_id: o.type.value for o in analysis.objects}
+    found = {i: own_reason(said, kinds[i]) for i, said in changed.items()}
+    rest = kinds.keys() - changed.keys()
+    if rest:
+        reach = reach or with_unseen_uses(analysis.objects, analysis.graph, analysis.parsed.joined_words)
+        roots: dict[str, set[str]] = defaultdict(set)
+        for root in changed:
+            for user in rest & failure_paths(reach, root).keys():
+                roots[user].add(root)
+        found |= {i: dependant_reason(r, changed) for i, r in roots.items()}
+    return found
+
+
+def with_sign_off(run: RepairRun, why: str | None) -> RepairRun:
+    """The repair run, ending passed_needs_review where it would have passed."""
+    if why is None or run.outcome is RepairOutcome.NEEDS_HUMAN:
+        return run
+    return run.model_copy(update={"outcome": RepairOutcome.PASSED_NEEDS_REVIEW, "reason": f"{why}. {run.reason}"})
+
+
+def _schema_sign_offs(result: SchemaMigrationResult, why: Mapping[str, str], own) -> SchemaMigrationResult:
+    """The schema result, saying of each ready table or sequence that needs a sign-off why it does. Its own reason
+    says that it is as the Oracle DDL defines it, which nobody knows of one that an unread statement changed."""
+    return result.model_copy(update={"objects": [
+        o if not o.ready or o.object_id not in why else o.model_copy(update={
+            "reason": why[o.object_id] if o.object_id in own else f"{why[o.object_id]}. {o.reason}"})
+        for o in result.objects]})
 
 
 def failure_paths(graph, root: str) -> dict[str, list[str]]:
@@ -326,7 +366,11 @@ class PipelineEngine:
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}
         failed: dict[str, tuple[ObjectStatus, dict]] = {}   # G5 roots: status, and the paths to what they block
         # A table set aside also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades.
-        reach = with_unseen_uses(objects, graph, analysis.parsed.joined_words) if set_aside else graph
+        reach = with_unseen_uses(objects, graph, analysis.parsed.joined_words) \
+            if set_aside or analysis.changed else graph
+        # An unread statement can have changed an object: neither it nor what uses it may end plain passed (30 Dec)
+        needs_sign_off = sign_offs(analysis, reach)
+        schema_result = _schema_sign_offs(schema_result, needs_sign_off, analysis.changed)
         for object_id in sorted(set_aside):
             failed[object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(reach, object_id))
         stand_in = False
@@ -367,6 +411,7 @@ class PipelineEngine:
                         failed[obj.object_id] = (status, failure_paths(graph, obj.object_id))
                 tell(Stage.OBJECTS, None, len(plan), len(plan))
 
+        repairs = {i: with_sign_off(r, needs_sign_off.get(i)) for i, r in repairs.items()}
         # 7, 8: tickets and the run
         run = build_migration_run(
             run_id=run_id, started_at=started, finished_at=datetime.now(timezone.utc), engine=self.label,
@@ -374,6 +419,7 @@ class PipelineEngine:
             objects=objects, routes=analysis.routes, schema_result=schema_result, repairs=repairs, calls=calls,
             not_converted=not_converted, blocked_by=blocked_by, errors=errors, problems=problems,
             status=RunStatus.NOT_RUN if problems else RunStatus.COMPLETED, readiness=readiness,
+            needs_sign_off=needs_sign_off.keys(),
             make_tickets=lambda outcomes: build_tickets(
                 run_id=run_id, outcomes=outcomes, objects=objects, readiness=readiness, graph=graph,
                 references=references, tests_for=lambda object_id: tests.get(object_id, []),

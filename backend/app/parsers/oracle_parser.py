@@ -1397,6 +1397,8 @@ def _unread_statements(filename: str, statements: list[SourceStatement],
                            "would be lost. Start each statement on a new line, with no comment in its first words")
             continue
         what, names, text = described(statement)
+        if match:                                                    # an object read only in part: its own name
+            names = tuple(n for n in (match.group("schema"), match.group("name")) if n)
         key = (what, names) if _COUNTED.match(what) and not (statement.dash or statement.skipped) else number
         if key in found:
             found[key] = replace(found[key], lines=(*found[key].lines, statement.line))

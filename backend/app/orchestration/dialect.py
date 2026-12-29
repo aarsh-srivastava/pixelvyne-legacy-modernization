@@ -71,6 +71,8 @@ class Detection:
     routes: dict[str, Route]
     references: Mapping[str, Any]          # object_id -> parsers.references.ObjectReferences
     readiness: ReadinessReport
+    #: object_id -> the statements nobody read that can change it: neither it nor what uses it may end passed.
+    changed: Mapping[str, str] = field(default_factory=dict)
 
 
 @runtime_checkable

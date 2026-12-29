@@ -18,8 +18,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 
-from app.contracts import CONTRACT_VERSION
-from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report
+from app.reporting.migration_report import _CSS, render_report, untested_reason
 
 _SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
 _STATUS_PILL = {"passed": "ok", "passed_needs_review": "warn", "needs_human": "warn", "not_converted": "", "error": "bad"}
@@ -65,10 +64,12 @@ def _open_gates(readiness) -> str:
             f"before their result is relied on: {named}.")
 
 
-def tickets_html(tickets) -> str:
+def tickets_html(tickets, sign_offs: int = 0) -> str:
     """One card per repair ticket (G6): where, why, how to reproduce, what it affects."""
     if not tickets:
-        return "<section><h2>Repair tickets</h2><p class='muted'>No tickets: nothing needs a person.</p></section>"
+        said = (f"No tickets, but {sign_offs} object(s) still need a person's sign-off (see every object above)."
+                if sign_offs else "No tickets: nothing needs a person.")
+        return f"<section><h2>Repair tickets</h2><p class='muted'>{said}</p></section>"
     cards = []
     for t in tickets:
         loc = t.location
@@ -124,8 +125,11 @@ def outcomes_html(run) -> str:
         f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
         f"<td><span class='pill {'warn' if _untested(o) else _STATUS_PILL.get(o.status.value, '')}'>"
         f"{escape(_status_word(o))}</span></td>"
-        f"<td>{escape(NOT_TESTED_REASON if _untested(o) else (o.reason or ''))}</td></tr>" for o in run.objects)
-    return (f"<section><h2>Every object</h2><div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
+        f"<td>{escape(untested_reason(o.reason) if _untested(o) else (o.reason or ''))}</td></tr>" for o in run.objects)
+    waiting = run.metrics.objects.passed_needs_review
+    note = (f"<p>{waiting} of {len(run.objects)} objects passed what could be checked but still need a person's sign-off: for "
+            "these, equivalence with Oracle is not established.</p>" if waiting else "")
+    return (f"<section><h2>Every object</h2>{note}<div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
             f"<th>Why</th></tr>{rows}</table></div></section>")
 
 
@@ -133,10 +137,11 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
     """The downloadable report for a whole MigrationRun: the evidence per converted object (as
     render_report), then every object's outcome, the readiness report and the repair tickets.
     A run in which nothing was converted still gets a report (its readiness and tickets)."""
-    extra = outcomes_html(run) + readiness_html(run.readiness) + tickets_html(run.tickets)
+    extra = outcomes_html(run) + readiness_html(run.readiness) + tickets_html(run.tickets, run.metrics.objects.passed_needs_review)
     repairs = [o.repair for o in run.objects if o.repair]
     if repairs:
-        page = render_report(repairs, descriptions=descriptions, generated_at=generated_at)
+        page = render_report(repairs, descriptions=descriptions, generated_at=generated_at,
+                             contract_version=run.contract_version)
         return _insert_before_footer(_insert_after_header(page, coverage_html(run)), extra)
     when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
     problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
@@ -147,7 +152,7 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
         f'<header><span class="eyebrow">generated {escape(when)}</span><h1>PixelVyne migration report</h1>'
         f"<p class='muted'>No object was converted in this run.</p></header>"
         f"{'<div class=banner><b>The run did not start:</b><ul>' + problems + '</ul></div>' if problems else ''}"
-        f"{extra}<footer>Contract {escape(CONTRACT_VERSION)}.</footer></main></body></html>")
+        f"{extra}<footer>Contract {escape(run.contract_version)}.</footer></main></body></html>")
 
 
 def _insert_after_header(page: str, section: str) -> str:

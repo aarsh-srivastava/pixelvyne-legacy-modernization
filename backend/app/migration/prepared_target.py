@@ -276,7 +276,7 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
     for source in sources:
         try:
             statements = sqlglot.parse(source, read="oracle")
-        except sqlglot.errors.ParseError:
+        except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
             continue
         for stmt in statements:
             if not (isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE"
