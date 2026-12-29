@@ -568,7 +568,7 @@ def detect_features(
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)
-    _caught_errors(masked, report, effects, package)
+    _caught_errors(masked, report, effects, package, source)
     if references is not None:
         references = list(references)
         for detail in schema_map_findings(references):
@@ -605,9 +605,10 @@ def detect_features(
     return report
 
 
-def _caught_errors(masked: str, report: FeatureReport, effects: RoutineEffects | None, package: str | None) -> None:
+def _caught_errors(masked: str, report: FeatureReport, effects: RoutineEffects | None, package: str | None,
+                   source: str) -> None:
     """OC-34: Oracle keeps what a block changed before the error its handler catches; PL/pgSQL undoes it."""
-    found = caught_changes(masked, effects, package)
+    found = caught_changes(masked, effects, package, source)
     if found is None:
         report.add(CAUGHT_ERROR_UNDO, Handling.REVIEW,
                    "it has an exception handler, and PixelVyne could not read the code well enough to tell whether "

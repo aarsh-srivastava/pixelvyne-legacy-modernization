@@ -59,11 +59,14 @@ class _Token:
     at: int
 
 
-def _tokens(masked: str) -> list[_Token]:
+def _tokens(masked: str, source: str) -> list[_Token]:
+    """The tokens of ``masked``; a string that is not plain ASCII in ``source`` counts four bytes a letter."""
     found, at = [], 0
     while match := _TOKEN.match(masked, at):
         kind = match.lastgroup
         text = match.group(kind)
+        if kind == "string" and not source[match.start(kind):match.end(kind)].isascii():
+            text = "'" + "x" * 4 * len(text) + "'"
         found.append(_Token(kind, text.strip('"').lower() if kind == "word" else text, match.start(kind)))
         at = match.end()
     return found
@@ -131,12 +134,38 @@ class _Unreadable(ValueError):
     pass
 
 
-@dataclass
+#: Where a statement can go instead of the next one: ("exit" or "continue", loop label or ""), and where the
+#: first change on the way there is (None: nothing was changed).
+_Jumps = Mapping[tuple[str, str], int | None]
+
+
+@dataclass(frozen=True)
 class _Run:
-    """The effect of a statement list, and whether control can reach its end."""
+    """The effect of a statement list, whether control can reach its end, and the loops it can jump out of
+    or to the next turn of. When it cannot reach its end, ``effect.changes`` is None."""
 
     effect: Effect = NOTHING
     completes: bool = True
+    jumps: _Jumps = field(default_factory=dict)
+
+    def then(self, other: _Run) -> _Run:
+        if not self.completes:                       # code after RETURN, RAISE or EXIT never runs
+            return self
+        effect = self.effect.then(other.effect)
+        jumps = _merged(self.jumps, {k: _first(self.effect.changes, at) for k, at in other.jumps.items()})
+        return _Run(effect if other.completes else effect.ended(), other.completes, jumps)
+
+    def either(self, other: _Run) -> _Run:
+        return _Run(self.effect.either(other.effect), self.completes or other.completes,
+                    _merged(self.jumps, other.jumps))
+
+
+def _merged(a: _Jumps, b: _Jumps) -> _Jumps:
+    return {k: _first(a.get(k), b.get(k)) for k in {**a, **b}}
+
+
+#: No path at all: the start for ``either``.
+_NO_PATH = _Run(completes=False)
 
 
 @dataclass
@@ -164,8 +193,8 @@ _NUMBER_TYPES = frozenset({"number", "numeric", "decimal", "integer", "int", "sm
 class _Reader:
     """Reads one routine or trigger, or raises _Unreadable."""
 
-    def __init__(self, masked: str, routines: RoutineEffects, package: str | None):
-        self.tokens = _tokens(masked)
+    def __init__(self, masked: str, routines: RoutineEffects, package: str | None, source: str | None = None):
+        self.tokens = _tokens(masked, source or masked)
         self.pos = 0
         self.routines, self.package = routines, package
         self.caught: list[CaughtChange] = []
@@ -228,7 +257,16 @@ class _Reader:
             if self.header(scope):
                 raise _Unreadable("a declaration without a body")
             before = self.declarations(scope)
-        return before.then(self.block(scope).effect).finished()
+        return self.body(before, scope)
+
+    def body(self, before: Effect, scope: _Scope) -> Effect:
+        """The block of a routine, after its declarations."""
+        run = _Run(before).then(self.block(scope))
+        if scope.returns:                                    # a function that ends without RETURN fails
+            run = run.then(_Run(_raising(self.tokens[self.pos - 1].at, GENERAL)))
+        if run.jumps:
+            raise _Unreadable("EXIT or CONTINUE without its loop")
+        return run.effect.finished()
 
     def header(self, scope: _Scope) -> bool:
         """FUNCTION / PROCEDURE name (parameters) RETURN type ... IS. True for a forward declaration."""
@@ -272,11 +310,12 @@ class _Reader:
             at = self.at()
             if self.word() in ("function", "procedure"):
                 name, inner = self.word(1), scope.inner()
+                inner.returns = []
                 if self.header(inner):
                     scope.routines.setdefault(name, _anything(at))      # until its body is read
                     continue
                 scope.routines[name] = _anything(at)                    # a call to itself
-                scope.routines[name] = self.declarations(inner).then(self.block(inner).effect).finished()
+                scope.routines[name] = self.body(self.declarations(inner), inner)
                 continue
             item = self.until(";")
             self.pos += 1
@@ -295,8 +334,9 @@ class _Reader:
             else:
                 cut = next((i for i, t in enumerate(item) if t.text in (":=", "default")), len(item))
                 scope.names[first] = item[1:cut]
-                if cut < len(item):
-                    effect = effect.then(self.expression(item[cut + 1:], scope, at))
+                scope.params.discard(first)
+                if cut < len(item) and not _safe_assignment(item[1:cut], item[cut + 1:], scope, parameter=False):
+                    effect = effect.then(self.expression(item[cut + 1:], scope, at)).then(_raising(at, GENERAL))
         return effect
 
     # --- blocks and statements
@@ -317,7 +357,7 @@ class _Reader:
         self.pos += 1
         self.sections += 1
         raises, late = dict(body.effect.raises), dict(body.effect.late)
-        total, completes = NOTHING, body.completes
+        total = _NO_PATH
         while self.word() == "when":
             handler = self.at()
             self.pos += 1
@@ -332,12 +372,10 @@ class _Reader:
             if caught_late and not self.only_raises_again(start, run, scope):
                 change, failure = min(caught_late.values())
                 self.caught.append(CaughtChange(handler, change, failure))
-            effect = run.effect
             if caught_late:            # Oracle still has the earlier change when the handler runs
-                effect = Effect(min(caught_late.values())[0]).then(effect)
+                run = _Run(Effect(min(caught_late.values())[0])).then(run)
             if caught:
-                total = total.either(effect)
-                completes = completes or run.completes
+                total = total.either(run)
             for name in names:         # a later handler does not see these any more
                 if name == "others" and not qualified:
                     raises, late = {}, {}
@@ -345,7 +383,7 @@ class _Reader:
                     raises.pop(_KIND_OF.get(name, ""), None)
                     late.pop(_KIND_OF.get(name, ""), None)
         own = Effect(body.effect.changes, body.effect.left, raises, late)
-        return _Run(own.either(total), completes)
+        return _Run(own, body.completes, body.jumps).either(total)
 
     def only_raises_again(self, start: int, run: _Run, scope: _Scope) -> bool:
         """Whether a handler always ends in an error and neither reads nor changes data before it."""
@@ -364,18 +402,18 @@ class _Reader:
         run = _Run()
         while self.word() not in _SEQUENCE_END:
             self.at()
-            step = self.statement(scope)
-            if run.completes:                                # code after RETURN or RAISE never runs
-                effect = run.effect.then(step.effect)
-                run = _Run(effect if step.completes else effect.ended(), step.completes)
+            run = run.then(self.statement(scope))
         return run
 
     raised_again: Mapping[str, int] = {ANY: 0}
 
     def statement(self, scope: _Scope) -> _Run:
-        token, at = self.tokens[self.pos], self.at()
-        if token.kind == "label":
+        labels = set()
+        while self.at() is not None and self.tokens[self.pos].kind == "label":
+            labels.add(self.tokens[self.pos].text.strip("<> \t\r\n").strip('"').lower())
             self.pos += 1
+        at = self.at()
+        if self.word() in _SEQUENCE_END:
             return _Run()
         word = self.word()
         if word == "declare":
@@ -384,7 +422,7 @@ class _Reader:
             before, again = self.declarations(inner), self.raised_again
             run = self.block(inner)
             self.raised_again = again
-            return _Run(before.then(run.effect), run.completes)
+            return _Run(before).then(run)
         if word == "begin":
             again = self.raised_again
             run = self.block(scope.inner())
@@ -395,74 +433,97 @@ class _Reader:
         if word == "case":
             return self.case_statement(scope)
         if word in ("loop", "while", "for"):
-            return self.loop(scope)
+            return self.loop(scope, labels)
         code = self.until(";")
         self.pos += 1
         return self.simple(code, scope, at)
 
     def if_statement(self, scope: _Scope) -> _Run:
-        total, conditions, completes, otherwise = NOTHING, NOTHING, False, False
+        total, conditions, otherwise = _NO_PATH, _Run(), False
         while self.word() in ("if", "elsif", "else"):
             otherwise = self.word() == "else"
             at = self.at()
             self.pos += 1
             if not otherwise:
-                conditions = conditions.then(self.expression(self.until("then"), scope, at))
+                conditions = conditions.then(_Run(self.expression(self.until("then"), scope, at)))
                 self.pos += 1
-            run = self.sequence(scope)
-            total = total.either(conditions.then(run.effect))
-            completes = completes or run.completes
+            total = total.either(conditions.then(self.sequence(scope)))
         self.expect("end")
         self.expect("if")
         self.expect(";")
-        return _Run(total if otherwise else total.either(conditions), completes or not otherwise)
+        return total if otherwise else total.either(conditions)
 
     def case_statement(self, scope: _Scope) -> _Run:
         at = self.at()
         self.pos += 1
-        conditions = NOTHING if self.word() == "when" else self.expression(self.until("when"), scope, at)
-        total, completes, otherwise = NOTHING, False, False
+        selector = [] if self.word() == "when" else self.until("when")
+        total, conditions, otherwise = _NO_PATH, _Run(self.expression(selector, scope, at)), False
         while self.word() in ("when", "else"):
             otherwise = self.word() == "else"
             self.pos += 1
             if not otherwise:
-                conditions = conditions.then(self.expression(self.until("then"), scope, at))
+                condition = self.until("then")
+                if selector:                    # compared with the selector, which can need a conversion
+                    condition = [*selector, _Token("op", "=", at), *condition]
+                conditions = conditions.then(_Run(self.expression(condition, scope, at)))
                 self.pos += 1
-            run = self.sequence(scope)
-            total = total.either(conditions.then(run.effect))
-            completes = completes or run.completes
+            total = total.either(conditions.then(self.sequence(scope)))
         self.expect("end")
         self.expect("case")
         self.until(";")
         self.pos += 1
-        return _Run(total if otherwise else total.either(conditions.then(_raising(at, GENERAL))), completes)
+        if otherwise:
+            return total
+        return total.either(conditions.then(_Run(_raising(at, GENERAL)).then(_NO_PATH)))      # CASE_NOT_FOUND
 
-    def loop(self, scope: _Scope) -> _Run:
+    def loop(self, scope: _Scope, labels: set[str]) -> _Run:
         at, word = self.at(), self.word()
-        self.pos += 1
-        start = each = NOTHING
+        start = each = NOTHING                       # before the loop, and before each turn
         scope = scope.inner()
         if word != "loop":
+            self.pos += 1
             head = self.until("loop")
             if word == "while":
                 each = self.expression(head, scope, at)
             else:
                 if len(head) < 3 or head[1].text != "in":
                     raise _Unreadable("FOR without IN")
-                scope.names[head[0].text] = []
-                start = self.expression(head[2:], scope, at)
-                if not any(t.text == ".." for t in head):    # a cursor: rows are fetched as the loop runs
+                numbers = any(t.text == ".." for t in head)
+                bounds = [t for t in head[2:] if t.text not in ("reverse", "..", "-")]
+                if not numbers or not all(t.kind == "number" and t.text.isdigit() for t in bounds):
+                    start = self.expression(head[2:], scope, at).then(_raising(at, GENERAL))
+                name = head[0].text
+                scope.names[name] = [_Token("word", "pls_integer", at)] if numbers else []
+                scope.params.discard(name)
+                if not numbers:                      # a cursor: rows are fetched as the loop runs
                     each = _raising(at, GENERAL)
                     if self.opens_lock(head[2:], scope):
                         start = start.then(Effect(at))
         self.expect("loop")
-        body = self.sequence(scope)
+        turn = _Run(each).then(self.sequence(scope))
         self.expect("end")
         self.expect("loop")
         self.until(";")
         self.pos += 1
-        once = each.then(body.effect)
-        return _Run(start.then(once).then(once if body.completes else NOTHING).then(each).either(start))
+
+        def own(kind: str) -> _Jumps:
+            return {k: v for k, v in turn.jumps.items() if k[0] == kind and k[1] in ("", *labels)}
+        exits, again = own("exit"), own("continue")
+        outer = {k: v for k, v in turn.jumps.items() if k not in exits and k not in again}
+        changes = None                               # what a turn that is followed by another one left
+        for found in (turn.effect.changes, *again.values()):
+            changes = _first(changes, found)
+        effect = Effect(changes, turn.effect.left, turn.effect.raises, turn.effect.late)
+        one = _Run(effect, turn.completes or bool(again), outer)
+        turns = one.then(one).then(_Run(each))       # a second turn, and its condition, follow the first's changes
+        after = _NO_PATH
+        if word != "loop":                           # it ends when its condition or its rows say so
+            after = after.either(_Run(each)).either(turns)
+        for found in exits.values():
+            after = after.either(_Run(Effect(_first(changes, found))))
+        whole = turns.effect
+        return _Run(start).then(_Run(Effect(after.effect.changes, _first(whole.left, after.effect.left), whole.raises,
+                                            whole.late), after.completes, turns.jumps))
 
     def opens_lock(self, cursor: list[_Token], scope: _Scope) -> bool:
         if any(t.text == "select" for t in cursor):
@@ -477,16 +538,22 @@ class _Reader:
         if word in ("null", "pragma") and not rest:
             return _Run()
         if word in ("exit", "continue"):
-            condition = next((rest[i + 1:] for i, t in enumerate(rest) if t.text == "when"), [])
-            return _Run(self.expression(condition, scope, at))
+            when = next((i for i, t in enumerate(rest) if t.text == "when"), None)
+            target = rest[:when]
+            jump = _Run(completes=False, jumps={(word, target[0].text if target else ""): None})
+            if when is None:
+                return jump
+            return _Run(self.expression(rest[when + 1:], scope, at)).then(jump.either(_Run()))
         if word == "return":
             if not rest or _safe_assignment(scope.returns, rest, scope, parameter=True):
-                return _Run(completes=False)
-            return _Run(self.expression(rest, scope, at), completes=False)
+                return _NO_PATH
+            return _Run(self.expression(rest, scope, at).then(_raising(at, GENERAL))).then(_NO_PATH)
         if word == "raise":
-            return _Run(_raising(at, *self.raised(rest, scope)), completes=False)
+            return _Run(_raising(at, *self.raised(rest, scope))).then(_NO_PATH)
         if word == "raise_application_error":
-            return _Run(self.expression(rest, scope, at).then(_raising(at, APPLICATION)), completes=False)
+            return _Run(self.expression(rest, scope, at).then(_raising(at, APPLICATION))).then(_NO_PATH)
+        if word == "goto":
+            raise _Unreadable("GOTO")
         if word in _SQL_VERBS or (code[0].text == "(" and any(t.text == "select" for t in code[:4])):
             return _Run(self.sql(code, scope, at))
         if word == "forall":           # Oracle keeps the rows done before the one that fails
@@ -503,7 +570,7 @@ class _Reader:
                                {**self.expression(rest, scope, at).raises, GENERAL: at}))
         if word in ("fetch", "close"):
             return _Run(_raising(at, GENERAL))
-        if word in ("commit", "rollback", "savepoint", "set", "goto", "pipe"):     # review on their own
+        if word in ("commit", "rollback", "savepoint", "set", "pipe"):     # review on their own
             return _Run(_raising(at, GENERAL))
         assign = next((i for i, t in enumerate(code) if t.text == ":="), None)
         if assign is not None:
@@ -521,7 +588,8 @@ class _Reader:
             return (ANY,)
         written = name[0].text
         if written in scope.exceptions:
-            return ("user:" + written,)
+            # with EXCEPTION_INIT it has the number of another error, whose handler catches it too
+            return (ANY,) if scope.exceptions[written] else ("user:" + written,)
         return (_KIND_OF.get(written) or (GENERAL if written in _PREDEFINED else ANY),)
 
     def call(self, code: list[_Token], scope: _Scope, at: int) -> Effect:
@@ -532,13 +600,16 @@ class _Reader:
         if found is None:
             if len(chain) == 2 and chain[0] in scope.names and chain[1] in ("extend", "delete", "trim"):
                 return _raising(at, GENERAL)                                       # a collection method
+            if chain == ["dbms_output", "put_line"] and _plain_value(arguments[1:-1], scope):
+                return NOTHING
             if any(part.startswith(("dbms_", "utl_")) for part in chain[:-1]):
                 return self.expression(arguments, scope, at).then(
                     _anything(at) if "dbms_sql" in chain else _raising(at, GENERAL, APPLICATION))
             return _anything(at)
         effect = _here(found, at)
         if effect.changes is not None and arguments:                   # copying an OUT argument back can fail
-            effect = effect.then(_raising(at, GENERAL)) if self.routines.has_out(chain) else effect
+            if chain[0] in scope.routines or self.routines.has_out(chain):
+                effect = effect.then(_raising(at, GENERAL))
         return self.expression(arguments, scope, at).then(effect)
 
     def sql(self, code: list[_Token], scope: _Scope, at: int) -> Effect:
@@ -563,6 +634,8 @@ class _Reader:
 
     def expression(self, code: list[_Token], scope: _Scope, at: int) -> Effect:
         if not code or (len(code) == 1 and (code[0].kind != "word" or code[0].text in scope.names)):
+            return NOTHING
+        if _Condition(code, scope).cannot_fail():
             return NOTHING
         effect = _raising(at, GENERAL)
         for i, token in enumerate(code[:-1]):        # an element of a collection that is not there
@@ -680,6 +753,77 @@ def _safe_assignment(declared: list[_Token], value: list[_Token], scope: _Scope,
     return False
 
 
+def _plain_value(value: list[_Token], scope: _Scope) -> bool:
+    """A string, a number, or a variable of a text, number or date type."""
+    if len(value) != 1:
+        return False
+    if value[0].kind != "word":
+        return value[0].kind in ("string", "number")
+    declared = scope.names.get(value[0].text) or []
+    return bool(declared) and declared[0].text in _TEXT_TYPES | _NUMBER_TYPES | {"date"} \
+        and not any(t.text in ("%", ".") for t in declared)
+
+
+class _Condition:
+    """Whether a condition cannot fail: comparisons of numbers with numbers, IS [NOT] NULL on a variable and
+    BOOLEAN variables, joined with AND, OR and NOT. Everything else (a conversion, arithmetic, a call, a
+    type taken from a column) may fail."""
+
+    def __init__(self, code: list[_Token], scope: _Scope):
+        self.code, self.scope, self.pos = code, scope, 0
+
+    def cannot_fail(self) -> bool:
+        return self.condition() and self.pos == len(self.code)
+
+    def next(self, *texts: str) -> bool:
+        if self.pos < len(self.code) and self.code[self.pos].kind in ("word", "op") \
+                and self.code[self.pos].text in texts:
+            self.pos += 1
+            return True
+        return False
+
+    def condition(self) -> bool:
+        while True:
+            while self.next("not"):
+                pass
+            if self.next("("):
+                if not (self.condition() and self.next(")")):
+                    return False
+            elif not self.comparison():
+                return False
+            if not self.next("and", "or"):
+                return True
+
+    def comparison(self) -> bool:
+        if self.next("true", "false", "null"):
+            return True
+        start = self.pos
+        if self.variable() is not None and self.next("is"):
+            self.next("not")
+            return self.next("null")
+        self.pos = start
+        if self.number():
+            return self.next("=", "<>", "!=", "^=", "<", ">", "<=", ">=") and self.number()
+        self.pos = start
+        declared = self.variable()
+        return declared is not None and [t.text for t in declared] == ["boolean"]
+
+    def variable(self) -> list[_Token] | None:
+        if self.pos < len(self.code) and self.code[self.pos].kind == "word" \
+                and self.code[self.pos].text in self.scope.names:
+            self.pos += 1
+            return self.scope.names[self.code[self.pos - 1].text]
+        return None
+
+    def number(self) -> bool:
+        self.next("-")
+        if self.pos < len(self.code) and self.code[self.pos].kind == "number":
+            self.pos += 1
+            return True
+        declared = self.variable()
+        return bool(declared) and declared[0].text in _NUMBER_TYPES and not any(t.text in ("%", ".") for t in declared)
+
+
 # --- the uploaded routines ------------------------------------------------------------------------
 
 @dataclass
@@ -689,6 +833,7 @@ class _Routine:
     schema: str
     name: str
     has_out: bool
+    source: str
     effect: Effect = NOTHING
 
 
@@ -717,7 +862,7 @@ class RoutineEffects:
                 masked = ""                                      # unreadable: counts as anything
             routine = _Routine(masked, obj.package.lower() if obj.package else None,
                                obj.object_id.split(":", 1)[1].split(".")[0].lower(), obj.name.lower(),
-                               any(getattr(p.mode, "value", p.mode).lower() != "in" for p in obj.params))
+                               any(getattr(p.mode, "value", p.mode).lower() != "in" for p in obj.params), obj.source_code)
             routines.append(routine)
             if kind == "trigger":
                 table = obj.trigger.table.rsplit(".", 1)[-1] if obj.trigger is not None else "*"
@@ -750,7 +895,7 @@ class RoutineEffects:
 
     def _effect(self, routine: _Routine) -> Effect:
         try:
-            effect = _Reader(routine.masked, self, routine.package).routine()
+            effect = _Reader(routine.masked, self, routine.package, routine.source).routine()
         except (_Unreadable, IndexError, RecursionError):
             return _anything(0)
 
@@ -797,12 +942,12 @@ class RoutineEffects:
 
 
 def caught_changes(masked: str, routines: RoutineEffects | None = None,
-                   package: str | None = None) -> list[CaughtChange] | None:
+                   package: str | None = None, source: str | None = None) -> list[CaughtChange] | None:
     """Every handler in ``masked`` (mask_oracle, positions kept) that can catch an error after its block
-    changed data. None: the code has a handler and could not be read, so nobody knows."""
+    changed data. ``source``: the same text unmasked. None: the code has a handler and could not be read, so nobody knows."""
     if not _HANDLER.search(masked):
         return []
-    reader = _Reader(masked, routines or RoutineEffects(), package.lower() if package else None)
+    reader = _Reader(masked, routines or RoutineEffects(), package.lower() if package else None, source)
     try:
         reader.routine()
     except (_Unreadable, IndexError, RecursionError):
