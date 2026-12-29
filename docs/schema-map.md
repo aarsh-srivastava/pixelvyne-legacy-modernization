@@ -43,7 +43,8 @@ out from a run's object ids.
 Revision 0006 gave every project a default map that nothing had shown to be right. Revision 0007 decides each
 project once, from the database alone, and records why (`audit_events`, action `schema_map_repair`):
 
-* A recorded change or confirmation is restored.
+* A recorded change or confirmation is restored. If the current map is another one that no record explains, the
+  record of a change was lost: the current map is kept, unverified.
 * A project 0006 wrote gets `{schema: public}`, unverified, if its runs without a snapshot show exactly one
   schema. Otherwise its map is missing, and the old map is kept in the audit entry.
 * Every other project keeps its map, unverified.
@@ -54,14 +55,15 @@ These commands would lose data or let older code use an unconfirmed map, so they
 
 | Command | Refused while |
 |---|---|
-| downgrade 0007 to 0006 | any project is missing or unverified (they are named) |
+| downgrade 0007 to 0006, or `alembic stamp 0006` | any project is missing or unverified (they are named) |
 | downgrade below 0006 | any run holds a snapshot |
 | downgrade below 0004 | any map decision is recorded in `audit_events` |
+| `alembic stamp --purge` to anything but the newest revision | any of the above holds |
 | `--sql` scripts through 0007, or down through 0006 or 0004 | always: a script cannot check the data |
 
 A downgrade to 0006 does not bring back the column default that 0006 set, so older code that sends no map gets
 an error instead of an invented one. The check cannot stop a manual `DROP TABLE`, rows deleted by hand,
-`alembic stamp --purge`, or an older copy of the code. A revision that commits midway
+or an older copy of the code. A revision that commits midway
 (`autocommit_block`) would break it.
 
 ## Rules (`app/schema/schema_map.py`)

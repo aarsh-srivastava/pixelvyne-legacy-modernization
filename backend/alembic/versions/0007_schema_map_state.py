@@ -5,7 +5,9 @@ Nothing showed that it was right. 0007 decides each project once, from the datab
 first rule that applies, and records why (audit_events, action "schema_map_repair"):
 
 1. A recorded decision (a map change or confirmation, 0007's own record, or a creation record that holds
-   the map and its state) is restored. The current column is not trusted: 0006 may have made it again.
+   the map and its state) is restored, if the current map is the recorded one or 0006's own default (a
+   downgrade below 0006 made the column again). Any other current map is a change whose record was lost:
+   it is kept, unverified, whatever its version, because versions start at 1 again with the column.
 2. Changed (version above 1) with no record: map kept, unverified.
 3. 0007 ran here before, and the project has no record: map kept, unverified (case 4).
 4. 0006 ran in this same transaction: affected.
@@ -191,6 +193,18 @@ def _recorded(event: Any) -> tuple[dict[str, str] | None, str, int] | None:
 
 # ------------------------------------------------------------------ upgrade
 
+def _column_default(conn: Any) -> Any:
+    """The map 0006 put in every row when it made the column: the column's default. None once 0007 dropped it."""
+    text = conn.scalar(sa.text("SELECT pg_get_expr(adbin, adrelid) FROM pg_attrdef d JOIN pg_attribute a "
+                               "ON a.attrelid = d.adrelid AND a.attnum = d.adnum "
+                               "WHERE d.adrelid = 'projects'::regclass AND a.attname = 'schema_map'"))
+    literal = re.fullmatch(r"'(.*)'::jsonb", text or "", re.DOTALL)
+    try:
+        return json.loads(literal[1].replace("''", "'")) if literal else None
+    except ValueError:
+        return None
+
+
 def _database_evidence(conn: Any) -> dict[str, Any]:
     one_version = conn.scalar(sa.text("SELECT count(*) FROM alembic_version")) == 1
     same_transaction = one_version and conn.scalar(sa.text(
@@ -211,7 +225,7 @@ def _database_evidence(conn: Any) -> dict[str, Any]:
             "rerun": conn.scalar(sa.text("SELECT EXISTS (SELECT 1 FROM audit_events WHERE action = :a)"), {"a": ACTION}),
             # with no row elsewhere to compare, a restore cannot be ruled out
             "restore_suspected": not same_transaction and (sharing > 0 or others == 0),
-            "rows_sharing_version_xmin": sharing, "rows_compared": others,
+            "column_default": _column_default(conn), "rows_sharing_version_xmin": sharing, "rows_compared": others,
             "first_after_0006": after_0006, "removed_columns": removed}
 
 
@@ -234,9 +248,10 @@ def _decide(conn: Any, p: Any, event: Any, db: dict[str, Any]) -> dict[str, Any]
         if record is None:
             return kept("preserved", "unusable_record", "Its last recorded decision does not hold a usable map, so the "
                         "current map is kept and an engineer must confirm it.")
-        if p.schema_map_version > record[2] and not _same(p.schema_map, record[0]):
-            return kept("preserved", "changed_after_its_record", "The map changed after its last recorded decision, so "
-                        "it is kept and an engineer must confirm it.")
+        made_again = p.schema_map_version == 1 and p.schema_map == db["column_default"]
+        if not _same(p.schema_map, record[0]) and not made_again:
+            return kept("preserved", "changed_after_its_record", "The map is not the one last recorded, and nothing "
+                        "recorded explains it, so it is kept and an engineer must confirm it.")
         return decided("restored", "recorded_decision", "Restored from its last recorded decision.", *record)
     if p.schema_map_version > 1:
         return kept("preserved", "changed_without_record", "The map was changed and the change was not recorded, so it is "
@@ -307,6 +322,16 @@ def downgrade() -> None:
     if op.get_context().as_sql:
         raise CommandError(NOT_OFFLINE)
     conn = op.get_bind()
+    refuse_while_blocked(conn)
+    op.drop_constraint("ck_projects_schema_map_state_set", "projects", type_="check")
+    op.drop_constraint("ck_projects_schema_map_state", "projects", type_="check")
+    op.drop_column("migration_runs", "schema_map_established")
+    op.drop_column("projects", "schema_map_state")
+    op.alter_column("projects", "schema_map", existing_type=postgresql.JSONB(), nullable=False)
+
+
+def refuse_while_blocked(conn: Any) -> None:
+    """The one condition for going below 0007, also by a stamp (alembic/env.py)."""
     conn.execute(sa.text("LOCK TABLE projects IN ACCESS EXCLUSIVE MODE"))
     blocked = conn.execute(sa.text(
         "SELECT name, id, CASE WHEN schema_map IS NULL THEN 'missing' ELSE 'unverified' END FROM projects "
@@ -318,8 +343,3 @@ def downgrade() -> None:
             f"Downgrade refused: {len(blocked)} project(s) have a missing or unverified schema map, which code before "
             f"0007 would read as a default: {shown}{more}. An engineer must set or confirm each map first. Nothing was "
             "changed.")
-    op.drop_constraint("ck_projects_schema_map_state_set", "projects", type_="check")
-    op.drop_constraint("ck_projects_schema_map_state", "projects", type_="check")
-    op.drop_column("migration_runs", "schema_map_established")
-    op.drop_column("projects", "schema_map_state")
-    op.alter_column("projects", "schema_map", existing_type=postgresql.JSONB(), nullable=False)

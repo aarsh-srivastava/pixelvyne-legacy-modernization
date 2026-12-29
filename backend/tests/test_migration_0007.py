@@ -344,6 +344,35 @@ def test_M9_M10_without_a_snapshot_records_bring_every_map_back_after_0005(db, s
     assert {k: after[k] for k in before} == before
 
 
+@pytest.mark.parametrize("through", ["0005", "0006"])
+@pytest.mark.parametrize("new_map", [{**LEGACY, "ops": "ops_data"}, LEGACY])
+def test_M8_a_change_whose_event_is_lost_never_brings_the_older_map_back(db, through, new_map):
+    """Below 0006 versions start at 1 again, so the lost change can carry the recorded version or a lower one."""
+    db.old("upgrade", "0006")
+    project, user = db.project("p", LEGACY), db.user()
+    for i in range(3):
+        db.old_put(project, {**LEGACY, "hr": f"hr_{i}"}, user=user)
+    db.alembic("upgrade", "head")
+    assert db.state(project) == ({**LEGACY, "hr": "hr_2"}, ESTABLISHED, 4)
+    db.alembic("downgrade", through)
+    if through == "0005":
+        db.alembic("upgrade", "0006")
+        assert db.sql("SELECT schema_map, schema_map_version FROM projects") == [(LEGACY, 1)]       # 0006's default
+    version = db.old_put(project, new_map, user=user, event=False)
+    assert version == (2 if through == "0005" else 5)
+    db.alembic("upgrade", "head")
+    assert db.state(project) == (new_map, UNVERIFIED, version)
+    assert db.repair(project)["origin"] == "changed_after_its_record"
+
+
+def test_M8_a_map_changed_by_hand_without_a_new_version_is_not_explained(db):
+    p = _five_decided(db)
+    db.alembic("downgrade", "0006")
+    db.sql("UPDATE projects SET schema_map = '{\"legacy\": \"public\"}' WHERE id = %s", p["changed"])
+    db.alembic("upgrade", "head")
+    assert db.state(p["changed"])[:2] == (LEGACY, UNVERIFIED)
+
+
 # ------------------------------------------------------------------ the revision itself
 
 def test_M11_0007_reads_no_application_code_and_no_environment():
@@ -603,6 +632,49 @@ def test_G4_stamp_cannot_step_over_the_guard(db):
         db.offline("stamp", "0007:0005", output)
     assert output.getvalue() == ""
     db.alembic("stamp", "head")                                                # nothing goes back: allowed
+
+
+def _purge(db: Db, revision: str) -> None:
+    from alembic import command
+
+    command.stamp(db._config(BACKEND / "alembic"), revision, purge=True)
+
+
+def test_G4_stamp_0006_is_refused_as_the_downgrade_is(db):
+    db.old("upgrade", "0005")
+    missing = db.project("Missing one")
+    db.alembic("upgrade", "head")
+    _refused(db, "stamp", "0006", "1 project(s)", f"Missing one ({missing}): missing")
+    with app_on(db) as api:
+        _put(api, missing, HR)
+    db.alembic("stamp", "0006")                                                # allowed when the downgrade is
+    assert db.revision() == "0006"
+
+
+@pytest.mark.parametrize("what", ["blocked map", "snapshot", "decision"])
+def test_G4_stamp_purge_is_refused_while_there_is_something_to_lose(db, what):
+    db.alembic("upgrade", "head")
+    project = db.project("p")
+    if what != "blocked map":
+        db.sql("UPDATE projects SET schema_map = '{\"legacy\": \"public\"}', schema_map_state = 'established'")
+    if what == "snapshot":
+        db.run(project, ["table:legacy.t"], schema_map=LEGACY)
+    if what == "decision":
+        db.event(project, {}, action="schema_map_confirmed")
+    before = db.sha()
+    for target in ("0006", "0005", "0003", "base"):
+        with pytest.raises(CommandError, match="Nothing was changed"):
+            _purge(db, target)
+        assert (db.sha(), db.revision()) == (before, "0007")
+    for target in ("head", "0007"):                                            # goes back nowhere
+        _purge(db, target)
+        assert db.revision() == "0007"
+
+
+def test_G4_stamp_purge_with_nothing_to_lose_is_allowed(db):
+    db.alembic("upgrade", "head")
+    _purge(db, "0006")
+    assert db.revision() == "0006"
 
 
 def test_the_unguarded_runner_is_the_one_of_233623f():

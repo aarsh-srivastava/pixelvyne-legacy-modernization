@@ -49,6 +49,7 @@ def run_migrations_online() -> None:
         with context.begin_transaction():
             _take_turns(connection)
             _count_what_a_downgrade_would_lose(connection)
+            _refuse_purge(connection)
             with _bounded("A table stayed in use for {s} s, so the migration gave up. Stop the API and the "
                           "worker, then run it again."):
                 context.run_migrations()
@@ -72,6 +73,27 @@ _WHY = {
 }
 _OFFLINE = ("Refused: an offline (--sql) downgrade through revision {r} cannot check what it would delete. Run the "
             "downgrade against the database instead. No SQL was written.")
+
+
+def _refuse_below_0007(connection, scripts) -> None:
+    """A stamp runs no downgrade(), so 0007's own refusal is asked for here."""
+    if connection.execute(text("SELECT 1 FROM pg_attribute WHERE attrelid = to_regclass('projects') "
+                               "AND attname = 'schema_map_state' AND NOT attisdropped")).first():
+        scripts.get_revision("0007").module.refuse_while_blocked(connection)
+
+
+def _refuse_purge(connection) -> None:
+    """stamp --purge forgets the revision first, so no step shows what it goes below. Unless it goes to the
+    head, it is refused while there is anything any downgrade would be refused for."""
+    if not context.get_context().opts.get("purge"):
+        return
+    target = context.get_revision_argument()
+    if target and [r.revision for r in context.script.get_revisions(target)] == [context.get_head_revision()]:
+        return
+    for revision, count in _LOSS.items():
+        if count:
+            raise CommandError(_WHY[revision].format(n=count))
+    _refuse_below_0007(connection, context.script)
 
 
 def _count_what_a_downgrade_would_lose(connection) -> None:
@@ -105,10 +127,12 @@ def _taken_back(step) -> tuple[str, ...]:
         step.up_revision_ids, (step.down_revision_ids or ("base",))[0], select_for_downgrade=True))
 
 
-def _refuse_loss(*, step, **_) -> None:
+def _refuse_loss(*, ctx, step, **_) -> None:
     """After each step, inside the one transaction: raising undoes every step of the command."""
     if not step.is_upgrade:
         for revision in _taken_back(step):
+            if step.is_stamp and revision == "0007":
+                _refuse_below_0007(ctx.connection, step.revision_map)
             if _LOSS.get(revision):
                 raise CommandError(_WHY[revision].format(n=_LOSS[revision]))
 
