@@ -1128,20 +1128,28 @@ _ROUTINE = ("FUNCTION", "PROCEDURE")
 _MAX_NESTED_ROUTINES = 50
 
 
-#: A statement that starts with CREATE inside a package's text: PL/SQL has none, so a "/" is missing.
-_CREATE_AGAIN = re.compile(
-    r";\s*(CREATE\b(?:\s+OR\s+REPLACE)?(?:\s+(?:EDITIONABLE|NONEDITIONABLE))?\s+"
-    r"(?:(PACKAGE)(?:\s+BODY)?\s+)?((?:\"[^\"]*\"|[\w$#]+)(?:\s*\.\s*(?:\"[^\"]*\"|[\w$#]+))?))", re.I)
+#: CREATE at the start of a statement. PL/SQL has no such statement, so inside a unit a "/" is missing.
+_CREATE_STATEMENT = re.compile(
+    r"(?:^|;)\s*(CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:EDITIONABLE|NONEDITIONABLE)\s+)?"
+    r"(?:PACKAGE\s+(BODY\s+)?)?((?:\"[^\"]*\"|[\w$#]+)(?:\s*\.\s*(?:\"[^\"]*\"|[\w$#]+))?))", re.I | re.M)
 
 
-def _refuse_a_hidden_create(masked: str) -> None:
-    """Only the package's own specification and body may share its text; anything else would be lost."""
-    header = re.search(r"\bPACKAGE\s+(?:BODY\s+)?((?:\"[^\"]*\"|[\w$#]+)(?:\s*\.\s*(?:\"[^\"]*\"|[\w$#]+))?)", masked, re.I)
-    own = oracle_canonical(split_reference(header.group(1))[-1]) if header else ""
-    for again in _CREATE_AGAIN.finditer(masked):
-        if not again.group(2) or oracle_canonical(split_reference(again.group(3))[-1]) != own:
-            raise PackageBodyError("the package's own text", again.start(1),
-                                   'another CREATE follows it without a "/" on a line of its own between them')
+def _hidden_create(statement: str) -> int | None:
+    """Offset of a CREATE hidden in a function, procedure or package statement, or None. Its object would
+    be lost. One package specification and one body with the same name may share a statement."""
+    try:
+        masked = mask_oracle(statement, keep_positions=True)
+    except ValueError:
+        masked = statement
+    seen: set[tuple] = set()
+    for create in _CREATE_STATEMENT.finditer(masked):
+        package = re.search(r"\sPACKAGE\s", create.group(1), re.I)
+        name = tuple(oracle_canonical(part) for part in split_reference(create.group(3)))
+        unit = (bool(create.group(2)), name) if package else None
+        if seen and (unit is None or unit in seen or not any(other[1] == name for other in seen if other)):
+            return create.start(1)
+        seen.add(unit or ("other", create.start(1)))
+    return None
 
 
 class _BodyReader:
@@ -1329,7 +1337,6 @@ def extract_package_members(
         masked = mask_oracle(source, keep_positions=True)
     except ValueError:
         masked = source                     # an unclosed string or comment: read as written
-    _refuse_a_hidden_create(masked)
     body_match = _PACKAGE_BODY.search(masked)
     if not body_match:
         return []
@@ -1628,6 +1635,13 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                 oracle_features=extract_oracle_features(source),
             )
         )
+        if kind in {"PACKAGE", "PACKAGE BODY", "FUNCTION", "PROCEDURE"}:
+            for part, (filename, first_line) in zip(item["source_parts"], item["part_places"], strict=True):
+                hidden = _hidden_create(part)
+                if hidden is not None:
+                    raise MigrationInputError(
+                        f"{filename} line {_line_at(part, hidden, first_line)}: another CREATE follows {kind.lower()} {name} "
+                        'without a "/" on a line of its own between them, so its object would be lost. Nothing was migrated.')
             # Extract implemented functions and procedures from package bodies.
         if kind in {"PACKAGE", "PACKAGE BODY"}:
             try:

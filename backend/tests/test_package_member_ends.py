@@ -112,13 +112,20 @@ def test_other_statements_after_the_package_do_not_matter():
     "CREATE FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;", "CREATE TABLE t (a NUMBER);",
     "GRANT EXECUTE ON q TO hr;\nCREATE OR REPLACE VIEW v AS SELECT 1 x FROM dual;",
     "CREATE PACKAGE other AS c CONSTANT NUMBER := 1; END other;",
+    "SHOW ERRORS\nCREATE FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;", ".\nCREATE TABLE t (a NUMBER);",
+    HEAD + "END q;", "CREATE PACKAGE BODY hr.q AS END q;",
 ])
 def test_an_object_hidden_behind_the_package_is_refused(hidden):
-    with pytest.raises(MigrationInputError, match=r"^q\.sql line \d+: .*another CREATE follows it"):
+    with pytest.raises(MigrationInputError, match=r"^q\.sql line \d+: .*another CREATE follows "):
         parse_sources_detailed({"q.sql": HEAD + PAIR + "\nEND q;\n" + hidden + "\n"})
     spec = "CREATE PACKAGE q AS FUNCTION two RETURN NUMBER; END q;\n"
     with pytest.raises(MigrationInputError):
         parse_sources_detailed({"q.sql": spec + hidden + "\n/\n" + HEAD + PAIR + "\nEND q;\n/\n"})
+
+
+def test_a_package_hidden_behind_a_function_is_refused():
+    with pytest.raises(MigrationInputError, match=r"^q\.sql line 2: another CREATE follows function f"):
+        parse_sources_detailed({"q.sql": "CREATE FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END;\n" + HEAD + PAIR + "\nEND q;\n/\n"})
 
 
 def test_the_specification_may_come_before_or_after_the_body():
