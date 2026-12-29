@@ -18,8 +18,11 @@ from app.database.session import engine
 from app.orchestration.router import router as jobs_router
 from app.observability import setup_logging
 from app.security.auth import access
+from app.upload_schema import upload_schema, warn_about_placeholder
 
+upload_schema(settings)            # an ORACLE_USER no run could use stops the API here
 setup_logging()
+warn_about_placeholder(settings)
 
 app = FastAPI(
     title="PixelVyne Modernize",

@@ -123,9 +123,10 @@ def _record(args) -> int:
 
     if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
         sys.path.insert(0, str(ROOT / "scripts"))
-    from dev_only import require_non_production
+    from dev_only import require_non_production, require_oracle_user
 
     require_non_production("record_generic.py")      # before any Oracle connection (P1)
+    require_oracle_user("record_generic.py")
     import oracledb
 
     from app.validation.harness import _guarded
