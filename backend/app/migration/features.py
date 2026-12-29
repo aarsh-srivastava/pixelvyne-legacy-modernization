@@ -603,7 +603,15 @@ INVOKER_RIGHTS = "INVOKER_RIGHTS"
 QUOTED_NAME = "QUOTED_NAME"
 _QUOTED_HEAD = re.compile(
     r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
-    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(?:\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\"|[\w$#]+)", re.I)
+
+
+def _case_sensitive(owner: str | None, name: str) -> str | None:
+    """The part of a declared name that is quoted and not all upper case: the name itself, else its schema
+    ("Hr"."DEPT" is no table of the schema HR); None when Oracle folds both."""
+    from app.schema.schema_map import quoted_lookalike
+
+    return next((part for part in (name, owner) if part and quoted_lookalike(part)), None)
 
 
 def quoted_case_names(objects: Iterable) -> dict[str, str]:
@@ -611,7 +619,7 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
     case-sensitive name ("Emp", "emp"): to Oracle not EMP. Object ids, test keys, target checks and the
     M3a plan fold names to lower case, so such an object cannot be checked or tested safely: it and
     everything that uses it go to review (17 Dec validation of #53). A quoted upper-case name ("EMP") is
-    EMP, and fine."""
+    EMP, and fine. The same for one in a schema declared so ("Hr"."DEPT"), which gives the schema's name."""
     found: dict[str, str] = {}
     for obj in objects:
         if getattr(obj.type, "value", obj.type) not in ("table", "view", "sequence"):
@@ -620,16 +628,14 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
             head = _QUOTED_HEAD.match(mask_oracle(obj.source_code))
         except ValueError:
             continue
-        if head:
-            inner = head.group(1)[1:-1].replace('""', '"')
-            if inner != inner.upper():
-                found[obj.object_id] = head.group(1)
+        if head and (declared := _case_sensitive(*head.groups())):
+            found[obj.object_id] = declared
     return found
 
 
 _QUOTED_ANYWHERE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
-    r"(TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+    r"(TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\"|[\w$#]+)", re.I)
 
 
 def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
@@ -646,13 +652,13 @@ def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
         except ValueError:
             continue
         for match in _QUOTED_ANYWHERE.finditer(masked):
-            declared = match.group(3)
-            inner = declared[1:-1].replace('""', '"')
-            if inner == inner.upper():
+            declared = _case_sensitive(match.group(2), match.group(3))
+            if declared is None:
                 continue
             try:
                 schema = normalize_identifier(match.group(2)) if match.group(2) else upload_schema()
-                found[make_object_id(match.group(1).lower(), normalize_identifier(declared), schema=schema)] = declared
+                found[make_object_id(match.group(1).lower(), normalize_identifier(match.group(3)),
+                                     schema=schema)] = declared
             except ValueError:
                 continue
     return found
@@ -665,7 +671,11 @@ def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "
     name = object_id.split(':', 1)[1]
     what = ("it is" if own else f"a string in it (dynamic SQL) names {name}, which is" if how == "names in a string"
             else f"it {how} {name}, which is")
-    return (f"{what} declared as {declared}, a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
+    if declared.strip('"').lower() != name.split(".")[-1]:
+        what += f" in the schema {declared} ({declared}.{name.split('.')[-1]}),"            # the schema is the quoted one
+    else:
+        what += f" declared as {declared},"
+    return (f"{what} a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
             "and test data fold names to lower case, so it cannot check or test this safely: quoted mixed-case "
             "names are not supported yet")
 _INVOKER_RIGHTS = re.compile(r"\bAUTHID\s+CURRENT_USER\b", re.I)

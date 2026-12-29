@@ -101,11 +101,21 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   The same goes for a table that cannot be migrated because of **where its foreign keys lead** (directly or
   through other tables): to a table of an unmapped schema, to one the upload does not define (also when it is
   named like one of Oracle's own, such as `user_errors`), to a view, or to one with a column type PixelVyne has
-  no rule for. Each ends `needs_human` with every bad reference named, whatever
+  no rule for; and to one whose name does not tell which table it is (next point). Each ends `needs_human` with every bad reference named, whatever
   the target holds, and is not watched by the test harness. Every other table must still be in the target
   exactly as its DDL says: a supported table that is missing or different stops the run, as before.
-* **Readiness** stops a table whose foreign key references a table of an unmapped schema, and everything that
-  uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table.
+* **Which table a foreign key names** is never guessed. `REFERENCES dept`, without a schema, in a table of
+  another schema than the upload's (`CREATE TABLE hr.emp`) may mean `hr.dept` or the upload schema's
+  `legacy.dept`. Which one Oracle takes has not been verified on Oracle, so `hr.emp` needs a person, the
+  finding names both tables, and what deletes from either or changes its key is blocked; both tables, and
+  anything else that uses them, go on. Write `REFERENCES hr.dept` to settle it. A key to a quoted, case-sensitive name
+  (`"Hr".dept`, `hr."Dept"`) is not a key to `hr.dept`. `"Hr"."DEPT"` is not a table of the schema `HR`, so it
+  is never looked for where the map puts `hr`. In the target, a key is compared by the PostgreSQL schema and
+  table it leads to: one into a schema that is merely called `hr`, while the map puts `hr` in `hr_target`, is a
+  difference, and so is one to `hr_target."Dept"`.
+* **Readiness** stops a table whose foreign key references a table of an unmapped schema, or does not tell its table, and everything that
+  uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table,
+  or each table the key may mean as an unresolved reference.
   A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
   (`UNSUPPORTED_TABLE`). A table or view is not stopped only because its trigger is: the trigger and the code that
   fires it are.

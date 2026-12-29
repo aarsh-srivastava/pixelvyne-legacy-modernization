@@ -136,11 +136,20 @@ def _first_name(item: str) -> tuple[str, ...]:
     return _columns(found.group(1)) if found else ()
 
 
+def _part_of_a_name(item: str, match: re.Match) -> bool:
+    """Whether REFERENCES is only how a name starts (a column references_id), not the keyword with the comment
+    after it removed (REFERENCES/*c*/dept reads REFERENCESdept)."""
+    if match.start(1) != match.start() + len("REFERENCES") or match.group(1)[0] == '"':
+        return False
+    before = item[:match.start()].rstrip('"').upper()
+    return not before.strip() or before.count("(") > before.count(")") or before.split()[-1] == "CONSTRAINT"
+
+
 def foreign_keys(table: IRObject) -> list[ForeignKey]:
     """Every foreign key inside the CREATE TABLE, named or not (ALTER TABLE keys are not read yet)."""
     found = []
     for item in _items(_masked(table.source_code)):
-        matches = list(_FOREIGN_KEY.finditer(item))
+        matches = [m for m in _FOREIGN_KEY.finditer(item) if not _part_of_a_name(item, m)]
         for match, following in zip(matches, [*matches[1:], None]):
             listed = _KEY_COLUMNS.search(item)
             options = re.sub(r"\s+", "", item[match.end():following.start() if following else None]).upper()
@@ -152,7 +161,8 @@ def foreign_keys(table: IRObject) -> list[ForeignKey]:
 
 
 def key_target(table: IRObject, key: ForeignKey) -> str | None:
-    """The id in ``table.depends_on`` (or the table itself) that the parser resolved the key's target to."""
+    """The id in ``table.depends_on`` (or the table itself) that the parser resolved the key's target to. When
+    another key folds to the same name ("Hr".dept beside hr.dept), the quoted one is the unresolved one."""
     from app.parsers.oracle_parser import _normalized, split_reference
 
     try:
@@ -160,10 +170,34 @@ def key_target(table: IRObject, key: ForeignKey) -> str | None:
                                         default_schema=parse_object_id(table.object_id).schema)
     except ValueError:                                 # a name no id can hold: the parser linked nothing
         return None
-    if unresolved in table.depends_on:
-        return unresolved
     name = unresolved.split(":", 1)[1]
-    return next((i for i in (f"table:{name}", f"view:{name}") if i in (*table.depends_on, table.object_id)), None)
+    candidates = [f"table:{name}", f"view:{name}", unresolved]
+    if quoted_target(key):
+        candidates = [unresolved, *candidates]
+    return next((i for i in candidates if i in (*table.depends_on, table.object_id)), None)
+
+
+def quoted_target(key: ForeignKey) -> bool:
+    """Whether the key names its table, or the table's schema, with a quoted, case-sensitive name."""
+    from app.parsers.oracle_parser import split_reference
+    from app.schema.schema_map import quoted_lookalike
+
+    return any(quoted_lookalike(part) for part in split_reference(key.target))
+
+
+def possible_targets(table: IRObject, key: ForeignKey) -> tuple[str, ...]:
+    """The two tables that REFERENCES dept, without a schema, may mean in a table of another schema than the
+    upload's: that schema's dept and the upload schema's, as ``schema.name``; () for a key that can be told.
+    Oracle's own answer is not verified here, so none is assumed (approved rule, 28 Dec)."""
+    from app.parsers.oracle_parser import split_reference
+    from app.schema.schema_map import upload_schema
+
+    own = parse_object_id(table.object_id).schema
+    name = split_reference(key.target)
+    if len(name) != 1 or own == upload_schema():
+        return ()
+    shown = name[0] if quoted_target(key) else _fold(name[0])
+    return (f"{own}.{shown}", f"{upload_schema()}.{shown}")
 
 
 def key_targets(tables: Iterable[IRObject]) -> dict[str, frozenset[str]]:
@@ -297,8 +331,11 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph) -> Dep
     children: dict[str, list[tuple[str, ForeignKey, frozenset[str]]]] = defaultdict(list)
     for table in tables:
         for key in foreign_keys(table):
-            # a key the parser did not read (REFERENCES"LONE") still ties the two tables together here
-            if (parent := key_target(table, key) or placer(table)(key.target)) in primary:
+            # a key the parser did not read (REFERENCES"LONE") still ties the two tables together here, and one
+            # that may mean either of two tables ties its table to both
+            parents = {key_target(table, key) or placer(table)(key.target)}
+            parents |= {f"table:{name}" for name in possible_targets(table, key)}
+            for parent in parents & primary.keys():
                 children[parent].append((table.object_id, key, frozenset(key.ref_columns or primary[parent])))
     triggers: dict[str, list[IRObject]] = defaultdict(list)
     for obj in objects:

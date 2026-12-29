@@ -5,6 +5,9 @@ test harness (stages), so they can never disagree. A table is in it when:
 
 * it is declared with a quoted, case-sensitive name (features.quoted_case_names);
 * a column has an Oracle type with no type rule;
+* a foreign key names its table without a schema, in a table of another schema than the upload's: it may mean
+  either schema's (table_reach.possible_targets), so both are named and neither is assumed;
+* a foreign key names a quoted, case-sensitive table or schema ("Hr".dept), which is not hr.dept;
 * a foreign key leads, directly or through other tables, to a table like those, to one in an Oracle schema
   the schema map in force leaves out, to a view, or to one the upload does not define. A key to a name like
   Oracle's own (user_errors, dbms_audit) that no file defines is such a key: it is never skipped.
@@ -90,6 +93,40 @@ def unresolved_reference_kinds(objects: Iterable, graph) -> dict[tuple[str, str]
     return kinds
 
 
+def unclear_keys(tables: Iterable) -> dict[str, dict[str, tuple[str, ...]]]:
+    """{table id: {why it needs a person: the unresolved references it stands for}} for each foreign key whose
+    name does not tell PixelVyne which table it means: both possible ones, or the quoted one."""
+    from app.contracts.object_ids import make_unresolved_id
+    from app.migration.table_reach import foreign_keys, key_target, possible_targets, quoted_target
+
+    def unresolved(names: Iterable[str]) -> tuple[str, ...]:
+        found = []
+        for name in names:
+            try:
+                found.append(make_unresolved_id(".".join(p.strip('"').lower() for p in name.split(".")),
+                                                default_schema=own))
+            except ValueError:                         # a name no id can hold: the reason still says it
+                continue
+        return tuple(found)
+
+    found: dict[str, dict[str, tuple[str, ...]]] = {}
+    for table in tables:
+        own = parse_object_id(table.object_id).schema
+        for key in foreign_keys(table):
+            target = key_target(table, key)
+            if names := possible_targets(table, key):
+                why = (f"its foreign key references {key.target} without a schema, which may mean {names[0]} or "
+                       f"{names[1]}: PixelVyne has not verified which one Oracle takes, so it assumes neither")
+            elif quoted_target(key) and (target is None or target.startswith("unresolved:")):
+                why = (f"it references {key.target}, a quoted, case-sensitive name: Oracle keeps it apart from "
+                       f"{key.target.replace(chr(34), '').lower()}, and PixelVyne cannot match it to an object in the upload")
+                names = (key.target,)
+            else:
+                continue
+            found.setdefault(table.object_id, {})[why] = unresolved(names)
+    return found
+
+
 def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
     """{table id: why}; see the module docstring. Every bad reference a table makes itself is named; one
     that only reaches a bad table through another says which. One walk: linear in the upload."""
@@ -103,6 +140,7 @@ def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
     types = unsupported_types(tables.values())
     references = {i: sorted(set(t.depends_on) - {i}) for i, t in tables.items()}
     keys = frozenset().union(*key_targets(tables.values()).values())
+    unclear = unclear_keys(tables.values())
     unmapped = outside_schema_map({r for refs in references.values() for r in refs} | set(tables))
 
     def problem(reference: str) -> str | None:
@@ -110,6 +148,9 @@ def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
         if reference.startswith("unresolved:"):
             if reference not in keys and classify_reference(reference, ()) == "system":
                 return None
+            if (declared := quoted.get(f"table:{_shown(reference)}")) is not None:
+                return (f"but the upload declares it with {declared}, a quoted, case-sensitive name: to Oracle that is "
+                        "another table")
             return "which PixelVyne cannot match to an object in the upload"
         if reference in unmapped:
             return (f"in Oracle schema {parse_object_id(reference).schema}, which is not in the project's schema "
@@ -125,7 +166,7 @@ def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
         for ref in refs:
             users.setdefault(ref, []).append(object_id)
     bad = {ref: why for ref in users if (why := problem(ref))}
-    stopped = {i for i in tables if i in quoted or i in types or i in to_quoted}
+    stopped = {i for i in tables if i in quoted or i in types or i in to_quoted or i in unclear}
     queue = deque([*bad, *stopped])
     while queue:
         for user in users.get(queue.popleft(), ()):
@@ -145,7 +186,10 @@ def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
         if object_id in to_quoted:
             root = to_quoted[object_id]
             reasons.append(quoted_name_reason(root, quoted[root], own=False, how="references"))
-        reasons += [f"it references {_shown(ref)}, {bad[ref]}" for ref in references[object_id] if ref in bad]
+        reasons += unclear.get(object_id, ())
+        said = {ref for refs in unclear.get(object_id, {}).values() for ref in refs}
+        reasons += [f"it references {_shown(ref)}, {bad[ref]}" for ref in references[object_id]
+                    if ref in bad and ref not in said]
         if not reasons:
             through = [_shown(ref) for ref in references[object_id] if ref in stopped]
             reasons.append(f"it references {', '.join(through)}, which cannot be migrated: see the reason given there")
