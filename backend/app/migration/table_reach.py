@@ -74,6 +74,15 @@ class ForeignKey:
     on_delete: str                  # "cascade" | "set_null" | "no_action"
 
 
+@dataclass(frozen=True, slots=True)
+class LaterKey:
+    """A foreign key that an unread statement gives ``table`` (an id, uploaded or not), to the uploaded ``parent``."""
+
+    table: str
+    parent: str
+    key: ForeignKey
+
+
 def _masked(source: str, names: frozenset[str] = frozenset(), joined: bool = True) -> str:
     """``source`` without strings and comments, made safe to read: quoted names hold only name characters,
     and, given ``names``, a keyword joined to another or to one of them is set apart again. Unless words were
@@ -153,6 +162,17 @@ def foreign_keys(table: IRObject) -> list[ForeignKey]:
                          else "set_null" if "ONDELETESETNULL" in options else "no_action")
             found.append(ForeignKey(_columns(listed.group(1)) if listed else _first_name(item),
                                     re.sub(r"\s+", "", match.group(1)), _columns(match.group(2)), on_delete))
+    return found
+
+
+def written_keys(code: str) -> list[ForeignKey]:
+    """Every REFERENCES in the code of an unread statement. Its own columns are not told: any may be meant."""
+    matches = list(_FOREIGN_KEY.finditer(code))
+    found = []
+    for match, following in zip(matches, [*matches[1:], None]):
+        options = re.sub(r"\s+", "", code[match.end():following.start() if following else None]).upper()
+        on_delete = ("cascade" if "ONDELETECASCADE" in options else "set_null" if "ONDELETESETNULL" in options else "no_action")
+        found.append(ForeignKey((), match.group(1), _columns(match.group(2)), on_delete))
     return found
 
 
@@ -297,9 +317,10 @@ def _package_code(package: IRObject, members: list[IRObject], names: frozenset[s
 
 
 def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
-                     joined_words: frozenset[str] | None = None) -> DependencyGraph:
+                     joined_words: frozenset[str] | None = None, later_keys: Iterable[LaterKey] = ()) -> DependencyGraph:
     """``graph`` with a link for each use described in the module docstring. ``joined_words``: the parser's
-    list of words that removing a comment made; None (not known) reads all code as if it held one."""
+    list of words that removing a comment made; None (not known) reads all code as if it held one. ``later_keys``:
+    foreign keys of statements that nobody read (unverified.py); the table that holds one may be in no file."""
     from app.parsers.dependency_analyzer import _place
     from app.parsers.oracle_parser import _raw_table_references
 
@@ -325,6 +346,9 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
             # a key the parser did not read (REFERENCES"LONE") still ties the two tables together here
             if (parent := key_target(table, key) or placer(table)(key.target)) in primary:
                 children[parent].append((table.object_id, key, frozenset(key.ref_columns or primary[parent])))
+    for later in later_keys:
+        if later.parent in primary:
+            children[later.parent].append((later.table, later.key, frozenset(later.key.ref_columns or primary[later.parent])))
     triggers: dict[str, list[IRObject]] = defaultdict(list)
     for obj in objects:
         if obj.trigger is not None:
@@ -357,6 +381,8 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
                         result.add(child)              # Oracle has no ON UPDATE action: it refuses
                     continue
                 result.add(child)
+                if child not in by_id:                 # it is in no file: what it does in turn is not known
+                    continue
                 if key.on_delete == "cascade":
                     queue.append(_Change(child, "delete"))
                 elif key.on_delete == "set_null":

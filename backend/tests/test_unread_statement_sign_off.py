@@ -76,7 +76,16 @@ def reason(result, object_id: str) -> str:
     ('ALTER TABLE "T" ADD CONSTRAINT t_pk PRIMARY KEY (id);\n', "ALTER TABLE"),
     ("CREATE UNIQUE INDEX t_ux ON t (code);\n", "CREATE UNIQUE INDEX"),
     ("CREATE UNIQUE INDEX t_ux ON legacy.t (UPPER(code));\n", "CREATE UNIQUE INDEX"),
-    ("CREATE INDEX t_ix ON t (code);\n", "CREATE INDEX"),
+    ("CREATE INDEX t_ix ON t (UPPER(code));\n", "CREATE INDEX"),
+    ("CREATE BITMAP INDEX t_ix ON t (code);\n", "CREATE BITMAP INDEX"),
+    ("CREATE INDEX t_ix ON t (code) INDEXTYPE IS ctxsys.context;\n", "CREATE INDEX"),
+    ('ALTER TABLE"T"ADD CONSTRAINT t_pk PRIMARY KEY (id);\n', "ALTER TABLE"),
+    ("CREATE UNIQUE INDEX IF NOT EXISTS t_ux ON t (code);\n", "CREATE UNIQUE INDEX"),
+    ('CREATE UNIQUE INDEX"T_UX"ON"T"(code);\n', "CREATE UNIQUE INDEX"),
+    ("ALTER TABLE t RENAME CONSTRAINT a TO b ADD x NUMBER;\n", "ALTER TABLE"),
+    # the upload has nothing of the schema PROD, but it has a table of that name
+    ("ALTER TABLE prod.t ADD CONSTRAINT t_pk PRIMARY KEY (id);\n", "ALTER TABLE"),
+    ("CREATE UNIQUE INDEX prod.t_ux ON prod.t (code);\n", "CREATE UNIQUE INDEX"),
     ("DROP TABLE t;\n", "DROP TABLE"),
     ("RENAME t TO t2;\n", "RENAME"),
 ])
@@ -109,6 +118,11 @@ def test_a_table_read_in_full_that_matches_still_passes():
     "CREATE TYPE ty AS OBJECT (a NUMBER);\n/\n", "CREATE MATERIALIZED VIEW mv AS SELECT * FROM t;\n",
     "CREATE GLOBAL TEMPORARY TABLE tmp (id NUMBER);\n", "ALTER TABLE elsewhere ADD x NUMBER;\n",
     "TRUNCATE TABLE t;\n", "ALTER INDEX t_ix REBUILD;\n", "SET DEFINE OFF\n", "PROMPT made\n",
+    "CREATE INDEX t_ix ON t (code);\n", "CREATE INDEX t_ix\n  ON legacy.t (code DESC, id)\n  TABLESPACE users NOLOGGING;\n",
+    "CREATE INDEX t_ix ON t (code);\nDROP INDEX t_ix;\n", "DROP INDEX elsewhere_ix;\n",
+    "ALTER TABLE t RENAME CONSTRAINT a TO b;\n", 'ALTER TABLE "MY TAB" ADD x NUMBER;\n',
+    "ALTER SESSION SET NLS_DATE_FORMAT = 'DD-MON-RR' NLS_LANGUAGE = AMERICAN;\n",
+    "ALTER SESSION SET EVENTS '10150 TRACE NAME CONTEXT FOREVER, LEVEL 1';\n", "ALTER SESSION ENABLE PARALLEL DML;\n",
 ])
 def test_a_statement_that_changes_no_uploaded_definition_downgrades_nothing(statement):
     assert set(statuses(result_of(TABLES + statement)).values()) == {PASSED}
@@ -116,6 +130,75 @@ def test_a_statement_that_changes_no_uploaded_definition_downgrades_nothing(stat
 
 def test_dropping_an_object_before_it_is_created_is_only_the_usual_clean_up():
     assert set(statuses(result_of("DROP TABLE t;\n" + TABLES)).values()) == {PASSED}
+
+
+@pytest.mark.parametrize("statement", ["DROP INDEX t_ux;\n", "ALTER INDEX t_ux UNUSABLE;\n", "ALTER INDEX t_ux RENAME TO x;\n"])
+def test_what_happens_to_a_unique_index_happens_to_its_table(statement):
+    result = result_of(TABLES + "CREATE UNIQUE INDEX t_ux ON t (code);\n" + statement)
+    assert statuses(result) == {T: REVIEW, CNT: REVIEW, LONE: PASSED, OTHER: PASSED}
+    assert statement.split(" t_ux")[0] + " (1.sql line 4)" in reason(result, T)
+
+
+@pytest.mark.parametrize("files, certain", [
+    ({"00_drop.sql": "DROP TABLE t;\n", "01_tables.sql": TABLES}, True),
+    ({"02_drop.sql": "DROP TABLE t;\n", "01_tables.sql": TABLES}, False),
+    ({"drop.sql": "DROP TABLE t;\n", "tables.sql": TABLES}, False),
+    ({"a/00_drop.sql": "DROP TABLE t;\n", "b/01_tables.sql": TABLES}, False),
+    ({"install.sql": "@@drop\n@@tables.sql\n", "drop.sql": "DROP TABLE t;\n", "tables.sql": TABLES}, True),
+    ({"install.sql": "@@tables.sql\n@@drop.sql\n", "drop.sql": "DROP TABLE t;\n", "tables.sql": TABLES}, False),
+    # what a script runs counts for more than the numbers
+    ({"install.sql": "@@01_t.sql\n@@00_d.sql\n", "00_d.sql": "DROP TABLE t;\n", "01_t.sql": TABLES}, False),
+    ({"install.sql": "@@00_d.sql\n", "00_d.sql": "DROP TABLE t;\n", "01_t.sql": TABLES}, False),
+])
+def test_a_drop_in_another_file_is_clean_up_only_when_it_certainly_runs_first(files, certain):
+    result = run(files, stages=FakeStages())
+    assert statuses(result) == {T: PASSED if certain else REVIEW, LONE: PASSED}
+
+
+@pytest.mark.parametrize("line, in_upload", [
+    ("@@2.sql\n", True), ("@2\n", True), ("START 2.sql\n", True), ("@@3.sql\n", False), ("@@2.sql t\n", False),
+    ("@@&name\n", False),
+])
+def test_a_script_of_the_upload_is_read_itself(line, in_upload):
+    assert set(statuses(result_of(TABLES + line)).values()) == {PASSED if in_upload else REVIEW}
+
+
+def test_enabling_a_trigger_matters_only_when_it_was_created_disabled():
+    trigger = "CREATE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW {}BEGIN :NEW.code := 'a'; END;\n/\nALTER TRIGGER trg ENABLE;\n"
+    assert set(statuses(result_of(TABLES, CODE + trigger.format(""))).values()) == {PASSED}
+    assert statuses(result_of(TABLES, CODE + trigger.format("DISABLE ")))["trigger:legacy.trg"] == REVIEW
+
+
+def test_a_schema_of_the_upload_is_taken_at_its_word():
+    """HR is in the upload and has no table T: legacy.t is another table."""
+    result = result_of(TABLES + "CREATE TABLE hr.other (id NUMBER);\nALTER TABLE hr.t ADD x NUMBER;\n")
+    assert statuses(result)[T] == statuses(result)[CNT] == PASSED
+
+
+# ================================================================== a foreign key concerns two tables
+
+DELETES = "CREATE PROCEDURE del_lone AS BEGIN\n  DELETE FROM lone WHERE id = 1;\nEND;\n/\n"
+
+
+@pytest.mark.parametrize("statement, holder", [
+    ("ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (id) REFERENCES lone (id);\n", T),
+    ("ALTER TABLE t\n  ADD CONSTRAINT t_fk\n  FOREIGN KEY (id)\n  REFERENCES legacy.lone ON DELETE CASCADE;\n", T),
+    ('ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES"LONE"ON DELETE SET NULL;\n', T),
+    ("ALTER TABLE prod.t ADD FOREIGN KEY (id) REFERENCES prod.lone;\n", T),
+    ("ALTER TABLE elsewhere ADD FOREIGN KEY (id) REFERENCES lone;\n", "table:legacy.elsewhere"),
+])
+def test_code_that_deletes_from_the_referenced_table_needs_a_sign_off(statement, holder):
+    result = result_of(TABLES + statement, CODE + DELETES)
+    found = statuses(result)
+    assert found["procedure:legacy.del_lone"] == REVIEW and found[LONE] == found[OTHER] == PASSED
+    assert f"{holder}, changed by ALTER TABLE (1.sql line 3" in reason(result, "procedure:legacy.del_lone")
+
+
+def test_updating_the_key_of_the_referenced_table_needs_a_sign_off_too():
+    table = TABLES.replace("PRIMARY KEY)", "PRIMARY KEY, note VARCHAR2(9))")
+    code = "".join(f"CREATE PROCEDURE {n} AS BEGIN\n  UPDATE lone SET {c} = NULL;\nEND;\n/\n" for n, c in (("a", "id"), ("b", "note")))
+    found = statuses(result_of(table + "ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES lone;\n", CODE + code))
+    assert found["procedure:legacy.a"] == REVIEW and found["procedure:legacy.b"] == PASSED
 
 
 # ================================================================== a known problem stays a problem
@@ -172,7 +255,8 @@ def test_a_dropped_package_changes_its_routines():
 
 @pytest.mark.parametrize("statement", [
     "BEGIN EXECUTE IMMEDIATE 'ALTER TABLE t ADD x NUMBER'; END;\n/\n", "EXEC fix_all\n", "@more.sql\n",
-    "ALTER SESSION SET CURRENT_SCHEMA = hr;\n", "FROBNICATE TABLE t;\n",
+    "ALTER SESSION SET CURRENT_SCHEMA = hr;\n", "ALTER SESSION SET NLS_LENGTH_SEMANTICS = CHAR;\n",
+    "ALTER SESSION SET NLS_LANGUAGE = AMERICAN CURRENT_SCHEMA = hr;\n", "FROBNICATE TABLE t;\n",
 ])
 def test_a_statement_that_can_change_anything_asks_for_a_sign_off_of_everything(statement):
     result = result_of(TABLES + statement)

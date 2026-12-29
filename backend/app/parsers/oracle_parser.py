@@ -1341,7 +1341,7 @@ class UnreadStatement:
     or passwords; ``lines``: where it starts, several for the grants, comments and rows of one table;
     ``dash``: a SQL*Plus command that ends
     in a dash, with a statement or comment on the next line, which is read; ``skipped``: the same with other text,
-    which is not read."""
+    which is not read; ``code``: all of it, as SourceStatement.code. It can hold a password: never show it."""
 
     file: str
     lines: tuple[int, ...]
@@ -1351,6 +1351,7 @@ class UnreadStatement:
     partly: bool = False
     dash: bool = False
     skipped: bool = False
+    code: str = field(default="", repr=False)
 
 
 #: Listed once for each table, with every line: an upload can hold thousands.
@@ -1404,7 +1405,7 @@ def _unread_statements(filename: str, statements: list[SourceStatement],
             found[key] = replace(found[key], lines=(*found[key].lines, statement.line))
         else:
             found[key] = UnreadStatement(filename, (statement.line,), what, names, text, partly, statement.dash,
-                                         statement.skipped)
+                                         statement.skipped, statement.code)
     return list(found.values()), refused, halves
 
 

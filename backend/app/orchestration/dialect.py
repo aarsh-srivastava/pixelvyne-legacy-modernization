@@ -73,6 +73,8 @@ class Detection:
     readiness: ReadinessReport
     #: object_id -> the statements nobody read that can change it: neither it nor what uses it may end passed.
     changed: Mapping[str, str] = field(default_factory=dict)
+    #: The foreign keys that such statements give a table: ((migration.table_reach.LaterKey, the statement), ...).
+    later_keys: tuple[tuple[Any, str], ...] = ()
 
 
 @runtime_checkable

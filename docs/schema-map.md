@@ -175,13 +175,23 @@ are written by hand there (no live Oracle runs are authorised).
   mismatch still ends `needs_human`. The rules, in this order:
   * Statements that change no definition count for nothing: rows, grants, comments, transactions, `ANALYZE`, and
     what only creates something new or something PixelVyne does not migrate (types, materialized views, temporary
-    tables, synonyms, `ALTER INDEX`, `ALTER ... COMPILE`).
+    tables, synonyms, `ALTER ... COMPILE`). Also a plain `CREATE INDEX` on columns, `RENAME CONSTRAINT`,
+    `ALTER TRIGGER ... ENABLE` of a trigger that is not created `DISABLE`d, `ALTER SESSION` with only settings that
+    change no definition (NLS formats, language, `EVENTS`, parallel DML; not `CURRENT_SCHEMA` or
+    `NLS_LENGTH_SEMANTICS`), and `@file` without parameters when that file is in the upload.
   * `ALTER` or `DROP` of a table, view, sequence, trigger, routine or package, `RENAME`, and `CREATE [UNIQUE |
     BITMAP | MULTIVALUE] INDEX` change the object they name. So does an object that was read only in part. What
-    changes a package changes its routines. A `DROP` before the `CREATE` in the same file is the usual clean-up and
-    counts for nothing, as does a name that is not in the upload (unless the upload has synonyms: then any object).
+    changes a package changes its routines. `DROP` and `ALTER INDEX` change the table of a unique, bitmap or
+    expression index that the upload creates.
+  * A `DROP` that certainly runs before the `CREATE` is the usual clean-up and counts for nothing: earlier in the
+    same file, in a file that a script of the upload runs first, or, when no script runs either file, in a file of
+    the same folder with a lower leading number (`00_drop.sql`, `01_tables.sql`).
+  * A name that is not in the upload counts for nothing (unless the upload has synonyms: then any object). But when
+    the upload has nothing of the schema that the statement names, an object of that name is taken to be meant.
+  * A `REFERENCES` in such a statement also concerns the referenced table: that table keeps its result, and code
+    that deletes from it or updates its key needs the sign-off.
   * Everything else can change anything: an anonymous block, `EXEC`, `CALL`, `@script`, `CONNECT`, `DEFINE`,
-    `ALTER SESSION`, a statement PixelVyne does not know. Then every object of the upload needs the sign-off.
+    other `ALTER SESSION`, a statement PixelVyne does not know. Then every object of the upload needs the sign-off.
   * When a statement of the second kind names no object that can be read, the upload is refused.
   * What depends on such an object, in any way that would block it had the object failed, is still converted and
     tested, and also ends `passed_needs_review` at best, naming the object. Everything else is untouched.

@@ -170,6 +170,7 @@ class Analysis:
     readiness: ReadinessReport
     routes: dict = None          # object_id -> Route, from the dialect's detect
     changed: dict = field(default_factory=dict)   # Detection.changed
+    later_keys: tuple = ()                        # Detection.later_keys
 
     @property
     def objects(self) -> list:
@@ -185,7 +186,8 @@ def analyse(sources: list[SourceFile], dialect: SourceDialect = ORACLE) -> Analy
     parsed = dialect.parse({s.name: s.text for s in sources})
     graph = analyze_dependencies(parsed.objects)
     found = dialect.detect(parsed, graph)
-    return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes, dict(found.changed))
+    return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes, dict(found.changed),
+                    found.later_keys)
 
 
 def sign_offs(analysis: Analysis, reach=None) -> dict[str, str]:
@@ -194,19 +196,26 @@ def sign_offs(analysis: Analysis, reach=None) -> dict[str, str]:
     from app.migration.unverified import dependant_reason, own_reason
 
     changed = analysis.changed
-    if not changed:
+    # a table that is in no file can hold a key to one that is: it is a root too
+    roots_said = {key.table: said for key, said in analysis.later_keys} | changed
+    if not roots_said:
         return {}
     kinds = {o.object_id: o.type.value for o in analysis.objects}
     found = {i: own_reason(said, kinds[i]) for i, said in changed.items()}
     rest = kinds.keys() - changed.keys()
     if rest:
-        reach = reach or with_unseen_uses(analysis.objects, analysis.graph, analysis.parsed.joined_words)
+        reach = reach or _reach(analysis)
         roots: dict[str, set[str]] = defaultdict(set)
-        for root in changed:
+        for root in roots_said:
             for user in rest & failure_paths(reach, root).keys():
                 roots[user].add(root)
-        found |= {i: dependant_reason(r, changed) for i, r in roots.items()}
+        found |= {i: dependant_reason(r, roots_said) for i, r in roots.items()}
     return found
+
+
+def _reach(analysis: Analysis):
+    return with_unseen_uses(analysis.objects, analysis.graph, analysis.parsed.joined_words,
+                            [key for key, _ in analysis.later_keys])
 
 
 def with_sign_off(run: RepairRun, why: str | None) -> RepairRun:
@@ -366,8 +375,7 @@ class PipelineEngine:
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}
         failed: dict[str, tuple[ObjectStatus, dict]] = {}   # G5 roots: status, and the paths to what they block
         # A table set aside also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades.
-        reach = with_unseen_uses(objects, graph, analysis.parsed.joined_words) \
-            if set_aside or analysis.changed else graph
+        reach = _reach(analysis) if set_aside or analysis.changed or analysis.later_keys else graph
         # An unread statement can have changed an object: neither it nor what uses it may end plain passed (30 Dec)
         needs_sign_off = sign_offs(analysis, reach)
         schema_result = _schema_sign_offs(schema_result, needs_sign_off, analysis.changed)
