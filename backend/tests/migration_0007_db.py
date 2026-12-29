@@ -116,7 +116,9 @@ class Db:
                             f"{uuid.uuid4().hex[:8]}@example.com")[0][0])
 
     def event(self, project: str, detail: Any, *, action: str = "schema_map_changed", user: str | None = None,
-              actor: str = "e@example.com", target_type: str = "project") -> None:
+              actor: str | None = None, target_type: str = "project") -> None:
+        if actor is None:                  # as the application writes it: the user's own email
+            actor = self.sql("SELECT email FROM users WHERE id = %s", user)[0][0] if user else "e@example.com"
         self.sql("INSERT INTO audit_events (id, user_id, actor, action, target_type, target_id, detail) VALUES "
                  "(gen_random_uuid(), %s, %s, %s, %s, %s, %s::jsonb)", user, actor, action, target_type, project,
                  json.dumps(detail))

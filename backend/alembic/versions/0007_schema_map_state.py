@@ -169,29 +169,52 @@ def _recover(conn: Any, project_id: Any) -> tuple[dict[str, str] | None, str, di
 # ------------------------------------------------------------------ recorded decisions
 
 def _recorded(event: Any) -> tuple[dict[str, str] | None, str, int] | None:
-    """(map, state, version) that a project's latest decision event holds, or None if it is not usable."""
+    """(map, state, version) that a project's latest decision event holds, or None if it cannot be trusted:
+    it must have exactly the shape and the actor that the code writing this kind of event gives it."""
     detail = event.detail if isinstance(event.detail, dict) else {}
-    version = detail.get("version")
+    version, state = detail.get("version"), detail.get("state")
     if event.target_type != "project" or type(version) is not int or not 0 < version < 2**31 - 1:
         return None
-    stored = detail.get({ACTION: "new_map", "project_created": "schema_map"}.get(event.action, "after"))
-    if "state" in detail:
-        state = detail["state"]
-        if state == MISSING and stored is None:
-            return None, MISSING, version
-        if state in (ESTABLISHED, UNVERIFIED) and _canonical(stored) is not None:
-            return stored, state, version
-        return None
-    # Code at 0006 recorded an engineer's change with no state. It counts only in the exact shape it had.
+    signed_in = event.user_id is not None and event.actor == event.email
+    person = signed_in or (event.user_id is None and event.actor == "local-developer")       # logins off
+    texts = {key for key, value in detail.items() if isinstance(value, str) and value.strip()}
     before = detail.get("before")
-    if (event.action == "schema_map_changed" and event.user_id is not None and (event.actor or "").strip()
-            and version > 1 and isinstance(before, dict) and before
-            and all(isinstance(v, str) for v in before.values()) and _canonical(stored) is not None):
-        return stored, ESTABLISHED, version
-    return None
+    was_a_map = isinstance(before, dict) and bool(before) and all(isinstance(v, str) for v in before.values())
+    if event.action == ACTION:
+        stored = detail.get("new_map")
+        trusted = (event.user_id is None and event.actor == ACTOR and {"origin", "reason"} <= texts
+                   and {"case", "previous_map"} <= set(detail) and isinstance(detail.get("evidence"), dict))
+    elif event.action == "project_created":
+        stored = detail.get("schema_map")
+        trusted = person and version == 1 and {"name", "source"} <= texts and state != UNVERIFIED
+    else:
+        stored = detail.get("after")
+        if "state" in detail:
+            trusted = (person and version > 1 and state == ESTABLISHED
+                       and (was_a_map if detail.get("previous_state") in (ESTABLISHED, UNVERIFIED) else
+                            before is None and detail.get("previous_state") == MISSING)
+                       and ("reason" in texts or event.action == "schema_map_changed"))
+        else:             # code at 0006 recorded an engineer's change with no state
+            state = ESTABLISHED
+            trusted = event.action == "schema_map_changed" and signed_in and version > 1 and was_a_map
+    if not trusted:
+        return None
+    if state == MISSING and stored is None:
+        return None, MISSING, version
+    return (stored, state, version) if state in (ESTABLISHED, UNVERIFIED) and _canonical(stored) is not None else None
 
 
-# ------------------------------------------------------------------ upgrade
+def _latest_events(conn: Any) -> dict[str, Any]:
+    """Each project's latest decision event. A creation event without a state is none: code before 0007
+    wrote it. Equal times: the higher version."""
+    return {e.target_id: e for e in conn.execute(sa.text(
+        "SELECT DISTINCT ON (target_id) e.id, at, user_id, email, actor, action, target_type, target_id, detail "
+        "FROM audit_events e LEFT JOIN users u ON u.id = e.user_id "
+        "WHERE action IN (:repair, 'schema_map_confirmed', 'schema_map_changed') "
+        "OR (action = 'project_created' AND coalesce(detail, '{}'::jsonb) ? 'state') "
+        "ORDER BY target_id, at DESC, CASE WHEN jsonb_typeof(detail->'version') = 'number' "
+        "THEN (detail->>'version')::numeric END DESC NULLS LAST, e.id"), {"repair": ACTION})}
+
 
 def _column_default(conn: Any) -> Any:
     """The map 0006 put in every row when it made the column: the column's default. None once 0007 dropped it."""
@@ -204,6 +227,32 @@ def _column_default(conn: Any) -> Any:
     except ValueError:
         return None
 
+
+def _explained(p: Any, record: tuple[dict[str, str] | None, str, int], column_default: Any) -> bool:
+    """The current map is the recorded one, or the default of a column that 0006 made again."""
+    return _same(p.schema_map, record[0]) or (p.schema_map_version == 1 and p.schema_map == column_default)
+
+
+def unrecorded_maps(conn: Any) -> str | None:
+    """The projects that keep the database from going below 0006, or None (alembic/env.py asks). That deletes the maps, and 0006
+    would later make the column again with its default: a change with no trusted record would be gone, and an
+    older record would come back. A default that nobody changed may go."""
+    events, column_default = _latest_events(conn), _column_default(conn)
+    lost = []
+    for p in conn.execute(sa.text("SELECT id, name, schema_map, schema_map_version FROM projects "
+                                  "WHERE schema_map IS NOT NULL ORDER BY name, id")):
+        event = events.get(str(p.id))
+        record = _recorded(event) if event is not None else None
+        untouched = p.schema_map_version == 1 and list((p.schema_map or {}).values()) == ["public"]
+        if not (_explained(p, record, column_default) if record else untouched):
+            lost.append(f"{p.name} ({p.id})")
+    if not lost:
+        return None
+    more = f"; and {len(lost) - 20} more" if len(lost) > 20 else ""
+    return f"the schema map of {len(lost)} project(s) whose current map has no trusted record: {'; '.join(lost[:20])}{more}"
+
+
+# ------------------------------------------------------------------ upgrade
 
 def _database_evidence(conn: Any) -> dict[str, Any]:
     one_version = conn.scalar(sa.text("SELECT count(*) FROM alembic_version")) == 1
@@ -248,8 +297,7 @@ def _decide(conn: Any, p: Any, event: Any, db: dict[str, Any]) -> dict[str, Any]
         if record is None:
             return kept("preserved", "unusable_record", "Its last recorded decision does not hold a usable map, so the "
                         "current map is kept and an engineer must confirm it.")
-        made_again = p.schema_map_version == 1 and p.schema_map == db["column_default"]
-        if not _same(p.schema_map, record[0]) and not made_again:
+        if not _explained(p, record, db["column_default"]):
             return kept("preserved", "changed_after_its_record", "The map is not the one last recorded, and nothing "
                         "recorded explains it, so it is kept and an engineer must confirm it.")
         return decided("restored", "recorded_decision", "Restored from its last recorded decision.", *record)
@@ -283,13 +331,7 @@ def upgrade() -> None:
     conn.execute(sa.text("LOCK TABLE projects, migration_runs IN ACCESS EXCLUSIVE MODE"))
     conn.execute(sa.text("LOCK TABLE fix_verifications, audit_events IN SHARE ROW EXCLUSIVE MODE"))
     database = _database_evidence(conn)
-    # A creation event without a state is no decision: code before 0007 wrote it. Equal times: the higher version.
-    events = {e.target_id: e for e in conn.execute(sa.text(
-        "SELECT DISTINCT ON (target_id) id, at, user_id, actor, action, target_type, target_id, detail FROM audit_events "
-        "WHERE action IN (:repair, 'schema_map_confirmed', 'schema_map_changed') "
-        "OR (action = 'project_created' AND coalesce(detail, '{}'::jsonb) ? 'state') "
-        "ORDER BY target_id, at DESC, CASE WHEN jsonb_typeof(detail->'version') = 'number' "
-        "THEN (detail->>'version')::numeric END DESC NULLS LAST, id"), {"repair": ACTION})}
+    events = _latest_events(conn)
     projects = conn.execute(sa.text(
         "SELECT id, created_at, schema_map, schema_map_version, "
         "coalesce(xmin = (SELECT max(xmin::text)::xid FROM alembic_version HAVING count(*) = 1), false) AS xmin_match "

@@ -71,6 +71,11 @@ _WHY = {
     "0006": "Downgrade refused: going below revision 0006 deletes the schema map of {n} run(s), and they cannot be "
             "worked out again. Nothing was changed.",
 }
+_PURGE = ("Refused: stamp --purge forgets the revision first, so what it goes below cannot be checked, and this database "
+          "holds {what}. Stamp without --purge, or to the newest revision. Nothing was changed.")
+_UNRECORDED: list[str] = []         # the projects whose current map has no trusted record, as 0007 names them
+_WHY_UNRECORDED = ("Downgrade refused: going below revision 0006 deletes {what}. Upgrade to 0007 and set or confirm "
+                   "each map first. Nothing was changed.")
 _OFFLINE = ("Refused: an offline (--sql) downgrade through revision {r} cannot check what it would delete. Run the "
             "downgrade against the database instead. No SQL was written.")
 
@@ -90,9 +95,11 @@ def _refuse_purge(connection) -> None:
     target = context.get_revision_argument()
     if target and [r.revision for r in context.script.get_revisions(target)] == [context.get_head_revision()]:
         return
-    for revision, count in _LOSS.items():
-        if count:
-            raise CommandError(_WHY[revision].format(n=count))
+    if _UNRECORDED:
+        raise CommandError(_PURGE.format(what=_UNRECORDED[0]))
+    for revision, what in (("0006", "the schema map of {n} run(s)"), ("0004", "{n} schema-map decision(s)")):
+        if _LOSS[revision]:
+            raise CommandError(_PURGE.format(what=what.format(n=_LOSS[revision])))
     _refuse_below_0007(connection, context.script)
 
 
@@ -106,6 +113,8 @@ def _count_what_a_downgrade_would_lose(connection) -> None:
 
     with _bounded("A table stayed in use for {s} s, so the migration gave up. Stop the API and the "
                   "worker, then run it again."):
+        if has("projects", "schema_map"):      # first, in the order in which the API writes them
+            connection.execute(text("LOCK TABLE projects IN SHARE MODE"))
         if has("audit_events", "action"):
             connection.execute(text("LOCK TABLE audit_events IN SHARE MODE"))
             _LOSS["0004"] = connection.execute(text(
@@ -116,6 +125,8 @@ def _count_what_a_downgrade_would_lose(connection) -> None:
             connection.execute(text("LOCK TABLE migration_runs IN SHARE MODE"))
             _LOSS["0006"] = connection.execute(text(
                 "SELECT count(*) FROM migration_runs WHERE schema_map IS NOT NULL")).scalar()
+        if has("projects", "schema_map"):
+            _UNRECORDED.extend(filter(None, [context.script.get_revision("0007").module.unrecorded_maps(connection)]))
 
 
 def _taken_back(step) -> tuple[str, ...]:
@@ -135,6 +146,8 @@ def _refuse_loss(*, ctx, step, **_) -> None:
                 _refuse_below_0007(ctx.connection, step.revision_map)
             if _LOSS.get(revision):
                 raise CommandError(_WHY[revision].format(n=_LOSS[revision]))
+            if revision == "0006" and _UNRECORDED:
+                raise CommandError(_WHY_UNRECORDED.format(what=_UNRECORDED[0]))
 
 
 def _refuse_offline_loss(*, step, **_) -> None:

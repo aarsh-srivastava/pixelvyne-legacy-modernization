@@ -634,6 +634,90 @@ def test_G4_stamp_cannot_step_over_the_guard(db):
     db.alembic("stamp", "head")                                                # nothing goes back: allowed
 
 
+HR_NEW = {**LEGACY, "hr": "hr_new"}
+
+
+@pytest.mark.parametrize("before", ["recorded at 0006", "recorded by 0007", "no event at all", "unusable event"])
+def test_G2_no_way_below_0006_while_a_map_has_no_record(db, before):
+    """Below 0006 the column is made again with a default, and the older record would come back established."""
+    db.old("upgrade", "0006")
+    project, untouched, user = db.project("Lost change", LEGACY), db.project("Untouched", LEGACY), db.user()
+    if before.startswith("recorded"):
+        db.old_put(project, HR, user=user)
+    if before == "recorded by 0007":
+        db.sql("DELETE FROM projects WHERE id = %s", untouched)                 # it would be unverified
+        db.alembic("upgrade", "head")
+        db.alembic("downgrade", "0006")
+    version = db.old_put(project, HR_NEW, user=user, event=False)
+    if before == "unusable event":
+        db.event(project, {"after": HR_NEW, "version": version}, user=user)
+    texts = ("going below revision 0006", "1 project(s)", f"Lost change ({project})")
+    for verb, target in [("downgrade", "0005"), ("downgrade", "-1"), ("downgrade", "base"), ("stamp", "0005"), ("stamp", "base")]:
+        _refused(db, verb, target, *texts)
+    was = db.sha()
+    for target in ("0005", "base"):
+        with pytest.raises(CommandError, match="Nothing was changed") as caught:
+            _purge(db, target)
+        assert f"Lost change ({project})" in str(caught.value) and (db.sha(), db.revision()) == (was, "0006")
+    db.alembic("upgrade", "head")
+    assert db.state(project) == (HR_NEW, UNVERIFIED, version)
+
+
+def test_G2_a_recorded_map_and_an_untouched_default_still_go_below_0006(db):
+    db.old("upgrade", "0006")
+    recorded = db.project("recorded", LEGACY)
+    db.project("untouched", LEGACY)
+    db.old_put(recorded, HR, user=db.user())
+    db.alembic("downgrade", "0005")
+    db.alembic("upgrade", "0006")                                              # made again, not touched since
+    db.alembic("downgrade", "0005")
+    db.alembic("upgrade", "head")
+    assert db.state(recorded) == (HR, ESTABLISHED, 2)
+
+
+REPAIR = {"case": 4, "origin": "x", "reason": "x", "previous_map": LEGACY, "new_map": HR, "state": ESTABLISHED,
+          "version": 2, "evidence": {}}
+CHANGE = {"before": LEGACY, "after": HR, "previous_state": UNVERIFIED, "state": ESTABLISHED, "version": 2, "reason": "x"}
+CREATED = {"name": "p", "schema_map": HR, "state": ESTABLISHED, "version": 1, "source": "x"}
+
+
+@pytest.mark.parametrize("action, detail, more, trusted", [
+    ("schema_map_repair", REPAIR, {"actor": "migration 0007"}, True),
+    ("schema_map_repair", REPAIR, {"actor": "nobody"}, False),
+    ("schema_map_repair", REPAIR, {"actor": "migration 0007", "user": True}, False),
+    ("schema_map_repair", {**REPAIR, "evidence": None}, {"actor": "migration 0007"}, False),
+    ("schema_map_changed", CHANGE, {"user": True}, True),
+    ("schema_map_changed", CHANGE, {"actor": "local-developer"}, True),            # logins off
+    ("schema_map_changed", CHANGE, {"actor": "nobody"}, False),
+    ("schema_map_changed", CHANGE, {"actor": "nobody", "user": True}, False),
+    ("schema_map_changed", CHANGE, {"actor": "migration 0007"}, False),
+    ("schema_map_changed", {**CHANGE, "version": 1}, {"user": True}, False),
+    ("schema_map_changed", {**CHANGE, "state": UNVERIFIED}, {"user": True}, False),
+    ("schema_map_changed", {**CHANGE, "before": "x"}, {"user": True}, False),
+    ("schema_map_confirmed", CHANGE, {"user": True}, True),
+    ("schema_map_confirmed", {**CHANGE, "reason": None}, {"user": True}, False),
+    ("schema_map_confirmed", CHANGE, {"actor": "nobody"}, False),
+    ("project_created", CREATED, {"actor": "local-developer"}, True),
+    ("project_created", CREATED, {"actor": "nobody"}, False),
+    ("project_created", {**CREATED, "version": 2}, {"user": True}, False),
+])
+def test_M2_every_kind_of_record_needs_its_exact_shape_and_actor(db, action, detail, more, trusted):
+    db.old("upgrade", "0006")
+    project = db.project("p", HR)
+    if more.get("user"):
+        more = {**more, "user": db.user()}
+    db.event(project, detail, action=action, **more)
+    db.alembic("upgrade", "head")
+    assert db.state(project)[:2] == (HR, ESTABLISHED if trusted else UNVERIFIED)
+
+
+def test_G4_a_refused_purge_does_not_name_a_revision_it_would_not_go_below(db):
+    _one_decision(db)
+    with pytest.raises(CommandError, match="stamp --purge") as caught:
+        _purge(db, "0006")
+    assert "0004" not in str(caught.value) and "2 schema-map decision(s)" in str(caught.value)
+
+
 def _purge(db: Db, revision: str) -> None:
     from alembic import command
 

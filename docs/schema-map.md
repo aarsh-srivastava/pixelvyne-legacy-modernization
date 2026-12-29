@@ -44,7 +44,8 @@ Revision 0006 gave every project a default map that nothing had shown to be righ
 project once, from the database alone, and records why (`audit_events`, action `schema_map_repair`):
 
 * A recorded change or confirmation is restored. If the current map is another one that no record explains, the
-  record of a change was lost: the current map is kept, unverified.
+  record of a change was lost: the current map is kept, unverified. A record counts only in the exact shape, and
+  with the exact actor, that the application or 0007 writes.
 * A project 0006 wrote gets `{schema: public}`, unverified, if its runs without a snapshot show exactly one
   schema. Otherwise its map is missing, and the old map is kept in the audit entry.
 * Every other project keeps its map, unverified.
@@ -56,7 +57,7 @@ These commands would lose data or let older code use an unconfirmed map, so they
 | Command | Refused while |
 |---|---|
 | downgrade 0007 to 0006, or `alembic stamp 0006` | any project is missing or unverified (they are named) |
-| downgrade below 0006 | any run holds a snapshot |
+| downgrade or stamp below 0006 | any run holds a snapshot, or the current map of any project has no trusted record (they are named; a default nobody changed may go) |
 | downgrade below 0004 | any map decision is recorded in `audit_events` |
 | `alembic stamp --purge` to anything but the newest revision | any of the above holds |
 | `--sql` scripts through 0007, or down through 0006 or 0004 | always: a script cannot check the data |
