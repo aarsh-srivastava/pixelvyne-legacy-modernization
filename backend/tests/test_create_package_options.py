@@ -170,3 +170,25 @@ def test_a_header_that_cannot_be_read_refuses_the_upload_cleanly():
 def test_a_whole_run_of_a_package_with_options():
     ends = statuses(run({"p.sql": upload("CREATE EDITIONABLE PACKAGE", options=" AUTHID DEFINER")}))
     assert ends == {"package:legacy.p": "not_converted", F: "passed"}
+
+
+@pytest.mark.parametrize("options", ["", " AUTHID CURRENT_USER", " NOSUCH"])
+@pytest.mark.parametrize("spec, body", [
+    ("CREATE PACKAGE IF NOT EXISTS", "CREATE PACKAGE BODY"), ("CREATE PACKAGE", "CREATE PACKAGE BODY IF NOT EXISTS"),
+    ("CREATE EDITIONABLE PACKAGE IF NOT EXISTS", "CREATE PACKAGE BODY IF NOT EXISTS"),
+    ("create or replace package /* 23ai */ if\nnot -- x\n exists", "CREATE PACKAGE BODY"), ("CREATE PACKAGE IF NOT EXISTS", None)])
+@pytest.mark.parametrize("name", ["p", '"P"', "legacy.p"])
+def test_if_not_exists_refuses_the_upload(spec, body, name, options):
+    """The parser takes such a package as one called "if", so nothing of its real header would be known."""
+    text = f"{spec} {name}{options} AS\n  g NUMBER := 1;\n  FUNCTION f RETURN NUMBER;\nEND p;\n/\n"
+    if body:
+        text += f"{body} {name} AS\n  FUNCTION f RETURN NUMBER IS\n  BEGIN\n    RETURN g;\n  END f;\nEND p;\n/\n"
+    with pytest.raises(MigrationInputError, match="IF NOT EXISTS"):
+        read(text)
+
+
+@pytest.mark.parametrize("text", [
+    "-- CREATE PACKAGE IF NOT EXISTS p\n", "/* CREATE PACKAGE BODY IF NOT EXISTS p AS */\n",
+    "CREATE PROCEDURE z IS\nBEGIN\n  DBMS_OUTPUT.PUT_LINE('CREATE PACKAGE IF NOT EXISTS p AS');\nEND z;\n/\n"])
+def test_if_not_exists_in_a_comment_or_string_refuses_nothing(text):
+    assert read(text + upload()).routes[F].value == "rules"

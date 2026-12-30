@@ -285,6 +285,8 @@ _PKG_HEADER = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE(?:\s+(BODY)(?![\w$#]))?"
     rf"(?:\s+|(?=\"))(?:{_HEADER_ID}\s*\.\s*)?({_HEADER_ID})"
     r"((?:\"[^\"]*\"|(?!(?<![\w$#])(?:AS|IS)(?![\w$#]))[^;\"])*)(?<![\w$#])(?:AS|IS)(?![\w$#])", re.I)
+#: Oracle 23ai. The parser takes "IF" as the package's name, so its real name, options and variables would be lost.
+_PKG_IF_NOT_EXISTS = re.compile(r"\bPACKAGE(?:\s+BODY)?\s+IF\s+NOT\s+EXISTS(?![\w$#])", re.I)
 _ACCESSOR = rf"(?:(?:FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+)?(?:{_HEADER_ID}\s*\.\s*)?{_HEADER_ID}"
 #: The options Oracle takes in a specification. A body takes SHARING only.
 _PKG_OPTION = re.compile(
@@ -383,6 +385,9 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
     names = [m.group(2).strip('"').lower() for m in _PKG_HEADER.finditer(masked)]
     if not names:
         raise MigrationInputError("a CREATE PACKAGE statement has a header PixelVyne cannot read. Nothing was migrated.")
+    if _PKG_IF_NOT_EXISTS.search(masked):
+        raise MigrationInputError("PixelVyne cannot read CREATE PACKAGE IF NOT EXISTS yet. Remove IF NOT EXISTS from the statement "
+                                  "and upload the file again. Nothing was migrated.")
     name = names[0]
     sections = _sections(masked)
     problem, accessible = _options(masked)
