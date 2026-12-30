@@ -149,9 +149,11 @@ def test_novalidate_foreign_keys_stay_not_valid_and_are_noted():
     assert any("NOVALIDATE" in n for n in plan.notes["table:legacy.c"])
 
 
-def test_a_check_constraint_is_noted_as_not_created_yet():
+def test_a_check_constraint_is_created_and_one_without_a_rule_refuses_the_table():
     plan = _plan("CREATE TABLE t (id NUMBER, qty NUMBER CHECK (qty > 0));", ["table:legacy.t"])
-    assert any("CHECK constraint(s) are not created yet" in n for n in plan.notes["table:legacy.t"])
+    assert "CHECK (qty > 0)" in plan.statements[0] and not plan.notes
+    plan = _plan("CREATE TABLE t (id NUMBER, qty NUMBER CHECK (MOD(qty, 2) = 0));", ["table:legacy.t"])
+    assert "CHECK (MOD(qty, 2) = 0) has no rule" in plan.refused["table:legacy.t"] and not plan.tables
 
 
 # ---------------------------------------------------------------- against PostgreSQL

@@ -42,11 +42,25 @@ dc()   { docker compose -p "$P" "$@"; }
 cid()  { dc ps -q "$1"; }
 health() { docker inspect -f '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' "$(cid "$1")" 2>/dev/null; }
 restarts() { docker inspect -f '{{.RestartCount}}' "$(cid "$1")" 2>/dev/null; }
-http() { curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" 2>/dev/null || echo 000; }
+http() { local code; code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 5 "$1" 2>/dev/null) || code=000; echo "$code"; }
 wait_health() {  # service wanted-status seconds
   local s=$1 want=$2 limit=$3 t=0
   while [ $t -lt "$limit" ]; do [ "$(health "$s")" = "$want" ] && return 0; sleep 5; t=$((t + 5)); done
   return 1
+}
+lan_check() {  # address port: only a refused connection proves that the port is not open there
+  [ -n "$1" ] || { say "SKIP  no network address found for the network check"; return; }
+  local out code connected reason
+  # -w: the HTTP status and the time to connect, which stays 0 when no connection was made. The reason
+  # for a failure is only in curl's messages (its exit status is 7 for "refused" and "no route" alike).
+  out=$(LC_ALL=C curl -sSv --noproxy '*' -o /dev/null -w '\nprobe %{http_code} %{time_connect}\n' --max-time 5 \
+        "http://$1:$2/api/v1/health" 2>&1)
+  read -r code connected <<< "$(sed -n 's/^probe //p' <<< "$out")"
+  reason=$(sed -n 's/^\* .* failed: //p; s/^\* Immediate connect fail for .*: //p; s/^curl: //p' <<< "$out" | head -n 1)
+  if [ "${code:-000}" != 000 ]; then fail "the API answered $code on $1"
+  elif [[ "$connected" == *[1-9]* ]]; then fail "port $2 accepted a connection on $1"
+  elif [ "$reason" = "Connection refused" ]; then pass "the API does not answer on the network address $1 (connection refused)"
+  else say "SKIP  the network address $1 could not be checked: ${reason:-no result from curl}"; fi
 }
 cleanup() {
   if [ $KEEP -eq 0 ]; then say "cleaning up the pvsmoke stack"; dc down -v --remove-orphans >/dev/null 2>&1; fi
@@ -66,10 +80,18 @@ done
 if [ ! -f .env ]; then cp .env.example .env; CREATED_ENV=1; say "no .env: using a copy of .env.example (removed at the end)"; fi
 grep -q "^PV_ENV=development" .env || { fail ".env must have PV_ENV=development for this test"; exit 1; }
 
-say "1. start the stack (the first time this builds images and pulls Oracle: several minutes)"
-dc up -d --build >>"$RESULT" 2>&1 || { fail "docker compose up"; exit 1; }
+say "1. start the stack on an empty database, then migrate it (the first time this builds images and pulls Oracle: several minutes)"
+dc build >>"$RESULT" 2>&1 || { fail "docker compose build"; exit 1; }
+dc up -d >>"$RESULT" 2>&1 || { fail "docker compose up"; exit 1; }
+t=0; while [ $t -lt 120 ] && [ "$(http $API/api/v1/health)" != 200 ]; do sleep 3; t=$((t + 3)); done
+[ "$(http $API/api/v1/health)" = 200 ] && pass "before the migration the api is alive" || fail "/api/v1/health before the migration"
+[ "$(http $API/api/v1/health/ready)" = 503 ] && pass "and not ready (503)" || fail "/api/v1/health/ready did not answer 503"
+[ "$(http $API/api/v1/projects)" = 503 ] && pass "and serves nothing (503)" || fail "/api/v1/projects did not answer 503"
+t=0; while [ $t -lt 60 ] && [ "$(restarts worker)" = 0 ]; do sleep 3; t=$((t + 3)); done
+[ "$(restarts worker)" != 0 ] && pass "and the worker does not start" || fail "the worker did not refuse the empty database"
+dc run --rm -T api alembic upgrade head >>"$RESULT" 2>&1 || { fail "alembic upgrade head"; exit 1; }
 if wait_health api healthy 600 && wait_health worker healthy 600; then
-  pass "api and worker became healthy (oracle was: $(health oracle))"
+  pass "after it api and worker became healthy without a restart by hand (oracle was: $(health oracle))"
 else
   fail "api ($(health api)) or worker ($(health worker)) did not become healthy within 10 minutes"
 fi
@@ -83,12 +105,7 @@ for svc in "api 8000 $PV_API_PORT" "app-db 5432 $PV_APP_DB_PORT" "target-db 5432
 done
 LAN=$(hostname -I 2>/dev/null | awk '{print $1}')
 [ -z "$LAN" ] && LAN=$(ipconfig getifaddr en0 2>/dev/null || true)
-if [ -n "$LAN" ]; then
-  code=$(http "http://$LAN:$PV_API_PORT/api/v1/health")
-  [ "$code" = "000" ] && pass "the API does not answer on the network address $LAN" || fail "the API answered $code on $LAN"
-else
-  say "SKIP  no network address found for the network check"
-fi
+lan_check "$LAN" "$PV_API_PORT"
 
 say "3. health and readiness"
 [ "$(http $API/api/v1/health)" = 200 ] && pass "/api/v1/health 200" || fail "/api/v1/health"
