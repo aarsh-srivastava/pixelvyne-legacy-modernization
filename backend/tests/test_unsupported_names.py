@@ -497,6 +497,40 @@ def test_a_declared_column_of_the_table_the_statement_names_stops_nothing(code):
     assert names(NAMES + code) == set()
 
 
+#: A join condition that uses "Emp Name" of table people where Oracle does not see that table.
+FORWARD_JOINS = (
+    'emp a JOIN emp b ON "Emp Name" = 1 JOIN people p ON 1 = 1', 'emp a JOIN emp b ON a.id = b.id AND ("Emp Name" = 1) CROSS JOIN people',
+    'emp a JOIN emp b ON NVL("Emp Name", 1) = 1 LEFT OUTER JOIN people p ON p.id = a.id', 'emp a JOIN emp b ON "Emp Name" = 1, people',
+    'people p, emp a JOIN emp b ON "Emp Name" = 1', 'people p JOIN (emp a JOIN emp b ON "Emp Name" = 1) ON p.id = a.id',
+    '(emp a JOIN emp b ON "Emp Name" = 1) JOIN people p ON p.id = a.id',
+    'emp a JOIN emp b ON EXISTS (SELECT 1 FROM emp c WHERE c.id = "Emp Name") JOIN people p ON 1 = 1',
+    'emp a JOIN emp b ON a.id IN (SELECT MAX("Emp Name") FROM emp) JOIN people p ON 1 = 1',
+    'emp a JOIN emp b ON CASE WHEN "Emp Name" = 1 THEN 1 END = 1 JOIN people p ON 1 = 1',
+    'people "P x", emp a JOIN emp b ON "P x".id = 1', 'emp a JOIN emp b ON "P x".id = 1 JOIN people "P x" ON 1 = 1')
+JOINS = (
+    'emp a JOIN people p ON "Emp Name" = 1', 'people p JOIN emp a ON p.id = a.id AND NVL("Emp Name", 1) = 1 JOIN emp b ON "Emp Name" = 2',
+    'emp z, people p JOIN emp a ON ("Emp Name" = 1)', 'emp a JOIN (emp b JOIN people p ON "Emp Name" = 1) ON "Emp Name" = 2',
+    'emp a JOIN emp b ON a.id IN (SELECT MAX("Emp Name") FROM people)',
+    'people p JOIN emp b ON EXISTS (SELECT 1 FROM emp c WHERE c.id = "Emp Name")',
+    'emp a JOIN emp b ON a.id = b.id JOIN people p ON p.id = a.id WHERE "Emp Name" = 1',
+    'emp z, people "P x" JOIN emp a ON "P x".id = a.id', 'emp a JOIN emp b ON a.id IN (SELECT "P x".id FROM people "P x")')
+
+
+@pytest.mark.parametrize("joined", FORWARD_JOINS)
+def test_a_join_condition_sees_no_table_outside_its_join_or_after_it(joined):
+    """PostgreSQL refuses such SQL only when it runs, so the object must not pass."""
+    query = f"SELECT 1 INTO v FROM {joined};"
+    code = proc("a", query, "v NUMBER;") + proc("b", "a;") + proc("c", "NULL;")
+    assert names(NAMES + code) == {"a", "b"}
+    assert names(NAMES + f"CREATE VIEW w AS SELECT 1 x FROM {joined};\n") == {"w"}
+    assert names(NAMES + proc("a", f"UPDATE emp SET x = (SELECT 1 FROM {joined});")) == {"a"}
+
+
+@pytest.mark.parametrize("joined", JOINS)
+def test_a_join_condition_sees_the_tables_of_its_join(joined):
+    assert names(NAMES + proc("a", f"SELECT 1 INTO v FROM {joined};", "v NUMBER;")) == set()
+
+
 @pytest.mark.parametrize("code, reached", [
     (proc("a", 'v := "Emp Name";', "v NUMBER;"), {"a"}),                                     # no SQL, so no column
     (proc("a", 'SELECT "Emp Name"(1) INTO v FROM people;', "v NUMBER;"), {"a"}),

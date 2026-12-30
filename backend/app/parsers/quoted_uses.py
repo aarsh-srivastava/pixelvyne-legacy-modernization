@@ -8,13 +8,13 @@ object too many. So the code below lists the proofs; anything it does not know i
 An alias or a column holds only inside the SQL statement that has it, from its first keyword to its own end, and there
 only where Oracle sees it: in its own SELECT, UPDATE, DELETE or MERGE and in the queries inside that, not in a sibling
 in the FROM clause, in a WITH query, in another part of a UNION, or in the PL/SQL around it. A declaration does not see
-its own name: ``"My T" "My T"%ROWTYPE`` takes "My T" from outside.
+its own name: ``"My T" "My T"%ROWTYPE`` takes "My T" from outside. An ON sees only the tables of its own join that stand before it.
 """
 
 from __future__ import annotations
 
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
 from app.contracts import normalize_identifier
@@ -50,18 +50,46 @@ def is_supported(written: str) -> bool:
 
 
 @dataclass
+class _Join:
+    """The tables joined so far in one item of a FROM list: all that an ON there can use."""
+
+    tables: set[str] = field(default_factory=set)
+    columns: set[str] = field(default_factory=set)
+
+
+@dataclass
 class _Scope:
     """One SELECT, UPDATE, ... : its tables' names and aliases, seen from the queries inside it too."""
 
     parent: _Scope | None = None
     tables: set[str] = field(default_factory=set)
     columns: set[str] = field(default_factory=set)     # of its tables that are in the upload
+    join: _Join = field(default_factory=_Join)
+    in_on: bool = False                                # now, inside an ON of its own
 
-    def sees(self, name: str) -> bool:
-        return name in self.tables or (self.parent is not None and self.parent.sees(name))
+    def add(self, name: str, columns: Iterable[str] = ()) -> None:
+        for known in (self, self.join):
+            known.tables.add(name)
+            known.columns.update(columns)
 
-    def has_column(self, name: str) -> bool:
-        return name in self.columns or (self.parent is not None and self.parent.has_column(name))
+    def sees(self, name: str, as_column: bool, end: _Scope | None = None) -> bool:
+        """Once the statement is read. ``end``: only the scopes inside that one."""
+        scope: _Scope | None = self
+        while scope is not None and scope is not end:
+            if name in (scope.columns if as_column else scope.tables):
+                return True
+            scope = scope.parent
+        return False
+
+    def on_sees(self, name: str, as_column: bool) -> bool:
+        """Whether an ON sees the table or column at this point: of its own join, or of a query around it."""
+        known = self.join if self.in_on else self
+        return name in (known.columns if as_column else known.tables) or (
+            self.parent is not None and self.parent.on_sees(name, as_column))
+
+    def joining(self) -> _Scope | None:
+        """The innermost scope whose ON is being read."""
+        return self if self.in_on or self.parent is None else self.parent.joining()
 
 
 @dataclass
@@ -76,7 +104,8 @@ class _Frame:
     verb: str = ""                             # INSERT, MERGE, ...
     sql: bool = False                          # it is inside its SQL statement
     query: bool = False                        # it has a SELECT
-    in_on: bool = False                        # inside the ON of a join, which sees only the tables before it
+    in_on: bool = False                        # inside the ON of a join, which sees only its tables so far
+    around: _Join | None = None                # the join that this bracket is a part of
     titles: set[str] = field(default_factory=set)      # its column aliases
     item: str = ""                             # the first name of the item being read
     default: bool = False                      # in the DEFAULT of a column, where Oracle allows no column
@@ -158,7 +187,7 @@ class _Reader:
         self.statement: set[str] = set()       # names that hold up to the next semicolon
         self.loop: set[str] = set()            # the index of a FOR whose LOOP comes next
         self.start = True                      # at the start of a declaration or statement
-        self.later: list[tuple[set[str], str, _Scope, bool]] = []      # (names, name, where, as a column)
+        self.later: list[tuple[set[str], str, _Scope, bool, _Scope | None]] = []      # (names, name, where, as a column, up to)
         self.columns: set[str] = set()         # of a CREATE TABLE
         self.query = False                     # a SELECT was read
         self.checked: list[tuple[set[str], str]] = []
@@ -206,8 +235,8 @@ class _Reader:
                 self.found |= names
 
     def end_statement(self) -> None:
-        for names, name, scope, as_column in self.later:
-            if not (scope.has_column(name) if as_column else scope.sees(name)):
+        for names, name, scope, as_column, end in self.later:
+            if not scope.sees(name, as_column, end):
                 self.found |= names
         self.later, self.frames, self.statement, self.loop, self.start = [], [_Frame()], set(), set(), True
 
@@ -223,11 +252,17 @@ class _Reader:
         if word == "(":
             self.open(i, frame)
         elif word == ")" and len(self.frames) > 1:
-            self.frames.pop()
+            closed = self.frames.pop()
+            if closed.around is not None:
+                closed.around.tables |= closed.scope.join.tables
+                closed.around.columns |= closed.scope.join.columns
+                closed.scope.join = closed.around
+                closed.scope.in_on = False
         elif word == ",":
             frame.item, frame.default = "", False
             if frame.clause in ("from", "on"):
                 frame.clause, frame.expect, frame.after_table = "from", True, False
+                frame.scope.join, frame.scope.in_on = _Join(), False
         elif word == ">>":
             starts = True
         self.start = starts
@@ -243,6 +278,7 @@ class _Reader:
             frame.expect, frame.after_table = False, True
             if not self.query_at(i):
                 inner.scope, inner.sql, inner.clause, inner.expect = frame.scope, True, "from", True
+                inner.around, frame.scope.join = frame.scope.join, _Join()
         elif self.header is not None and len(self.frames) == 1:
             inner.kind = "params"
         elif self.word(i - 2) == "CURSOR" and self.is_name(i - 1) and self.declaring():
@@ -294,9 +330,9 @@ class _Reader:
         before, starts = self.word(i - 1), False
         if word in _STARTS_SQL and not self.frames[-1].sql:
             self.frames[-1] = _Frame(_Scope(self.frames[-1].scope.parent if len(self.frames) == 1 else self.frames[-1].scope),
-                                     sql=True, item=self.frames[-1].item or word)
+                                     sql=True, item=self.frames[-1].item or word, in_on=self.frames[-1].in_on)
         frame = self.frames[-1]
-        frame.item, frame.after_table = frame.item or word, False
+        frame.item, frame.after_table, before_clause = frame.item or word, False, frame.clause
         if word == "SELECT":
             if frame.verb == "INSERT":         # the query sees nothing of the INSERT
                 frame.scope = _Scope(frame.scope.parent)
@@ -365,6 +401,8 @@ class _Reader:
         elif word in ("PROCEDURE", "FUNCTION"):
             if self.blocks[-1].declaring:
                 self.header = set()
+        if frame.clause != before_clause:
+            frame.scope.in_on = frame.clause == "on"
         self.start = starts
         return i + 1
 
@@ -404,9 +442,8 @@ class _Reader:
         if frame.expect:                                              # a table: never the code's own
             frame.expect, frame.after_table = False, True
             if frame.verb != "INSERT" or frame.query:                 # an INSERT's table is seen nowhere else
-                frame.scope.tables.add(names[-1])
-                if len(names) == 1 and names[0] not in self.with_names and self.word(j) not in ("@", "("):
-                    frame.scope.columns |= self.uploaded.get(names[0], set())
+                known = len(names) == 1 and names[0] not in self.with_names and self.word(j) not in ("@", "(")
+                frame.scope.add(names[-1], self.uploaded.get(names[0], ()) if known else ())
             self.found |= unsupported
             return j
         if len(names) == 1 and self.own(i, names[0], frame, start, first_of_item):
@@ -421,13 +458,13 @@ class _Reader:
             return j
         after = self.word(j)
         alone = after not in ("(", "@") and names[-1] not in ("NEXTVAL", "CURRVAL") and frame.clause != "lock"
-        in_sql = any(f.sql for f in self.frames)
+        in_sql, on = any(f.sql for f in self.frames), frame.in_on or frame.clause == "on"
         if len(names) == 1 and self.kind == "table" and not self.query and alone and self.word(i - 1) in _BEFORE_OPERAND:
             self.checked.append((unsupported, names[0]))
-        elif len(names) == 2 and alone and in_sql and not ((frame.in_on or frame.clause == "on") and not frame.scope.sees(names[0])):
-            self.later.append((unsupported, names[0], frame.scope, False))      # alias.column, when the alias turns up
-        elif len(names) == 1 and alone and in_sql and self.word(i - 1) in _BEFORE_COLUMN:
-            self.later.append((unsupported, names[0], frame.scope, True))
+        elif alone and in_sql and (len(names) == 2 or len(names) == 1 and self.word(i - 1) in _BEFORE_COLUMN):
+            as_column = len(names) == 1                        # else alias.column, when the alias turns up
+            if not (on and frame.scope.on_sees(names[0], as_column)):      # a query inside the ON can still name its table
+                self.later.append((unsupported, names[0], frame.scope, as_column, frame.scope.joining() if on else None))
         else:
             self.found |= unsupported
         return j
@@ -490,7 +527,7 @@ class _Reader:
             return True
         if frame.sql and frame.after_table and after not in ("(", "@") and (self.is_name(i - 1) or before == ")"):
             if frame.verb != "INSERT" or frame.query:
-                frame.scope.tables.add(name)
+                frame.scope.add(name)
             return True
         if frame.sql and frame.clause == "select" and after in _AFTER_ALIAS and before not in _OPERATORS and (
                 before == "AS" or before == ")" or before[:1] == "'" or before[:1].isdigit() or self.is_name(i - 1)):
