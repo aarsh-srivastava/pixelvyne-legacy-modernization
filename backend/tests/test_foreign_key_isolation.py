@@ -540,7 +540,7 @@ def test_every_way_to_name_a_table_blocks(statement):
         with schema_map_in_use(MAP):
             parsed = analyse([SourceFile.of(n, t) for n, t in files(ddl, routine("f", written, "v NUMBER;")).items()])
             stopped = {i for ids in parsed.graph.blocked.values() for i in ids}
-            stopped |= set(failure_paths(with_unseen_uses(parsed.objects, parsed.graph), EMP))
+            stopped |= set(failure_paths(with_unseen_uses(parsed.objects, parsed.graph, parsed.parsed.joined_words), EMP))
         assert "function:legacy.f" in stopped, written
 
 

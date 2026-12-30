@@ -326,7 +326,7 @@ class PipelineEngine:
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}
         failed: dict[str, tuple[ObjectStatus, dict]] = {}   # G5 roots: status, and the paths to what they block
         # A table set aside also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades.
-        reach = with_unseen_uses(objects, graph) if set_aside else graph
+        reach = with_unseen_uses(objects, graph, analysis.parsed.joined_words) if set_aside else graph
         for object_id in sorted(set_aside):
             failed[object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(reach, object_id))
         stand_in = False

@@ -169,8 +169,10 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma,
   in brackets, with no space before a quoted name); and everything that uses those. A `FROM` clause is not
   parsed form by form: a name in it that could be the table counts, and when it cannot be told which column a
-  statement changes, the routine is blocked. Only this blocking uses these links: the conversion order and the
-  impact analysis keep the parser's.
+  statement changes, the routine is blocked. A column, alias or longer name that only looks like the table
+  (`status` in a select list, `ON` or `USING`; `dual` beside a table `d`) does not count, except in code where
+  removing a comment joined two words (`d/*c*/ual`), which is read the wider way. Only this blocking uses these
+  links: the conversion order and the impact analysis keep the parser's.
 * These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
   yet, so it is neither checked nor reported. A run checks foreign keys in a prepared target; it creates none.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
