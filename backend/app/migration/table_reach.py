@@ -10,7 +10,7 @@ INTO. That is not all it relies on. ``with_unseen_uses`` adds, for deciding what
 * the same through a view, and ``DELETE emp`` without FROM;
 * a table named anywhere in a FROM clause (after a comma, in brackets, in ONLY or TABLE, in any join), in
   MERGE and in INSERT ALL, also where a name touches the word before it: ``FROM"EMP"``, ``FROM/*c*/emp``;
-* a package's own declarations and initialisation, on which every member relies.
+* a package's own declarations and initialisation, with the routines they call: every member relies on them.
 
 A FROM clause is not parsed form by form: every name in it that is an uploaded table counts, except where
 Oracle allows an alias or a column only: after a table's name, in a join's ON or USING, and in a subquery
@@ -20,9 +20,10 @@ The parser removes comments without leaving a space, so ``d/*c*/ual`` reaches th
 holds such a word (``joined_words``) is read wider: a keyword or a table's name inside a word counts, and so
 does a column named like a table. All other code is read as it is written: ``dual`` is not a table d.
 
-The graph it returns serves blocking only: conversion order, impact analysis and tickets keep the parser's
-graph, and DEPENDS_ON is unchanged. When a statement cannot be told for sure the use is assumed: at worst a
-routine waits for a person. SQL run from text is not read here (features.py sends it to review).
+The graph it returns serves blocking, and the conversion order, since a failed object can stop only what comes
+after it. Impact analysis and tickets keep the parser's graph, and DEPENDS_ON is unchanged. When a statement
+cannot be told for sure the use is assumed: at worst a routine waits for a person. SQL run from text is not
+read here (features.py sends it to review).
 """
 
 from __future__ import annotations
@@ -359,6 +360,18 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
                 and (change.event != "update" or not t.trigger.update_columns or change.columns is None
                      or change.columns & {_fold(c) for c in t.trigger.update_columns})]
 
+    shown: dict[str, set[str]] = {}
+
+    def under(view: IRObject) -> set[str]:
+        """What a view shows rows of: also a table after a comma, which the parser does not link (FROM a, b)."""
+        if view.object_id not in shown:
+            shown[view.object_id] = set()              # a view is no part of itself
+            joined = has_joined(view)
+            found, _ = uses(view, _masked(view.source_code, names, joined), joined)
+            shown[view.object_id] = {i for i in found.union(view.depends_on) if i in by_id and i != view.object_id
+                                     and i.startswith(("table:", "view:"))}
+        return shown[view.object_id]
+
     def reached(change: _Change) -> set[str]:
         """The tables whose rows the change can touch or be refused by, and the triggers it fires there."""
         result, queue, seen = set(), [change], set()
@@ -371,8 +384,7 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
             if now is not change:
                 result.update([now.target, *fired(now)])
             if obj.type is ObjectType.VIEW:            # the rows are its tables'; which columns is not told
-                queue += [_Change(d, now.event) for d in obj.depends_on if d.startswith(("table:", "view:"))
-                          and d in by_id]
+                queue += [_Change(d, now.event) for d in sorted(under(obj))]
             if now.event == "insert":
                 continue
             for child, key, columns in children[now.target]:
@@ -444,7 +456,10 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
             code = _package_code(obj, members[obj.object_id], names, joined)
             found, written = uses(obj, code, joined)
             found |= {i for name in _raw_table_references(code) if (i := placer(obj)(name))}
+            words = {_fold(word) for word in _WORD.findall(code)}
+            found |= {link.target for link in graph.links if link.source == obj.object_id and link.kind == "calls"
+                      and parse_object_id(link.target).name.split(".")[-1] in words}
             for member in members[obj.object_id]:
-                links |= {Link(member.object_id, i, "references") for i in found}
+                links |= {Link(member.object_id, i, "references") for i in found if i != member.object_id}
                 links |= {Link(member.object_id, i, "writes") for i in written}
     return replace(graph, links=tuple(sorted(links, key=lambda x: (x.source, x.target, x.kind))))

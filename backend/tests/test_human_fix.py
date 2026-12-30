@@ -251,3 +251,42 @@ def test_a_good_fix_for_an_invoker_rights_object_is_never_plainly_verified(targe
     assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE
     assert result.reason.endswith(f"needs sign-off: {INVOKER_RIGHTS_REVIEW}")
     assert result.fix.final_conversion.needs_review
+
+
+# ------------------------------------------------------------------ 28 Dec: what fires the trigger indirectly (D3 PR B)
+
+INDIRECT = SourceFile.of("zz_indirect.sql", """CREATE OR REPLACE VIEW emp_pay AS SELECT emp_id, base_salary FROM employees;
+/
+CREATE OR REPLACE PROCEDURE raise_through_view(p_emp_id IN NUMBER) AS
+BEGIN
+  UPDATE emp_pay SET base_salary = base_salary + 1 WHERE emp_id = p_emp_id;
+END raise_through_view;
+/
+""")
+
+
+def test_fixing_a_trigger_converts_what_only_fires_it_through_a_view(target):
+    from app.migration.prepared_target import PreparedTargetSchema
+
+    sources, through_view = [*_sources(), INDIRECT], "procedure:legacy.raise_through_view"
+    run = PipelineEngine(broken_stages, oracle_answers="recorded").run_migration(
+        sources, MigrationOptions(max_repair_attempts=1), target, schema=PreparedTargetSchema(), run_id="fixloop")
+    assert run.outcome(through_view).blocked_by == [TRIGGER]
+    (ticket,) = [t for t in run.tickets if t.object_id == TRIGGER]
+    assert through_view in ticket.blocks
+    result = verify_fix(run, ticket.ticket_id, GOOD, sources=sources, env=target, engine=_engine())
+    retested = {r.object_id: r for r in result.retested}
+    assert retested[through_view].how == "converted and tested" and retested[through_view].after == "passed_needs_review"
+    assert result.status is TicketStatus.VERIFIED, result.reason
+
+
+def test_a_fix_is_not_fully_verified_while_something_it_relies_on_failed(target):
+    """Only a dependency cycle can bring this about: otherwise the object would have been blocked."""
+    run = _broken_run(target)
+    (ticket,) = [t for t in run.tickets if t.object_id == TRIGGER]
+    table = "table:legacy.salary_audit"                # the trigger writes it
+    pretend = run.model_copy(update={"objects": [
+        o.model_copy(update={"status": ObjectStatus.NEEDS_HUMAN}) if o.object_id == table else o for o in run.objects]})
+    result = verify_fix(pretend, ticket.ticket_id, GOOD, sources=_sources(), env=target, engine=_engine())
+    assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE
+    assert f"it relies on {table}, which failed in the run" in result.reason

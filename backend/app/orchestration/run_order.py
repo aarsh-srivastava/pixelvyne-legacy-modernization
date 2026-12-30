@@ -8,15 +8,87 @@ Dependency order (the analyzer's) is not enough for behaviour:
   updates employees, which fires emp_salary_audit_trg) must be tested after the trigger is
   deployed; otherwise the missing audit row looks like apply_raise's fault.
 
-Only objects with tests are returned; everything else keeps the analyzer's order.
+Only objects with tests are returned; everything else keeps the analyzer's order. Objects in a dependency
+cycle, and all that relies on one, are in no analyzer order: they follow it, each after what it relies on
+as far as the cycle allows (FK-6: two tables whose keys reference each other, and a routine that reads one).
 """
 
 from __future__ import annotations
 
-from typing import Callable, Iterable
+from collections import defaultdict
+from typing import Callable, Iterable, Mapping
 
 from app.contracts import IRObject, ObjectType, TestCase, parse_object_id
-from app.parsers.dependency_analyzer import analyze_dependencies
+from app.parsers.dependency_analyzer import DependencyGraph, analyze_dependencies
+
+
+def needs(graph: DependencyGraph) -> dict[str, set[str]]:
+    """{object id: what must be converted before it}: what it uses, and the triggers on a table it writes.
+
+    Followed any number of steps this is failure_paths read the other way round: whatever a failed object
+    blocks comes after it. Only a cycle can keep that from being possible.
+    """
+    fired: dict[str, set[str]] = defaultdict(set)
+    for link in graph.fires:
+        fired[link.source].add(link.target)
+    found: dict[str, set[str]] = defaultdict(set)
+    for link in graph.links:
+        found[link.source].add(link.target)
+        if link.kind == "writes":
+            found[link.source] |= fired[link.target]
+    return found
+
+
+def needs_first(ids: Iterable[str], needed: Mapping[str, Iterable[str]]) -> list[str]:
+    """``ids`` in their order, each moved after everything it needs, directly or not. Only members of one
+    cycle can come before something they need, and then only another member: what the cycle as a whole needs
+    comes before all of it (Tarjan's strongly connected components, which end in that order)."""
+    ids = list(ids)
+    position = {i: n for n, i in enumerate(ids)}
+
+    def before(object_id: str):
+        return iter(sorted(needed.get(object_id, ()), key=lambda i: (position.get(i, len(ids)), i)))
+
+    placed: list[str] = []
+    number: dict[str, int] = {}                        # when each object was first reached
+    lowest: dict[str, int] = {}                        # the earliest object of its cycle seen from it
+    finished: list[str] = []                           # done, but their cycle may not be complete
+    is_open: set[str] = set()
+    for start in ids:
+        if start in number:
+            continue
+        path = []
+        following: str | None = start
+        while path or following is not None:           # depth first, without recursion: chains can be long
+            if following is not None:
+                number[following] = lowest[following] = len(number)
+                is_open.add(following)
+                path.append((following, before(following), len(finished)))
+            object_id, waiting, size = path[-1]
+            following = None
+            for other in waiting:
+                if other not in number:
+                    following = other
+                    break
+                if other in is_open:
+                    lowest[object_id] = min(lowest[object_id], number[other])
+            if following is not None:
+                continue
+            path.pop()
+            finished.append(object_id)
+            if path:
+                lowest[path[-1][0]] = min(lowest[path[-1][0]], lowest[object_id])
+            if lowest[object_id] == number[object_id]:  # the cycle (often one object) is complete
+                placed += finished[size:]
+                is_open.difference_update(finished[size:])
+                del finished[size:]
+    return [i for i in placed if i in position]
+
+
+def every_object(graph: DependencyGraph) -> list[str]:
+    """Every object once: the analyzer's order, then those a cycle keeps out of it."""
+    left_out = sorted(set(graph.nodes) - set(graph.execution_order))
+    return [*graph.execution_order, *needs_first(left_out, needs(graph))]
 
 
 def _written(obj: IRObject, reference: str) -> tuple[str, str]:
@@ -58,7 +130,7 @@ def in_test_order(objects: Iterable[IRObject], tests_for: Callable[[str], list[T
         visiting.discard(obj.object_id)
         placed.append(obj)
 
-    for object_id in analyze_dependencies(objects).execution_order:
+    for object_id in every_object(analyze_dependencies(objects)):
         if object_id in by_id and tests_for(object_id):
             place(by_id[object_id])
     return placed

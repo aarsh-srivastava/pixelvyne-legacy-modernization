@@ -107,19 +107,22 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
 * **Readiness** stops a table whose foreign key references a table of an unmapped schema, and everything that
   uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table.
   A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
-  (`UNSUPPORTED_TABLE`). A table is not stopped only because its trigger is: the trigger and the code that
-  fires it are. That includes a compound trigger (always `COMPOUND_TRIGGER`, for review) and an `INSTEAD OF`
-  trigger on a nested table of a view.
+  (`UNSUPPORTED_TABLE`). A table or view is not stopped only because its trigger is: the trigger and the code that
+  fires it are.
 * **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
   routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
   changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
-  CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma,
-  in brackets, with no space before a quoted name); and everything that uses those. A `FROM` clause is not
-  parsed form by form: a name in it that could be the table counts, and when it cannot be told which column a
-  statement changes, the routine is blocked. A column, alias or longer name that only looks like the table
-  (`status` in a select list, `ON` or `USING`; `dual` beside a table `d`) does not count, except in code where
-  removing a comment joined two words (`d/*c*/ual`), which is read the wider way. Only this blocking uses these
-  links: the conversion order and the impact analysis keep the parser's.
+  CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma, in
+  brackets, with no space before a quoted name); and everything that uses those. An object that **fails in the
+  run** blocks by the same rules, so a routine that can fire a failed trigger only through a cascade, a view, a
+  package or another routine never passes. A `FROM` clause is not parsed form by form: a name in it that could
+  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. The
+  conversion order follows these links too, because a failure can stop only what comes after it; the impact
+  analysis keeps the parser's.
+* **Cycles**: tables whose foreign keys reference each other (`dept` and `emp`) and everything that uses them
+  are checked and converted like any other. Routines or triggers that need each other cannot all come after what
+  they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence. Once that
+  member is fixed, the fix check tests it again and counts the result.
 * These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
   yet, so it is not checked; the statement is reported as `STATEMENT_NOT_READ` (below). A run checks foreign keys in a prepared target; it creates none.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
