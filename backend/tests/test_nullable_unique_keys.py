@@ -87,6 +87,26 @@ def test_an_unread_statement_is_named_as_well():
         assert "ALTER TABLE (1.sql line 3)" in said and "unique key (a, b)" in said and said.count(SIGN_OFF) == 1
 
 
+# ================================================================== with columns and key states that ALTER TABLE gives (#86, #88)
+
+@pytest.mark.parametrize("after, status", [
+    ("ALTER TABLE t ADD (e NUMBER(4));\nALTER TABLE t ADD UNIQUE (a, e);\n", REVIEW),
+    ("ALTER TABLE t ADD (e NUMBER(4) NOT NULL);\nALTER TABLE t ADD UNIQUE (a, e);\n", PASSED),
+    ("ALTER TABLE t ADD (e NUMBER(4));\nALTER TABLE t MODIFY (e NOT NULL);\nALTER TABLE t ADD UNIQUE (a, e);\n", PASSED),
+    ("ALTER TABLE t ADD UNIQUE (a, b);\nALTER TABLE t ADD FOREIGN KEY (b) REFERENCES lone (id) NOVALIDATE;\n", REVIEW),
+    ("ALTER TABLE t ADD UNIQUE (a, b);\nALTER TABLE t ADD FOREIGN KEY (b) REFERENCES lone (id) DEFERRABLE;\n", REVIEW),
+    ("ALTER TABLE t ADD UNIQUE (a, b);\nALTER TABLE t ADD CONSTRAINT k FOREIGN KEY (b) REFERENCES lone (id) NOVALIDATE;\n"
+     "ALTER TABLE t ENABLE CONSTRAINT k;\n", HUMAN),
+    ("ALTER TABLE t ADD UNIQUE (a, b) DEFERRABLE;\n", HUMAN),
+    ("ALTER TABLE t ADD UNIQUE (a, b) NOVALIDATE;\n", HUMAN),
+    ("ALTER TABLE t ADD UNIQUE (a, b);\nALTER TABLE t MODIFY (b NULL);\n", HUMAN),
+    ("ALTER TABLE t ADD (e NUMBER(4));\nALTER TABLE t ADD (e NUMBER(5));\nALTER TABLE t ADD UNIQUE (a, e);\n", HUMAN),
+])
+def test_later_columns_and_key_states_count_and_a_blocker_stays(after, status):
+    ends = statuses(result_of(PLAIN + after))
+    assert (ends[T], ends[CNT]) == (status, "not_converted" if status == HUMAN else status)
+
+
 # ================================================================== it never lifts what stops an object
 
 @pytest.mark.parametrize("more", ["body XMLTYPE", "CONSTRAINT k CHECK (a > 0) DISABLE", "FOREIGN KEY (b) REFERENCES nowhere (id)"])
