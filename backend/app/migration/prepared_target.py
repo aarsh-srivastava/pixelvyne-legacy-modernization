@@ -53,7 +53,7 @@ from app.contracts import (
 from app.contracts.object_ids import IDENTIFIER_PATTERN
 from app.migration.compat import COMPAT_SCHEMA, HELPERS
 from app.migration.features import mask_oracle
-from app.migration.plsql_translator import translate_type
+from app.migration.plsql_translator import column_type_as_written, text_for_types, translate_type
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
 
 TARGET_SCHEMA = "public"   # phase 1 (D8): the sample's tables live in public under their source names
@@ -197,15 +197,38 @@ def preflight(deployer, runner, *, database: str, tables: list, sequences: list)
 
 # ---------------------------------------------------------------- the Oracle DDL's definitions
 
+#: Types translate_type maps for a variable, but a stored column loses something in the mapping: bytea has no
+#: length limit, timestamptz keeps no time zone, and a converted WHERE f = 0.1 finds no row of a real column that
+#: holds 0.1 (nothing wrong was shown for BINARY_DOUBLE; it waits with it). Each needs its own rule (29 Dec).
+_NOT_FOR_A_COLUMN = re.compile(r"RAW\b|BINARY_(?:FLOAT|DOUBLE)\b|TIMESTAMP\s*(?:\(\s*\d\s*\))?\s+WITH\s+TIME\s+ZONE", re.I)
+#: What a column may declare beside its type; anything else has no rule. CHECK is not compared yet (D3 PR D).
+_KNOWN_CLAUSES = (exp.NotNullColumnConstraint, exp.PrimaryKeyColumnConstraint, exp.UniqueColumnConstraint,
+                  exp.DefaultColumnConstraint, exp.CheckColumnConstraint, exp.Reference)
+
 _ON_DELETE_ORACLE = {"CASCADE": "cascade", "SET NULL": "set_null"}
 
 
 @dataclass(frozen=True)
 class OracleColumn:
     name: str
-    oracle_type: str
+    oracle_type: str             # "" when the declaration gives none
     not_null: bool
     default: str | None          # the Oracle default as written, e.g. "'ACTIVE'" or "SYSDATE"
+    #: what the declaration holds that no rule covers, one phrase each: identity, a quoted "Amount", ...
+    without_rule: tuple[str, ...] = ()
+
+    def problems(self) -> list[str]:
+        """Why PixelVyne cannot create or check this column; empty when it can."""
+        found = list(self.without_rule)
+        try:
+            if self.oracle_type:         # else without_rule says it
+                translate_type(self.oracle_type)
+        except ValueError:
+            found.append(f"Oracle type {self.oracle_type} has no type rule")
+        else:
+            if _NOT_FOR_A_COLUMN.match(self.oracle_type):
+                found.append(f"{self.oracle_type} has no approved rule for a table's column")
+        return [f"column {self.name}: {text}" for text in found]
 
 
 @dataclass(frozen=True)
@@ -277,6 +300,22 @@ def _quoted_case(identifier) -> bool:
         identifier.name != identifier.name.upper() or not IDENTIFIER_PATTERN.match(identifier.name.lower()))
 
 
+def _without_rule(item: exp.ColumnDef) -> tuple[str, ...]:
+    """What the column's declaration holds, or lacks, that nothing downstream can create or compare."""
+    found = []
+    if item.args.get("kind") is None:
+        found.append("it is declared without a type (Oracle takes it from the key it references or from its expression)")
+    if _quoted_case(item.this) or not IDENTIFIER_PATTERN.match(item.name.lower()):
+        found.append(f"its name is declared as {item.this.sql(dialect='oracle')}, a quoted name that PixelVyne does not "
+                     "support yet: Oracle keeps its exact spelling")
+    for constraint in item.args.get("constraints") or []:
+        kind = constraint.args.get("kind")
+        clause = constraint.sql(dialect="oracle")
+        if not isinstance(kind, _KNOWN_CLAUSES) and "USING_NLS_COMP" not in clause.upper():     # Oracle's default
+            found.append(f"{clause} has no rule")
+    return tuple(found)
+
+
 def _key(schema: str, name: str) -> str:
     """The test harness's key for a table (validation/table_names.py): its name in the upload schema,
     schema.name in any other."""
@@ -304,6 +343,7 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
             statements = sqlglot.parse(source, read="oracle")
         except sqlglot.errors.ParseError:
             continue
+        text = text_for_types(source)
         for stmt in statements:
             if not (isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE"
                     and isinstance(stmt.this, exp.Schema)):
@@ -313,7 +353,9 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
             quoted_case = _quoted_case(stmt.this.this.this) or _quoted_case(owner)
             table = tables.setdefault(key, OracleTable(key[1], quoted_case=quoted_case))
             for item in stmt.this.expressions:
-                if isinstance(item, exp.ColumnDef) and item.args.get("kind") is not None:
+                if isinstance(item, exp.Identifier):            # a column of which only the name is given
+                    item = exp.ColumnDef(this=item)
+                if isinstance(item, exp.ColumnDef):
                     name, not_null, default = item.name.lower(), False, None
                     for constraint in item.args.get("constraints") or []:
                         kind = constraint.args.get("kind")
@@ -327,7 +369,11 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
                             default = kind.this.sql(dialect="oracle")
                         elif isinstance(kind, exp.Reference):
                             table.foreign_keys.add(_foreign_key((name,), kind))
-                    table.columns[name] = OracleColumn(name, item.args["kind"].sql(dialect="oracle"), not_null, default)
+                    # "Name" and NAME are two columns to Oracle and one here: neither's problem may hide the other's
+                    twin = table.columns.get(name)
+                    table.columns[name] = OracleColumn(name, column_type_as_written(item, text) if item.args.get("kind") else "",
+                                                       not_null, default,
+                                                       (twin.without_rule if twin else ()) + _without_rule(item))
                 elif isinstance(item, exp.Constraint):
                     for part in item.expressions:
                         if isinstance(part, exp.PrimaryKey):
@@ -572,6 +618,9 @@ class PreparedTargetSchema:
             if absent:
                 reasons.append(f"column(s) of the Oracle DDL missing: {', '.join(absent)}")
             reasons += self._column_differences(columns, oracle)
+            reasons += [f"{name} generates its values (identity) in PostgreSQL, but not in the Oracle DDL" for (name,) in
+                        conn.execute("SELECT attname FROM pg_attribute WHERE attrelid = %s AND attnum > 0 "
+                                     "AND attidentity <> '' ORDER BY attnum", (oid,)).fetchall()]
             reasons += self._key_differences(object_id, oracle, oracle_all, primary, unique, foreign_keys, tables)
         for role, privileges in ((DEPLOYER_ROLE, DEPLOYER_TABLE_PRIVILEGES), (RUNNER_ROLE, RUNNER_TABLE_PRIVILEGES)):
             lacking = _missing(conn, role, "table", {name: oid}, privileges)
@@ -604,11 +653,10 @@ class PreparedTargetSchema:
             column = oracle.columns.get(name)
             if column is None:
                 continue
-            try:
-                expected = translate_type(column.oracle_type)[0]
-            except ValueError:
-                reasons.append(f"{name}: Oracle type {column.oracle_type} has no type rule to compare with")
+            if problems := column.problems():         # normally set aside before (table_support): never a pass
+                reasons += problems
             else:
+                expected = translate_type(column.oracle_type)[0]
                 if _canonical_type(expected) != _canonical_type(pg_type):
                     reasons.append(f"{name} is {pg_type}, but {column.oracle_type} converts to {expected}")
             required = column.not_null or name in oracle.primary_key

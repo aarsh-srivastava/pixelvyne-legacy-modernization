@@ -174,11 +174,10 @@ def _plan_table(plan: SchemaPlan, object_id: str, oracle_all: dict[tuple[str, st
     problems += [p for c in oracle.columns for p in [_name_problem("column", c)] if p]
     columns, lines = [], []
     for column in oracle.columns.values():
-        try:
-            pg_type = translate_type(column.oracle_type)[0]
-        except ValueError:
-            problems.append(f"column {column.name}: Oracle type {column.oracle_type} has no type rule")
+        if without_rule := column.problems():
+            problems += without_rule
             continue
+        pg_type = translate_type(column.oracle_type)[0]
         default, why = _default(column.default)
         if why:
             problems.append(f"column {column.name}: {why}")
