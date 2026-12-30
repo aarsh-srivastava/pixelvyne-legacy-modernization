@@ -25,7 +25,7 @@ not replace it.
 
 | Item | Rule |
 | --- | --- |
-| Columns | Same names in the same order, the type of the table above, and the same NOT NULL and default. A default must be a number, a text or none. |
+| Columns | Same names in the same order, the type of the table above, and the same NOT NULL and default. A default must be none, a number on a number column, or a text on a text column. |
 | NOT NULL | Oracle lists it as a constraint of kind CHECK. An enforced `"COL" IS NOT NULL` on a column Oracle shows as not nullable is the column's NOT NULL. Any other CHECK is a real one. |
 | CHECK constraint | Refused, with its name and condition. |
 | Primary, unique and foreign key | Same columns in the same order. A foreign key also has the same target and delete rule. |
@@ -40,9 +40,14 @@ not replace it.
 | Sequence | Same increment, minimum and maximum (Oracle's default maximum becomes PostgreSQL's largest) and the same next number. Descending, cycling, scalable and session sequences are refused. |
 
 The connected schema and the upload must hold the same objects. An object that only one of them has, a kind
-the parser does not know, and an object Oracle marks INVALID are each named. A package counts as one object
-with its body; its members are part of its text. The only exception is the marker table
+the parser does not know, and an object Oracle marks INVALID are each named. So are a disabled trigger, a package whose body only the
+upload has, and a row policy, which could hide rows from the copy and the check alike. A package counts as one
+object with its body; its members are part of its text. The only exception is the marker table
 `PV_DISPOSABLE_COPY`.
+
+**Not seen:** a redaction policy (Oracle Data Redaction), Label Security and Real Application Security. An
+ordinary Oracle user cannot read their definitions, and they can change or hide what every query of that user
+returns. Whoever makes the copy has to make sure that the user sees the rows as they are.
 
 ## Data
 
@@ -72,6 +77,9 @@ Both numbers must be equal. All of Oracle's tables are read in one READ ONLY tra
 moment. Oracle and PostgreSQL do not share a transaction: only PostgreSQL's side is rolled back when
 something differs, and nothing was written in Oracle.
 
+When PostgreSQL refuses a row, the reason names the table, the kind of error and the constraint. PostgreSQL's own
+message is dropped, because it quotes the row.
+
 ## The role that owns the tables
 
 `pv_schema_owner` (`scripts/setup_target_roles.py --schema-owner`) creates and owns the tables and sequences.
@@ -80,3 +88,11 @@ role belongs to it. It may create only in the mapped schemas. It gives `pv_deplo
 TRIGGER on each table, and `pv_runner` SELECT, INSERT, UPDATE and DELETE, plus USAGE and SELECT on each
 sequence: the rights they have on a prepared target. Its URL, `TARGET_SCHEMA_OWNER_URL`, is a secret and is
 masked like the other two.
+
+The setup stops, and changes nothing, when the role could do more than that in this database: a schema outside the
+map in which PUBLIC may create, an earlier grant, or an object it owns elsewhere. Settings that were made for
+the role in this database are reset.
+
+**Converted code never runs as this role, but the role alone does not ensure it.** PostgreSQL runs a trigger that a
+foreign key with ON DELETE CASCADE or SET NULL fires as the owner of the table. Such keys must therefore be refused
+before a table is created for this role; the code that creates the tables does that.

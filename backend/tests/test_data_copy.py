@@ -129,8 +129,8 @@ def test_db_blanks_postgresql_cuts_are_seen(pg):
     row = ((Decimal(1), None, None, text, None), ("1", None, None, text, None))
     try:
         oracle, target = _copied(pg, [row])
-    except Exception as exc:  # noqa: BLE001 - refusing it is as good
-        assert type(exc).__name__ == "StringDataRightTruncation"
+    except CopyRefused as refused:               # refusing it is as good
+        assert "StringDataRightTruncation" in str(refused)
     else:
         assert oracle != target
 
@@ -164,6 +164,25 @@ def test_oracle_is_only_read_and_names_are_quoted():
         oracle_fingerprint(oracle, CatalogTable('X" WHERE 1=0 --', columns=PAY.columns))
 
 
+@pytest.mark.parametrize("row, cause", [
+    ((Decimal(1), None, None, "customer-secret-" * 3, None), "StringDataRightTruncation, SQLSTATE 22001"),
+    ((Decimal("987654321"), None, None, None, None), "NumericValueOutOfRange, SQLSTATE 22003"),
+    ((Decimal(1), None, None, "customer-secret", None), "UniqueViolation, SQLSTATE 23505, constraint one_note"),
+])
+def test_db_a_row_postgresql_refuses_is_not_quoted(pg, row, cause):
+    pg.execute("ALTER TABLE pay ADD CONSTRAINT one_note UNIQUE (note)")
+    with pytest.raises(CopyRefused) as refused:
+        copy_rows(Oracle([(row, None), (row, None)]), pg, PAY, PLACE)
+    assert str(refused.value) == f"table pay: PostgreSQL refused the rows ({cause})"
+    assert refused.value.__cause__ is None and refused.value.__context__ is None
+
+
+def test_a_number_too_long_to_compare_is_refused_not_rounded():
+    long = "1." + "0" * 400 + "1"
+    with pytest.raises(CopyRefused, match="more than 400 digits"):
+        oracle_fingerprint(Oracle([(None, ("1", None, long, None, None))]), PAY)
+
+
 def test_the_read_only_view_starts_with_a_new_transaction():
     log = []
 
@@ -177,7 +196,10 @@ def test_the_read_only_view_starts_with_a_new_transaction():
         def execute(self, statement):
             log.append(statement)
 
-    start_read_only(Conn())
+    conn = Conn()
+    conn.autocommit = True
+    start_read_only(conn)
+    assert conn.autocommit is False
     assert log == ["rollback", "SET TRANSACTION READ ONLY"]
 
 
