@@ -56,9 +56,9 @@ REDELIVERED_MESSAGE = ("The worker stopped during this run and the task was deli
                        "run twice. Start a new run.")
 #: Starts the error of a run that nobody saw the end of. The run page looks for these words.
 OUTCOME_UNKNOWN = "The outcome of this run is not known"
-OUTCOME_UNKNOWN_MESSAGE = (OUTCOME_UNKNOWN + ": the worker stopped before it finished. The target may already hold its tables, "
-                           "rows or converted code. Look into the target before you start another run. A run that creates "
-                           "the tables needs an empty target and refuses any other.")
+_LOOK_FIRST = ("The target may already hold its tables, rows or converted code. Look into the target before you start "
+               "another run. A run that creates the tables needs an empty target and refuses any other.")
+OUTCOME_UNKNOWN_MESSAGE = f"{OUTCOME_UNKNOWN}: the worker stopped before it finished. {_LOOK_FIRST}"
 M = MigrationRunRecord
 
 EngineFn = Callable[..., MigrationRun]
@@ -180,13 +180,13 @@ def mark_if_stale(db: Session, run: MigrationRunRecord, *, now: datetime | None 
             return False
         minutes = max(1, int(leases.LEASE_TIMEOUT.total_seconds() // 60))
         return _finish(db, run, [M.status == "running", leases.not_alive(M, at)], status="failed",
-                       error=_worker_gone(STALE_RUNNING_MESSAGE.format(minutes=minutes)))
+                       error=_nobody_saw(STALE_RUNNING_MESSAGE.format(minutes=minutes)))
     return False
 
 
-def _worker_gone(message: str) -> str:
-    """What to say of a running run whose worker is gone. The demo's target is thrown away with it; a live run may
-    have committed to a real one just before, and nothing here can tell."""
+def _nobody_saw(message: str, live: str = OUTCOME_UNKNOWN_MESSAGE) -> str:
+    """What to say of a run that began and whose end nobody saw, because its worker is gone or it crashed. The demo's
+    target is thrown away with it; a live run may have committed to a real one just before, and nothing here can tell."""
     from app.config import settings
     from app.orchestration.live_engine import LiveRunRefused, engine_name
 
@@ -194,7 +194,7 @@ def _worker_gone(message: str) -> str:
         demo = engine_name(settings.PV_ENV, settings.PV_ENGINE) == "demo"
     except LiveRunRefused:
         demo = False
-    return message if demo else OUTCOME_UNKNOWN_MESSAGE
+    return message if demo else live
 
 
 def _finish(db: Session, run: MigrationRunRecord, where: list, *, status: str, error: str | None = None,
@@ -290,7 +290,7 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
                 log.info("run %s: delivered again while its worker is alive; left to that worker", run.id)
                 return run.status
             _finish(db, run, [M.status == "running", leases.not_alive(M)], status="failed",
-                    error=_worker_gone(REDELIVERED_MESSAGE))
+                    error=_nobody_saw(REDELIVERED_MESSAGE))
             return run.status
         if run.status != "queued":            # completed, failed or cancelled: nothing to do
             return run.status
@@ -321,8 +321,10 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
                 outcome = {"status": "failed", "error": f"The input cannot be migrated: {exc}"}
             except Exception as exc:  # noqa: BLE001 - a crash is the run's outcome, never the worker's
                 log.warning("migration run %s stopped: %s", run.id, describe(exc))
-                message = str(exc) if exc.__class__.__name__ in SHOWN_REFUSALS else \
-                    f"The run stopped unexpectedly ({type(exc).__name__}). Nothing was kept; start a new run."
+                kind = type(exc).__name__
+                message = str(exc) if kind in SHOWN_REFUSALS else _nobody_saw(
+                    f"The run stopped unexpectedly ({kind}). Nothing was kept; start a new run.",
+                    f"{OUTCOME_UNKNOWN}: it stopped unexpectedly ({kind}). {_LOOK_FIRST}")
                 outcome = {"status": "failed", "error": message}
             else:
                 outcome = {"status": "completed", "result": result.model_dump(mode="json"),

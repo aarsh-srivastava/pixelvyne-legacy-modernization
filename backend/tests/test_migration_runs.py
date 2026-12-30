@@ -281,6 +281,20 @@ def test_an_engine_crash_ends_failed_with_the_type_only(api):
     assert api.get(f"/api/v1/runs/{run_id}/report").status_code == 409
 
 
+def test_a_crash_of_a_live_run_does_not_say_that_nothing_was_kept(api, monkeypatch):
+    """Converted code may already be in a real target, also in one that somebody prepared."""
+    from app.config import settings
+
+    project = new_project(api, {"a.sql": "-- a"})
+    run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
+    monkeypatch.setattr(settings, "PV_ENGINE", "live")
+    assert run_queued(api, run_id, fake_engine(raises=ConnectionError("password=hunter2"))) == "failed"
+    error = api.get(f"/api/v1/runs/{run_id}").json()["error"]
+    assert error.startswith(f"{migration_runs.OUTCOME_UNKNOWN}: it stopped unexpectedly (ConnectionError). The target may already hold")
+    assert "Nothing was kept" not in error and "hunter2" not in error
+    assert "Look into the target" in api.get(f"/api/v1/runs/{run_id}/report").text
+
+
 def test_unusable_input_ends_failed_with_its_message(api):
     project = new_project(api, {"a.sql": "-- a"})
     run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]

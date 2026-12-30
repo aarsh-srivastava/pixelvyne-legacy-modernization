@@ -16,8 +16,12 @@ TABLES = """CREATE TABLE a (id NUMBER, n NUMBER);
 CREATE TABLE b (id NUMBER, a_id NUMBER);
 CREATE TABLE c (id NUMBER GENERATED ALWAYS AS IDENTITY, n NUMBER);
 CREATE TABLE d (id NUMBER DEFAULT s.NEXTVAL, n NUMBER);
+CREATE TABLE e (id NUMBER DEFAULT s.NEXTVAL, n NUMBER DEFAULT s.NEXTVAL, m NUMBER);
 CREATE SEQUENCE s;
+CREATE SEQUENCE s2;
 """
+F = "CREATE FUNCTION f(x NUMBER) RETURN NUMBER IS BEGIN INSERT INTO b (id) VALUES (x); RETURN x; END;\n/\n"
+CASE = "CASE WHEN v = 1 THEN 1 ELSE 2 END"
 PROC = "CREATE OR REPLACE PROCEDURE p(o OUT NUMBER) IS\n v NUMBER; r SYS_REFCURSOR;\nBEGIN\n%s\nEND;\n/\n"
 TRIGGER = "CREATE OR REPLACE TRIGGER g BEFORE INSERT ON a FOR EACH ROW\nBEGIN\n%s\nEND;\n/\n"
 ROW = "INSERT INTO a (id, n) VALUES (s.NEXTVAL, 1)"
@@ -42,7 +46,15 @@ def _found(*code: str) -> dict[str, str]:
     "IF v = 1 THEN\n INSERT INTO a (id) VALUES (s.NEXTVAL) RETURN id INTO v; END IF;",
     "INSERT INTO c (n) VALUES (1) RETURNING id INTO o;", "INSERT INTO d (n) VALUES (1) RETURNING id INTO o;",
     "UPDATE a SET id = s.NEXTVAL RETURNING id INTO v;",
-    "INSERT ALL INTO a (id) VALUES (s.NEXTVAL) INTO b (a_id) VALUES (s.NEXTVAL) SELECT 1 FROM dual;",
+    "INSERT ALL INTO a (id) VALUES (s.NEXTVAL) INTO b (a_id) VALUES (s2.NEXTVAL) SELECT 1 FROM dual;",
+    f"INSERT INTO a (id, n) VALUES (s.NEXTVAL, {CASE}) RETURNING id INTO v;",
+    f"UPDATE a SET id = s.NEXTVAL, n = {CASE} RETURNING id INTO v;",
+    "UPDATE a SET id = NVL(id, s.NEXTVAL) RETURNING id INTO v;", "UPDATE a SET (id) = (SELECT s.NEXTVAL FROM dual) RETURNING id INTO v;",
+    "INSERT INTO a (id) VALUES (s.NEXTVAL) RETURNING(id) INTO v;", f"{ROW} RETURNING n INTO v;",
+    f"INSERT INTO c (n) VALUES ({CASE}) RETURNING(id) INTO o;",
+    "INSERT INTO a (id) VALUES (f(s.NEXTVAL));", "INSERT INTO a (id) VALUES (NVL(pk.f(1, s.NEXTVAL), 1));",
+    "INSERT INTO a (id) VALUES (\"nvl\"(s.NEXTVAL, 1));",
+    "INSERT INTO a (id) VALUES (f(x => (s.NEXTVAL)));",
 ])
 def test_a_routine_that_keeps_a_sequence_number_stops(body):
     assert "a sequence number is kept or passed on" in _found(PROC % body)["p"]
@@ -50,7 +62,11 @@ def test_a_routine_that_keeps_a_sequence_number_stops(body):
 
 @pytest.mark.parametrize("body", [
     f"{ROW};", f"IF v = 1 THEN {ROW}; END IF;", "INSERT INTO a (id, n) SELECT s.NEXTVAL, id FROM b;", "UPDATE a SET id = s.NEXTVAL;",
-    f"{ROW} RETURNING n INTO v;", "UPDATE a SET n = 2 RETURNING id INTO v;", "v := 1; -- s.NEXTVAL", "DBMS_OUTPUT.PUT_LINE('s.NEXTVAL');",
+    "INSERT INTO a (id) VALUES (NVL(UPPER(s.NEXTVAL), 0));", "INSERT INTO a (id, n) VALUES (s.NEXTVAL, s2.NEXTVAL);",
+    f"{ROW}; {ROW};", "INSERT INTO e (id, m) VALUES (1, 2);", "INSERT INTO e VALUES (1, 2, 3);",
+    "INSERT INTO e (id, n) VALUES (s.NEXTVAL, 1);",
+    "INSERT INTO a (id, n) VALUES (s.NEXTVAL, f(1));", "UPDATE a SET n = 2 RETURNING id INTO v;", "v := 1; -- s.NEXTVAL",
+    "DBMS_OUTPUT.PUT_LINE('s.NEXTVAL');",
     "MERGE INTO a USING b ON (a.id = b.id) WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.NEXTVAL, 1);",
     "OPEN r FOR SELECT id FROM a;",
 ])
@@ -58,10 +74,23 @@ def test_a_number_that_goes_straight_into_its_column_does_not_stop(body):
     assert _found(PROC % body) == {}
 
 
+@pytest.mark.parametrize("body", [
+    "INSERT INTO a (id, n) VALUES (s.NEXTVAL, s.NEXTVAL);", 'INSERT INTO a (id, n) VALUES (legacy.s.NEXTVAL, "S".NEXTVAL);',
+    "INSERT INTO a (id, n) SELECT s.NEXTVAL, s.NEXTVAL FROM b;", "UPDATE a SET id = s.NEXTVAL, n = s.NEXTVAL;",
+    "MERGE INTO a USING b ON (a.id = b.id) WHEN NOT MATCHED THEN INSERT (id, n) VALUES (s.NEXTVAL, s.NEXTVAL);",
+    "INSERT INTO e (m) VALUES (1);", "INSERT INTO e (id, m) VALUES (s.NEXTVAL, 1);", "INSERT INTO e VALUES (DEFAULT, DEFAULT, 1);",
+    "INSERT INTO d (n) VALUES (s.NEXTVAL);",
+])
+def test_one_sequence_twice_in_a_statement_stops(body):
+    """Oracle gives the row one number, PostgreSQL two, and the comparison leaves both columns out."""
+    assert "s.NEXTVAL is used more than once in one statement" in _found(PROC % body)["p"]
+
+
 @pytest.mark.parametrize("body, stops", [
     ("IF :NEW.id IS NULL THEN :NEW.id := s.NEXTVAL; END IF;", False), ("SELECT s.NEXTVAL INTO :NEW.id FROM dual;", False),
     (":NEW.id := NVL(:NEW.id, s.NEXTVAL);", False), (":NEW.id := s.NEXTVAL; :NEW.n := :NEW.n + 1;", False),
-    (":NEW.id := s.NEXTVAL; :NEW.id := :NEW.id - 900;", True),
+    (":NEW.id := s.NEXTVAL; :NEW.n := s.NEXTVAL;", False), ("SELECT s.NEXTVAL, s.NEXTVAL INTO :NEW.id, :NEW.n FROM dual;", True),
+    (":NEW.id := f(s.NEXTVAL);", True), (":NEW.id := s.NEXTVAL; :NEW.id := :NEW.id - 900;", True),
     (":NEW.id := s.NEXTVAL; INSERT INTO b (a_id) VALUES (:NEW.id);", True),
 ])
 def test_a_trigger_that_passes_its_number_on_stops(body, stops):
@@ -74,6 +103,12 @@ def test_another_trigger_that_reads_the_number_stops(filled_by, header, name):
     other = (f"CREATE TRIGGER g2 AFTER INSERT ON a {header}FOR EACH ROW BEGIN INSERT INTO b (a_id) VALUES (:{name}.id); END;\n/\n")
     assert ":NEW.id" in _found(filled_by, other)["g2"]
     assert "g2" not in _found(filled_by, other.replace(f"{name}.id", f"{name}.n"))
+
+
+@pytest.mark.parametrize("condition, stops", [("NEW.id > 5", True), ("NEW.id IS NULL", False), ("NEW.n > 5", False)])
+def test_a_trigger_that_runs_only_for_some_numbers_stops(condition, stops):
+    other = f"CREATE TRIGGER g2 BEFORE INSERT ON a FOR EACH ROW WHEN ({condition}) BEGIN :NEW.n := 1; END;\n/\n"
+    assert ("g2" in _found(PROC % f"{ROW};", other)) is stops
 
 
 def test_returning_a_column_that_a_trigger_fills_stops():

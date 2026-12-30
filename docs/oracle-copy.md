@@ -109,12 +109,19 @@ every value in the columns the code fills with the plain `seq.NEXTVAL`. If the c
 other way (an expression, a variable, `CURRVAL`, a string), or the code runs dynamic SQL, a collision is not ruled out and the
 sequence needs a sign-off. This says that future numbers are safe, not which ones Oracle gave out before.
 
-**A number that the code keeps and passes on** can reach another table, where a copied row may already have it. The object
-stops for a person, with everything that depends on it, on a prepared target too. It is found in: `NEXTVAL` in a variable,
-a `RETURN` or an argument; any `CURRVAL`; `INSERT ALL`; `RETURNING ... INTO` of a column that a sequence, a trigger or a default
-fills; and a trigger that reads or changes `:NEW.id` of such a column. Not found: a number that the code reads back from a
-table with a query (`SELECT id INTO v FROM t`). SQL that is built when it runs (`EXECUTE IMMEDIATE`, `OPEN c FOR` a string or a
-variable, `DBMS_SQL`, `DBMS_UTILITY.EXEC_DDL_STATEMENT`) stops its object the same way.
+**A number that the code keeps and passes on** can reach another table, where a copied row may already have it. The
+object stops for a person, with everything that depends on it, on a prepared target too. It is found in: `NEXTVAL` in
+a variable or a `RETURN`; any `CURRVAL`; `INSERT ALL`; an argument of a function that is not a known built-in;
+`RETURNING ... INTO` in a statement with `NEXTVAL` or of a column that a trigger or a default fills; and a trigger
+that reads or changes `:NEW.id` of such a column. Not found: a number that the code reads back from a table with a
+query (`SELECT id INTO v FROM t`).
+
+**One sequence twice in one statement** (`VALUES (s.NEXTVAL, s.NEXTVAL)`, defaults of the table included) stops the
+object too: Oracle gives a row the same number each time, PostgreSQL a new one each time, and the tests leave such
+columns out.
+
+**SQL that is built when it runs** (`EXECUTE IMMEDIATE`, `OPEN c FOR` a string or a variable, `DBMS_SQL`,
+`DBMS_UTILITY.EXEC_DDL_STATEMENT`) stops its object the same way.
 
 **Rows and the uploaded files.** `INSERT` and other statements in the files that change rows are not converted and not run. The
 rows come from Oracle's tables, and those are what is checked. A successful copy says nothing about the scripts.
