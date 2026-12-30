@@ -9,13 +9,66 @@ part of the schema-aware migration milestone; translation, routing and target pl
 {"legacy": "public", "hr": "hr_target"}
 ```
 
-* Kept with the project (`projects.schema_map`, with `projects.schema_map_version`). A new project
-  starts with the **upload schema to `public`**: `{"legacy": "public"}`, or the schema `ORACLE_USER`
-  names. The upload schema is the schema of every unqualified name in the uploaded files.
+* Kept with the project (`projects.schema_map`, with `projects.schema_map_version` and
+  `projects.schema_map_state`). A new project starts with the **upload schema to `public`**:
+  `{"legacy": "public"}`, or the schema `ORACLE_USER` names (`app/upload_schema.py`, the check the API and the
+  worker start with). If `ORACLE_USER` names no schema, the project has no map. The upload schema is the schema of every unqualified name in the uploaded files.
 * **Every run takes a snapshot** (`migration_runs.schema_map`) when it is created, and uses only that.
-  A map changed later never changes a run that is already queued, running or finished. Runs created
-  before schema maps existed have no snapshot (`null`) and used the upload schema to `public`.
+  Snapshots are never rewritten.
 * An Oracle schema that is **not in the map is never given a default**: its objects go to REVIEW.
+
+## The state: a run needs an established map
+
+| State | Meaning | Runs and fix checks |
+|---|---|---|
+| `established` | An engineer set or confirmed the map, or it came from a valid `ORACLE_USER` when the project was created. | allowed |
+| `unverified` | A map is stored, but nothing shows that it is right. | blocked |
+| `missing` | There is no map (`NULL`). | blocked |
+
+`app/schema/map_state.py` holds the rule. **A missing map is never read as a default**, and no map is worked
+out from a run's object ids.
+
+* Starting a run and submitting a fix answer 409 with the reason. The worker checks again before it takes the
+  lease, on every delivery and retry, and once more after it. What it refuses ends as `failed`, with the reason.
+* **Every queued run and every fix check needs a snapshot equal to the project's established map.** If the map
+  changed, start a new run. Maps are compared by their canonical contents: key order, spelling that normalises
+  to the same name, and the version number do not matter.
+* A run with no snapshot is never run or fix-checked: it may be one whose snapshot was lost.
+* `POST /projects/{id}/schema-map/confirm` with `{version, reason}` establishes the stored map as it is.
+  `PUT /projects/{id}/schema-map` establishes a new one. Both need the engineer role, and each stores its audit
+  event in the same transaction as the change. Reading a map never changes its state.
+
+### Migration 0007
+
+Revision 0006 gave every project a default map that nothing had shown to be right. Revision 0007 decides each
+project once, from the database alone, and records why (`audit_events`, action `schema_map_repair`):
+
+* A recorded change or confirmation is restored. If the current map is another one that no record explains, the
+  record of a change was lost: the current map is kept, unverified. A record counts only in the exact shape, and
+  with the exact actor, that the application or 0007 writes.
+* A project 0006 wrote gets `{schema: public}`, unverified, if its runs without a snapshot show exactly one
+  schema. Otherwise its map is missing, and the old map is kept in the audit entry.
+* Every other project keeps its map, unverified.
+
+After the upgrade, an engineer opens each blocked project and confirms or sets its map.
+
+These commands would lose data or let older code use an unconfirmed map, so they are refused. There is no override:
+
+| Command | Refused while |
+|---|---|
+| downgrade 0007 to 0006, or `alembic stamp 0006` | any project is missing or unverified (they are named) |
+| downgrade or stamp below 0006 | any run holds a snapshot, or the current map of any project has no trusted record (they are named; a default nobody changed may go) |
+| downgrade below 0004 | any map decision is recorded in `audit_events` |
+| `alembic stamp --purge` to anything but the newest revision | any of the above holds |
+| `--sql` scripts through 0007, or down through 0006 or 0004 | always: a script cannot check the data |
+
+`alembic stamp head` on a database at 0006 marks 0007 as applied without running it. This is not refused. A later
+downgrade then fails with an error and changes nothing. Use `alembic upgrade head`.
+
+A downgrade to 0006 does not bring back the column default that 0006 set, so older code that sends no map gets
+an error instead of an invented one. The check cannot stop a manual `DROP TABLE`, rows deleted by hand,
+or an older copy of the code. A revision that commits midway
+(`autocommit_block`) would break it.
 
 ## Rules (`app/schema/schema_map.py`)
 
@@ -32,7 +85,8 @@ Every problem is reported at once.
 ## Translation and routing (part B)
 
 A run, and every fix check of it, is analysed, translated and routed with the run's snapshot
-(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run the default map applies).
+(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run there is no map, and code that needs one raises
+`NoSchemaMapInUse`).
 A snapshot that no longer validates (for example, `ORACLE_USER` changed since the run was queued)
 fails the run before anything runs: "The run's schema map cannot be used: ...".
 
@@ -119,7 +173,8 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   or each table the key may mean as an unresolved reference.
   A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
   (`UNSUPPORTED_TABLE`). A table or view is not stopped only because its trigger is: the trigger and the code that
-  fires it are.
+  fires it are. That includes a compound trigger (always `COMPOUND_TRIGGER`, for review) and an `INSTEAD OF`
+  trigger on a nested table of a view.
 * **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
   routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
   changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
@@ -127,8 +182,10 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   brackets, with no space before a quoted name); and everything that uses those. An object that **fails in the
   run** blocks by the same rules, so a routine that can fire a failed trigger only through a cascade, a view, a
   package or another routine never passes. A `FROM` clause is not parsed form by form: a name in it that could
-  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. The
-  conversion order follows these links too, because a failure can stop only what comes after it; the impact
+  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. A
+  column, alias or longer name that only looks like the table (`status` in a select list, `ON` or `USING`; `dual`
+  beside a table `d`) does not count, except in code where removing a comment joined two words (`d/*c*/ual`), which
+  is read the wider way. The conversion order follows these links too, because a failure can stop only what comes after it; the impact
   analysis keeps the parser's.
 * **Cycles**: tables whose foreign keys reference each other (`dept` and `emp`) and everything that uses them
   are checked and converted like any other. Routines or triggers that need each other cannot all come after what
@@ -169,7 +226,7 @@ are written by hand there (no live Oracle runs are authorised).
 * **D1** `--schema-map FILE` on `migrate.py` and `record_generic.py` (the scripts that take any folder): a
   JSON object validated as `PUT /schema-map` validates it, in force for the whole run. Without it, the
   default map (upload schema to `public`), as before. `run_repair.py`, `run_validation.py` and
-  `run_edge_cases.py` run the fixed single-schema sample, so they keep the default.
+  `run_edge_cases.py` run the fixed single-schema sample, so they use the sample's map.
 * **D2** An upload with no object in the upload schema (`ORACLE_USER`) is not reinterpreted: each schema
   keeps its name and needs its own map entry. Readiness adds one warning saying so.
 * **D3** A routine or package with `AUTHID CURRENT_USER` goes to review when several schemas are in play
@@ -220,11 +277,11 @@ detail:
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
-  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including one comment with
-  no space around it, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE` or `BEGIN/*c*/OPEN`; two comments inside
-  one word, such as `OPEN/*c*/rc/*c*/FOR/*c*/v_sql`, are not recognised. `FOR` is looked for up to about 600
-  characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor whose name
-  ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
+  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including comments with no
+  space around them, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE`, `BEGIN/*c*/OPEN` or
+  `OPEN/*c*/rc/*c*/FOR/*c*/v_sql` (the parser reads each comment as a separator). `FOR` is looked for up to
+  about 600 characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor
+  whose name ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
   qualified by another owner is **not** recognised (`XDB.DBMS_XMLSCHEMA`, `FLOWS_030000.WWV_FLOW_...`; an owner
@@ -239,8 +296,7 @@ detail:
   `SIMPLE_SQL_NAME`, `QUALIFIED_SQL_NAME`). Any other package or member, such as
   `DBMS_UTILITY.EXEC_DDL_STATEMENT` or `ANALYZE_SCHEMA`, counts until it is examined. A static
   `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks, also for a cursor named like
-  `rc_for`) does not count; only a comment glued between such a name and `SELECT` (`OPEN rc_for FOR/*c*/SELECT`)
-  makes it count, a cautious refusal.
+  `rc_for`, and also with a comment and no space around it: `OPEN rc_for FOR/*c*/SELECT`) does not count.
 * a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or
   bare (`'Emp'`) for human fixes, because code inside or outside the upload could run it
   (`util_pkg.exec_sql('DELETE FROM "Emp"')`). The one exception is a string passed straight to a message

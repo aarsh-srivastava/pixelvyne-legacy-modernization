@@ -111,9 +111,10 @@ def main() -> int:
 
     if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
         sys.path.insert(0, str(ROOT / "scripts"))
-    from dev_only import require_non_production
+    from dev_only import require_non_production, require_oracle_user
 
     require_non_production("run_validation.py")      # before any Oracle connection (P1)
+    require_oracle_user("run_validation.py")
     import oracledb
     import psycopg
 
@@ -138,4 +139,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from app.schema.active import schema_map_in_use
+    from app.schema.cli import load_schema_map
+
+    with schema_map_in_use(load_schema_map(None)):     # the sample's map, said here: no default behind it
+        sys.exit(main())

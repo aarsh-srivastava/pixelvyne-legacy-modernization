@@ -57,7 +57,8 @@ _DEFAULTS = {
     "CURRENT_TIMESTAMP": "STATEMENT_TIMESTAMP()",
 }
 _BYTE_LENGTH = re.compile(r"^(VARCHAR2|VARCHAR|CHAR|CHARACTER)\s*\(\s*\d+\s*(BYTE)?\s*\)$", re.I)
-_CREATE_TABLE = re.compile(r"\bCREATE\s+TABLE\s+(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\"?(.*?);", re.I | re.S)
+_CREATE_TABLE = re.compile(r"\bCREATE\s+TABLE(?:\s+|(?=\"))(?:IF\s+NOT\s+EXISTS(?:\s+|(?=\")))?"
+                           r"(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\"?(.*?);", re.I | re.S)
 _FK_ON_DELETE = {"no_action": "", "cascade": " ON DELETE CASCADE", "set_null": " ON DELETE SET NULL"}
 #: Oracle's constraint states, which the DDL reader cannot parse: blanked before reading (their effect is
 #: recorded from the statement text: NOVALIDATE is noted, DISABLE refuses the table).

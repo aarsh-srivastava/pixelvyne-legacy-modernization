@@ -1,4 +1,4 @@
-import type { AuditEventInfo, Fix, Me, Project, Role, Run, RunCreated, RunSummary, SourceFileInfo, UserInfo } from './types'
+import type { AuditEventInfo, Fix, Me, Project, Role, Run, RunCreated, RunSummary, SchemaMap, SourceFileInfo, UserInfo } from './types'
 
 const BASE = (import.meta.env.VITE_API_URL as string | undefined) ?? ''
 
@@ -26,6 +26,7 @@ async function call<T>(path: string, init?: RequestInit): Promise<T> {
     try {
       const body = await response.json()
       if (typeof body?.detail === 'string') detail = body.detail
+      else if (Array.isArray(body?.detail?.problems)) detail = body.detail.problems.join(' ')
       else if (Array.isArray(body?.detail)) detail = body.detail.map((d: { msg?: string }) => d.msg).join('; ')
     } catch {
       /* not JSON: keep the status line */
@@ -55,6 +56,11 @@ export const api = {
   listProjects: () => call<Project[]>('/api/v1/projects'),
   getProject: (id: string) => call<Project>(`/api/v1/projects/${id}`),
   createProject: (name: string) => call<Project>('/api/v1/projects', json({ name })),
+  getSchemaMap: (id: string) => call<SchemaMap>(`/api/v1/projects/${id}/schema-map`),
+  putSchemaMap: (id: string, version: number, schema_map: Record<string, string>, reason: string | null) =>
+    call<SchemaMap>(`/api/v1/projects/${id}/schema-map`, { ...json({ version, schema_map, reason }), method: 'PUT' }),
+  confirmSchemaMap: (id: string, version: number, reason: string) =>
+    call<SchemaMap>(`/api/v1/projects/${id}/schema-map/confirm`, json({ version, reason })),
   listFiles: (id: string) => call<SourceFileInfo[]>(`/api/v1/projects/${id}/files`),
   upload: (id: string, files: File[]) => {
     const form = new FormData()
