@@ -142,7 +142,7 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence. Once that
   member is fixed, the fix check tests it again and counts the result.
 * **Constraints** are read wherever the upload declares them: in `CREATE TABLE`, on a column or on their own, named
-  or not; in `ALTER TABLE ... ADD` and `MODIFY (c NOT NULL)`; and as `CREATE UNIQUE INDEX`; also in another file,
+  or not; in `ALTER TABLE ... ADD` and `MODIFY`; and as `CREATE UNIQUE INDEX`; also in another file,
   before the table, or beside PL/SQL. A run compares each with the prepared target and creates none. One missing
   there, and one Oracle does not have, is a difference that stops the run.
   * A `CHECK` is compared by what it allows, however it is written: numbers and texts with a column of that kind, two
@@ -156,8 +156,17 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   * SQL*Plus commands between the statements (`REM`, `PROMPT`, `SET`) are not read as SQL.
   * An `ALTER TABLE` that names no schema means the upload schema's table. When there is none, a table of that name in
     another schema needs a person.
-  * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. A
-    column added or changed by `ALTER TABLE` without a constraint is not read.
+  * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. The
+    order of a table's columns is not compared.
+* **Columns** that `ALTER TABLE ... ADD` adds and `MODIFY` changes (type, default, `NOT NULL`, keys and `CHECK`s written on
+  them) are part of the table, wherever in the upload they stand, one or several, also beside a constraint. The target
+  is compared with the table as it is after them. An `ALTER TABLE` is taken to run after the `CREATE TABLE`.
+  * The **table** needs a person, and only what uses it waits, when a clause beside such a column is not read (`DROP
+    COLUMN`, a partition, `ENABLE ROW MOVEMENT`), for `MODIFY (c NULL)`, for a column that is added twice, changed but
+    declared nowhere, given two types or defaults by several statements, or also dropped or renamed; and for
+    everything that also needs one in a `CREATE TABLE` (identity, a type without a rule, a quoted mixed-case name).
+  * An `ALTER TABLE` before its `CREATE TABLE` in the same file differs from the upload: an older table may be meant.
+  * An `ALTER TABLE` that only does something else (`DROP COLUMN`, a partition) is not read here.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a

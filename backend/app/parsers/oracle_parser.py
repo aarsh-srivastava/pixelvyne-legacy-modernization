@@ -906,11 +906,15 @@ def uploaded_column_names(objects: Iterable[IRObject]) -> set[str]:
     code that reads the view)."""
     import sqlglot
 
+    from app.migration.table_constraints import statements
+
     names: set[str] = set()
     for obj in objects:
         if obj.type == ObjectType.TABLE:
             names |= {c.lower() for c in re.findall(r"^\s*\(?\s*([A-Za-z_][\w$#]*)\s+[A-Za-z]",
                                                     _column_block(obj.source_code), re.M)}
+            if re.search(r"\bALTER\b", obj.source_code, re.I):                        # the columns added later
+                names |= {c.item.name.strip('"').lower() for s in statements(obj.source_code) for c in s.changes}
         elif obj.type == ObjectType.VIEW:
             match = _VIEW_HEAD.match(obj.source_code)
             if not match:
@@ -1522,7 +1526,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
 
 
 def _add_constraints(sources: dict[str, str], merged: dict[tuple[str, str, str], dict]) -> None:
-    """Adds each ALTER TABLE that gives an uploaded table a constraint, and each CREATE UNIQUE INDEX, to the table's
+    """Adds each ALTER TABLE that gives an uploaded table a column or a constraint, and each CREATE UNIQUE INDEX, to the table's
     own source, wherever in the upload it stands: they define the table as much as its CREATE TABLE does."""
     from app.migration.table_constraints import definitions, tables_meant
 
