@@ -13,7 +13,9 @@ superuser. Two roles split ownership from execution:
 A third role is made only for a target whose tables PixelVyne creates itself (``ensure_schema_owner``):
 
 * ``pv_schema_owner`` creates and owns the tables and sequences of the mapped schemas. It can create
-  nothing anywhere else. No other role is a member of it and converted code never runs as it.
+  nothing anywhere else. No other role is a member of it. Converted code must never run as it: PostgreSQL
+  runs a trigger that ON DELETE CASCADE or SET NULL fires as the owner of the table, so whoever creates tables
+  as this role must refuse those keys.
 
 Neither role is a superuser, can create databases or roles, or belongs to any
 other role (so no ``pg_read_server_files`` and similar). Both get a
@@ -140,7 +142,8 @@ def ensure_schema_owner(
 
     Runs in one transaction on ``admin_conn`` (a superuser connected to the target database), after
     ``ensure_roles``. The other two roles are not changed: they get their usual rights on each table from
-    the owner when it is created. The longer ``statement_timeout`` is for copying rows.
+    the owner when it is created. Raises PermissionError, with nothing changed, when it could still do more than
+    that in this database (schema_owner_excess). The longer ``statement_timeout`` is for copying rows.
     """
     if not _TIMEOUT_RE.match(statement_timeout):
         raise ValueError(f"statement_timeout must look like '30s', got {statement_timeout!r}")
@@ -154,6 +157,11 @@ def ensure_schema_owner(
         cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (SCHEMA_OWNER_ROLE,))
         verb = "ALTER" if cur.fetchone() else "CREATE"
         cur.execute(sql.SQL(f"{verb} ROLE {{}} {_RESTRICTED} PASSWORD {{}}").format(owner, sql.Literal(password)))
+        # Settings somebody made for the role, here or for all databases, would win over the ones below.
+        cur.execute("SELECT current_database()")
+        database = sql.Identifier(cur.fetchone()[0])
+        cur.execute(sql.SQL("ALTER ROLE {} RESET ALL").format(owner))
+        cur.execute(sql.SQL("ALTER ROLE {} IN DATABASE {} RESET ALL").format(owner, database))
         cur.execute(sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(owner, sql.Literal(statement_timeout)))
         # Every name the owner's session uses is written with its schema, so nothing else is looked up.
         cur.execute(sql.SQL("ALTER ROLE {} SET search_path = pg_catalog").format(owner))
@@ -163,8 +171,6 @@ def ensure_schema_owner(
         for group, member in cur.fetchall():
             cur.execute(sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group), sql.Identifier(member)))
 
-        cur.execute("SELECT current_database()")
-        database = sql.Identifier(cur.fetchone()[0])
         cur.execute(sql.SQL("REVOKE CREATE, TEMPORARY ON DATABASE {} FROM PUBLIC").format(database))
         cur.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(database, owner))
         cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(database, owner))
@@ -178,6 +184,27 @@ def ensure_schema_owner(
             if name in schemas:
                 cur.execute(sql.SQL("REVOKE CREATE ON SCHEMA {} FROM PUBLIC").format(sql.Identifier(name)))
                 cur.execute(sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(sql.Identifier(name), owner))
+        if excess := schema_owner_excess(admin_conn, schemas):
+            raise PermissionError(f"{SCHEMA_OWNER_ROLE} would have more rights than it may have: {'; '.join(excess)}; refusing")
+
+
+def schema_owner_excess(conn: psycopg.Connection, schemas: tuple[str, ...]) -> list[str]:
+    """What pv_schema_owner has in this database beyond creating and owning tables in ``schemas``."""
+    found = [f"may create in schema {name}" for (name,) in conn.execute(
+        "SELECT nspname FROM pg_namespace WHERE nspname <> ALL(%s) AND has_schema_privilege(%s, oid, 'CREATE') "
+        "ORDER BY 1", (list(schemas), SCHEMA_OWNER_ROLE)).fetchall()]
+    # every grant to the role, and everything it owns, in this database
+    return found + [f"{'has rights on' if kind == 'a' else 'owns'} {what}" for kind, what in conn.execute(
+        "SELECT d.deptype::text, pg_describe_object(d.classid, d.objid, d.objsubid) FROM pg_shdepend d "
+        " WHERE d.refclassid = 'pg_catalog.pg_authid'::regclass AND d.deptype IN ('a', 'o') "
+        "   AND d.refobjid = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+        "   AND d.dbid = (SELECT oid FROM pg_database WHERE datname = current_database()) "
+        "   AND NOT (d.deptype = 'a' AND d.classid = 'pg_catalog.pg_namespace'::regclass AND EXISTS ("
+        "            SELECT FROM pg_namespace n WHERE n.oid = d.objid AND n.nspname = ANY(%s))) "
+        "   AND NOT (d.deptype = 'o' AND d.classid = 'pg_catalog.pg_class'::regclass AND EXISTS ("
+        "            SELECT FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+        "             WHERE c.oid = d.objid AND n.nspname = ANY(%s) AND c.relkind IN ('r', 'S'))) ORDER BY 1, 2",
+        (SCHEMA_OWNER_ROLE, list(schemas), list(schemas))).fetchall()]
 
 
 def role_report(conn: psycopg.Connection, role: str) -> dict:

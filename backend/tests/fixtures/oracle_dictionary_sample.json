@@ -1,6 +1,10 @@
 {
  "recorded": "Oracle AI Database 26ai Free 23.26.4.0.0, schema of samples/oracle after scripts/seed_oracle.py, 30 Dec 2026: the rows of each query of oracle_catalog.py",
  "rows": {
+  "triggers": [
+   ["EMP_SALARY_AUDIT_TRG", "ENABLED"]
+  ],
+  "policies": [],
   "owner": [
    ["LEGACY", "AL32UTF8"]
   ],
