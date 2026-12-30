@@ -32,7 +32,7 @@ import hashlib
 import logging
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator, Mapping
+from collections.abc import Callable, Collection, Iterable, Iterator, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
@@ -57,6 +57,7 @@ from app.contracts import (
     TargetEnvironment,
     status_for_repair,
 )
+from app.contracts.statuses import SIGN_OFF
 from app.orchestration.dialect import SourceDialect
 from app.orchestration.oracle_dialect import ORACLE
 from app.orchestration.readiness import build_tickets
@@ -178,6 +179,7 @@ class Analysis:
     reach: object = None         # the graph that decides what a failure blocks (dialect.Detection)
     changed: dict = field(default_factory=dict)   # Detection.changed
     later_keys: tuple = ()                        # Detection.later_keys
+    looser_keys: dict = field(default_factory=dict)      # Detection.looser_keys
 
     @property
     def objects(self) -> list:
@@ -194,28 +196,37 @@ def analyse(sources: list[SourceFile], dialect: SourceDialect = ORACLE) -> Analy
     graph = analyze_dependencies(parsed.objects)
     found = dialect.detect(parsed, graph)
     return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes,
-                    graph if found.reach is None else found.reach, dict(found.changed), found.later_keys)
+                    graph if found.reach is None else found.reach, dict(found.changed), found.later_keys,
+                    dict(found.looser_keys))
 
 
 def sign_offs(analysis: Analysis) -> dict[str, str]:
-    """{object_id: why it may not end plain passed}: what an unread statement can change, and what depends on it
-    in any way that would block it (failure_paths), had the statement's object failed."""
-    from app.migration.unverified import dependant_reason, own_reason
+    """{object_id: why it may not end plain passed}: what an unread statement can change, a table with a unique key that
+    PostgreSQL checks in another way, and what depends on either in any way that would block it (failure_paths), had
+    that object failed."""
+    from app.migration import null_uniqueness, unverified
 
-    changed = analysis.changed
+    kinds = {o.object_id: o.type.value for o in analysis.objects}
+    changed, looser = analysis.changed, analysis.looser_keys
     # a table that is in no file can hold a key to one that is: it is a root too
     roots_said = {key.table: said for key, said in analysis.later_keys} | changed
-    if not roots_said:
-        return {}
-    kinds = {o.object_id: o.type.value for o in analysis.objects}
-    found = {i: own_reason(said, kinds[i]) for i, said in changed.items()}
-    rest = kinds.keys() - changed.keys()
-    if rest:
-        roots: dict[str, set[str]] = defaultdict(set)
-        for root in roots_said:
-            for user in rest & failure_paths(analysis.reach, root).keys():
-                roots[user].add(root)
-        found |= {i: dependant_reason(r, roots_said) for i, r in roots.items()}
+    found = [
+        {i: unverified.own_reason(said, kinds[i]) for i, said in changed.items()},
+        {i: unverified.dependant_reason(r, roots_said) for i, r in _users(analysis, roots_said, changed).items()},
+        {i: null_uniqueness.own_reason(said) for i, said in looser.items()},
+        {i: null_uniqueness.dependant_reason(r, looser) for i, r in _users(analysis, looser, looser).items()},
+    ]
+    return {i: SIGN_OFF + ". Also, ".join(why[i].removeprefix(SIGN_OFF) for why in found if i in why)
+            for i in kinds if any(i in why for why in found)}
+
+
+def _users(analysis: Analysis, roots: Iterable[str], own: Collection[str]) -> dict[str, set[str]]:
+    """{object_id: the roots it depends on}, without the objects in ``own``, which have a reason of their own."""
+    rest = {o.object_id for o in analysis.objects} - set(own)
+    found: dict[str, set[str]] = defaultdict(set)
+    for root in roots if rest else ():
+        for user in rest & failure_paths(analysis.reach, root).keys():
+            found[user].add(root)
     return found
 
 
@@ -406,7 +417,8 @@ class PipelineEngine:
         # What fails also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades to a
         # table with a failed trigger. The order uses the same links, so that what is blocked comes later.
         reach = analysis.reach
-        # An unread statement can have changed an object: neither it nor what uses it may end plain passed (30 Dec)
+        # An unread statement can have changed an object: neither it nor what uses it may end plain
+        # passed (30 Dec). The same holds for a unique key that PostgreSQL checks in another way.
         needs_sign_off = sign_offs(analysis)
         schema_result = _schema_sign_offs(schema_result, needs_sign_off, analysis.changed)
         for object_id in sorted(set_aside):
