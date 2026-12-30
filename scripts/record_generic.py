@@ -38,6 +38,7 @@ ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
 from app.migration.features import quoted_case_names  # noqa: E402
+from app.orchestration.source_guard import MARKER_TABLE, is_disposable_copy  # noqa: E402
 from app.orchestration.stages import _tables as watched_tables  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
 from app.schema.active import schema_map_in_use  # noqa: E402
@@ -46,14 +47,6 @@ from app.validation import edge_corpus, generic  # noqa: E402
 
 HOST_DEFAULTS = {"ORACLE_DSN": "localhost:1521/FREEPDB1", "ORACLE_USER": "legacy", "ORACLE_PASSWORD": "legacy"}
 ORACLE_CALL_TIMEOUT_MS = 30_000
-#: Created only by scripts/seed_oracle.py (its MARKER_TABLE); Oracle stores the name upper case.
-MARKER_TABLE = "PV_DISPOSABLE_COPY"
-
-
-def is_disposable_copy(cursor) -> bool:
-    """Whether the connected schema holds the throwaway-copy marker table (read-only check)."""
-    cursor.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t", t=MARKER_TABLE)
-    return cursor.fetchone()[0] > 0
 
 
 def where(dsn: str) -> str:

@@ -64,12 +64,15 @@ class OracleDialect:
         driver = self.driver
         if driver is None:
             import oracledb as driver
+        from app.orchestration.source_guard import require_disposable_copy
         from app.validation.oracle_runner import run_oracle
 
         connect_seconds, call_ms = oracle_time_limits()
         with driver.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
                             dsn=env.oracle_dsn, tcp_connect_timeout=connect_seconds) as conn:
             conn.call_timeout = call_ms      # one round-trip; a hung call fails its test (never passes)
+            require_disposable_copy(conn)    # before any code runs on this connection
+
             def run(obj, case, watch_tables, objects=None):
                 return run_oracle(conn, obj, case, watch_tables, objects)
             yield run

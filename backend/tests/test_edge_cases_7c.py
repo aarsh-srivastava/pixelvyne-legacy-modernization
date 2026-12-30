@@ -570,6 +570,12 @@ class _FakeOracleModule:
         version = "23.fake"
         call_timeout = 0
 
+        def __init__(self, marked=True):
+            self.marked = marked
+
+        def cursor(self):
+            return MarkerCursor(self.marked)
+
         def close(self):
             pass
 
@@ -646,6 +652,7 @@ def test_replay_without_a_corpus_runs_nothing(tmp_path, capsys):
 
 psycopg = pytest.importorskip("psycopg")
 from app.validation.postgres_runner import run_postgres  # noqa: E402
+from tests.marked_oracle import MarkerCursor  # noqa: E402
 from tests.target_pg import _admin_connect  # noqa: E402
 from tests.test_validation_7b import WATCH, judge  # noqa: E402
 from tests.test_validation_7b import sample as _sample_fixture  # noqa: E402

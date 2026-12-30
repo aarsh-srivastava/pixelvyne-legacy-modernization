@@ -65,6 +65,19 @@ def require_non_production(script: str) -> None:
         raise SystemExit(2)
 
 
+def require_disposable_copy(conn, script: str) -> None:
+    """Stop with exit code 2, before any code runs on ``conn``, unless its schema is marked as a
+    throwaway copy (app/orchestration/source_guard.py): the same check as a live run's."""
+    from app.orchestration.live_engine import LiveRunRefused
+    from app.orchestration.source_guard import require_disposable_copy as check
+
+    try:
+        check(conn)
+    except LiveRunRefused as exc:
+        print(f"{script}: {exc}")
+        raise SystemExit(2) from None
+
+
 def require_oracle_user(script: str) -> None:
     """Stop with exit code 2, before any Oracle connection, unless ORACLE_USER is a name Oracle could
     have: the one the scripts connect with (the shell's, or their default, the sample's user) and the

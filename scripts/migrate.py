@@ -191,12 +191,14 @@ def oracle_connector(env: TargetEnvironment, driver):
     """Oracle connections for --with-generated, with the same limits as the run (P0): the settings
     ORACLE_CONNECT_TIMEOUT_SECONDS and ORACLE_CALL_TIMEOUT_SECONDS (10 s, 60 s)."""
     from app.orchestration.oracle_dialect import oracle_time_limits
+    from app.orchestration.source_guard import require_disposable_copy
 
     def connect():
         connect_seconds, call_ms = oracle_time_limits()
         conn = driver.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
                               dsn=env.oracle_dsn, tcp_connect_timeout=connect_seconds)
         conn.call_timeout = call_ms
+        require_disposable_copy(conn)
         return conn
     return connect
 

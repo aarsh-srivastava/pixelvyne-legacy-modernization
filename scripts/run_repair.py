@@ -298,7 +298,7 @@ def main() -> int:
 
     if str(ROOT / "scripts") not in sys.path:      # also when loaded by tests
         sys.path.insert(0, str(ROOT / "scripts"))
-    from dev_only import require_non_production, require_oracle_user
+    from dev_only import require_disposable_copy, require_non_production, require_oracle_user
 
     require_non_production("run_repair.py")      # before any Oracle connection (P1)
     require_oracle_user("run_repair.py")
@@ -306,8 +306,13 @@ def main() -> int:
     import psycopg
 
     if args.converter == "real":
+        from app.orchestration.live_engine import LiveRunRefused
+
         try:
             return run_real(args, objects, by_id, tables, targets, oracledb, psycopg)
+        except LiveRunRefused as exc:     # not a throwaway copy of Oracle: nothing was converted
+            print(str(exc))
+            return EXIT_NOT_RUN
         except Exception as exc:  # noqa: BLE001 - as migrate.py: a crash is exit 4, never 1 or a traceback
             logging.getLogger("run_repair").debug("run stopped: %s", describe(exc))
             print(f"\nExit 4 (FAILED): the run stopped unexpectedly ({type(exc).__name__}). If it got as far as "
@@ -317,6 +322,7 @@ def main() -> int:
     runs = []
     with oracledb.connect(user=ORACLE_USER, password=ORACLE_PASSWORD, dsn=ORACLE_DSN) as ora, \
             psycopg.connect(TARGET_URL) as pg:
+        require_disposable_copy(ora, "run_repair.py")
 
         def validate(obj, cases, version):
             return validate_object(ora, pg, obj, cases, conversion_version=version,
