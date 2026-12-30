@@ -6,9 +6,13 @@
 # If a step fails after the stop, the API and worker stay stopped and the backup is kept.
 set -euo pipefail
 cd "$(dirname "$0")/.."
+[ -r deploy/maintenance-lock.sh ] || { echo "deploy/maintenance-lock.sh is missing. Nothing was done." >&2; exit 1; }
+. deploy/maintenance-lock.sh
+maintenance_lock
 compose="docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod"
-$compose build
 $compose up -d --wait app-db
+refuse_unfinished_restore
+$compose build
 stopped=""
 trap '[ -z "$stopped" ] || echo "UPGRADE FAILED: the API and worker are stopped. Fix the problem above, then run this again." >&2' ERR
 stopped=1
