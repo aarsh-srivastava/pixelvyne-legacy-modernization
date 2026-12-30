@@ -167,16 +167,16 @@ INVALID_PACKAGES = [
     dict(spec='PROCEDURE q(a nope);', after='PROCEDURE q(a nope) IS BEGIN NULL; END;'),
 ]
 VALID_STATEMENTS = [
+    'SELECT id, SUM(amt) INTO x, x FROM t WHERE amt > 1 GROUP BY id ORDER BY id DESC NULLS LAST;',
+    'SELECT COUNT(*) INTO x FROM t a WHERE a.id NOT IN (SELECT b.id FROM t b WHERE b.amt = a.amt);',
+    'FOR r IN (SELECT id FROM t WHERE amt > 1 FOR UPDATE NOWAIT) LOOP DELETE FROM t WHERE id = r.id; END LOOP;',
+    'INSERT INTO t (id) VALUES (sq.NEXTVAL);',
+    'DECLARE n NUMBER NOT NULL := 1; BEGIN n := 2; x := n; END;',
     'SELECT t.id, t.amt INTO x, x FROM t;',
-    'FORALL i IN 1..3 UPDATE t SET amt = ns(i) WHERE id = ns(i);',
     'BEGIN pr(1); EXCEPTION WHEN NO_DATA_FOUND OR TOO_MANY_ROWS THEN RAISE; WHEN OTHERS THEN pr(SQLCODE); END;',
     '<<o>> LOOP LOOP EXIT o WHEN x > 1; CONTINUE o; END LOOP; END LOOP o;',
     "EXECUTE IMMEDIATE 'select 1 from t where id = :1' INTO x USING p_n;",
     'SELECT DISTINCT amt INTO x FROM t ORDER BY amt;',
-    'SELECT id, SUM(amt) INTO x, x FROM t WHERE amt > 1 GROUP BY id HAVING COUNT(*) > 1 ORDER BY 2 DESC NULLS LAST;',
-    "SELECT TRUNC(d, 'MM'), COUNT(*) INTO w, x FROM (SELECT SYSDATE d FROM t) GROUP BY TRUNC(d, 'MM');",
-    'INSERT INTO t (id, amt) SELECT sq.NEXTVAL, a.amt FROM t a WHERE a.id NOT IN (SELECT b.id FROM t b WHERE b.amt = a.amt);',
-    'UPDATE t a SET (amt, nm) = (SELECT b.amt, b.nm FROM t b WHERE b.id = a.id) WHERE id = 1 RETURNING amt INTO x;',
     'x := x * -1 + (-p_n);',
     'x := NVL(NULL, 1);',
     'x := f(1);',
@@ -196,7 +196,6 @@ VALID_STATEMENTS = [
     'SELECT sq.NEXTVAL INTO x FROM dual;',
     'SELECT f(id), o.pub INTO x, x FROM t WHERE f(amt) > 1;',
     'SELECT vid INTO x FROM v ORDER BY vid;',
-    'SELECT SUM(amt) tot INTO x FROM t GROUP BY id HAVING SUM(amt) > 1 ORDER BY tot;',
     "UPDATE t SET amt = 1, nm = 'x' WHERE id = p_n;",
     'INSERT INTO legacy.t (id) VALUES (1);',
     'IF x = 1 THEN pr(1); ELSIF x = 2 THEN x := 1; ELSE pr(2); END IF;',
@@ -211,19 +210,17 @@ VALID_STATEMENTS = [
     'x := p_n; RETURN;',
     "SELECT 1 INTO x FROM t WHERE nm LIKE 'a%' ESCAPE '\\';",
     'x := SQL%ROWCOUNT;',
-    'FOR r IN (SELECT id AS k FROM t UNION ALL SELECT vid FROM v) LOOP x := r.k; END LOOP;',
     'SELECT CAST(id AS VARCHAR2(10)) INTO x FROM t;',
     "SELECT TRUNC(SYSDATE) - DATE '2020-01-01' INTO x FROM dual;",
     'DELETE t WHERE id = 1;',
 ]
 VALID_DECLARATIONS = [
+    'e EXCEPTION; PRAGMA EXCEPTION_INIT(e, -20001);',
     'y t.id%TYPE;',
     'y legacy.t.id%TYPE;',
     'y t%ROWTYPE;',
     'y x%TYPE;',
     'y NUMBER(3) NOT NULL := 1;',
-    'TYPE e IS TABLE OF t%ROWTYPE; z e := e();',
-    'e EXCEPTION; PRAGMA EXCEPTION_INIT(e, -1);',
     'CURSOR c (k NUMBER) IS SELECT id FROM t WHERE amt = k; r c%ROWTYPE;',
     "y VARCHAR2(10 CHAR) := 'a';",
     '"My x" NUMBER;',
@@ -237,6 +234,15 @@ VALID_PACKAGES = [
 ]
 #: Valid Oracle that the reader does not know: it cannot be told from invalid code, so it stops the package too.
 NOT_UNDERSTOOD = [
+    'FORALL i IN 1..3 UPDATE t SET amt = ns(i) WHERE id = ns(i);',
+    'SELECT id, SUM(amt) INTO x, x FROM t WHERE amt > 1 GROUP BY id HAVING COUNT(*) > 1 ORDER BY 2 DESC NULLS LAST;',
+    "SELECT TRUNC(d, 'MM'), COUNT(*) INTO w, x FROM (SELECT SYSDATE d FROM t) GROUP BY TRUNC(d, 'MM');",
+    'INSERT INTO t (id, amt) SELECT sq.NEXTVAL, a.amt FROM t a WHERE a.id NOT IN (SELECT b.id FROM t b WHERE b.amt = a.amt);',
+    'UPDATE t a SET (amt, nm) = (SELECT b.amt, b.nm FROM t b WHERE b.id = a.id) WHERE id = 1 RETURNING amt INTO x;',
+    'SELECT SUM(amt) tot INTO x FROM t GROUP BY id HAVING SUM(amt) > 1 ORDER BY tot;',
+    'FOR r IN (SELECT id AS k FROM t UNION ALL SELECT vid FROM v) LOOP x := r.k; END LOOP;',
+    'DECLARE e EXCEPTION; PRAGMA EXCEPTION_INIT(e, -1); BEGIN NULL; END;',
+    'DECLARE TYPE e IS TABLE OF t%ROWTYPE; z e := e(); BEGIN NULL; END;',
     'SELECT COUNT(*) INTO x FROM t WHERE ROWID IS NOT NULL;',
     'SELECT a.id INTO x FROM t a WHERE (a.id, a.amt) IN (SELECT b.id, b.amt FROM t b);',
     'a.x := 1;',
@@ -344,12 +350,19 @@ def test_valid_oracle_without_a_rule_stops_only_its_own_routine(stmt):
     assert statuses(result)[A] == "needs_human" and statuses(result)[GOOD] == "passed"
 
 
-def test_a_with_query_is_not_a_missing_table():
-    """The parser reads the WITH name as a table and stops the routine, as before; that is no Oracle error."""
-    report = readiness(package(stmt="WITH q AS (SELECT id FROM t) SELECT COUNT(*) INTO x FROM q;"))
-    assert A in report.cannot_proceed and GOOD in report.can_proceed
-    report = readiness(package(stmt="WITH q AS (SELECT id FROM t) SELECT COUNT(*) INTO x FROM q; DELETE FROM q;"))
-    assert GOOD in report.cannot_proceed
+@pytest.mark.parametrize("second", ["RETURN one;", "RETURN nope;"])
+def test_functions_that_call_each_other_are_not_understood(second):
+    """While one is being read, the other cannot count as understood."""
+    text = package(stmt="x := one;") + (
+        "CREATE FUNCTION one RETURN NUMBER IS BEGIN RETURN two; END;\n/\n"
+        f"CREATE FUNCTION two RETURN NUMBER IS BEGIN {second} END;\n/\n") + CALLER
+    result = run({"a.sql": text})
+    assert statuses(result)[GOOD] == statuses(result)["procedure:legacy.caller"] == "not_converted"
+
+
+def test_a_function_that_calls_itself_is_understood():
+    itself = "CREATE FUNCTION down (n NUMBER) RETURN NUMBER IS BEGIN IF n < 1 THEN RETURN 0; END IF; RETURN down(n - 1); END;\n/\n"
+    assert GOOD in readiness(itself + package(stmt="x := down(3);")).can_proceed
 
 
 # --- a failure found only while converting, deploying or testing

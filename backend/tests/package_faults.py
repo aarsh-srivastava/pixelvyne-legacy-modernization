@@ -170,6 +170,43 @@ FAULTS = {
     "default of the wrong kind": ("x BOOLEAN := 1;", "NULL;"),
     "nextval in where": ("", "SELECT 1 INTO q FROM dual WHERE {s}.NEXTVAL > 1;"),
     "function result dropped": ("", "{f}(1);"),
+    # found by the review of ba78d2b
+    "null for not null": ("n NUMBER NOT NULL := NULL;", "NULL;"),
+    "empty text for not null": ("n VARCHAR2(5) NOT NULL := '';", "NULL;"),
+    "null assigned to not null": ("n NUMBER NOT NULL := 1;", "n := NULL;"),
+    "not null in brackets": ("n NUMBER NOT NULL := 1;", "n := (NULL);"),
+    "not null read by into": ("n NUMBER NOT NULL := 1;", "SELECT {c} INTO n FROM {t};"),
+    "cursor row with one name twice": ("", "FOR r IN (SELECT {c}, {c} FROM {t}) LOOP NULL; END LOOP;"),
+    "cursor with one name twice": ("CURSOR c IS SELECT {c}, {c} FROM {t};", "FOR r IN c LOOP NULL; END LOOP;"),
+    "for update after fetch first": ("", "FOR r IN (SELECT {c} FROM {t} FETCH FIRST 1 ROWS ONLY FOR UPDATE) LOOP NULL; END LOOP;"),
+    "for update in insert": ("", "INSERT INTO {t} ({c}) SELECT {c} FROM {t} FOR UPDATE;"),
+    "for update of an aggregate": ("", "SELECT COUNT(*) INTO q FROM {t} FOR UPDATE;"),
+    "for update with distinct": ("", "SELECT DISTINCT {c} INTO q FROM {t} FOR UPDATE;"),
+    "for update with group by": ("", "SELECT {c} INTO q FROM {t} GROUP BY {c} FOR UPDATE;"),
+    "for update in a subquery": ("", "SELECT 1 INTO q FROM dual WHERE 1 IN (SELECT {c} FROM {t} FOR UPDATE);"),
+    "for update in a from list": ("", "SELECT 1 INTO q FROM (SELECT {c} FROM {t} FOR UPDATE);"),
+    "nextval with order by": ("", "SELECT {s}.NEXTVAL INTO q FROM {t} ORDER BY {c};"),
+    "nextval with group by": ("", "SELECT {s}.NEXTVAL INTO q FROM {t} GROUP BY {c};"),
+    "currval with distinct": ("", "SELECT DISTINCT {s}.CURRVAL INTO q FROM {t};"),
+    "nextval in returning": ("", "UPDATE {t} SET {c} = 1 RETURNING {s}.NEXTVAL INTO q;"),
+    "nextval in a subquery": ("", "SELECT (SELECT {s}.NEXTVAL FROM dual) INTO q FROM dual;"),
+    "currval in where": ("", "DELETE FROM {t} WHERE {c} = {s}.CURRVAL;"),
+    "subquery in group by": ("", "SELECT COUNT(*) INTO q FROM {t} GROUP BY (SELECT 1 FROM dual);"),
+    "case of a record": ("r {t}%ROWTYPE;", "CASE r WHEN r THEN NULL; END CASE;"),
+    "case value of a record": ("r {t}%ROWTYPE;", "q := CASE r WHEN r THEN 1 END;"),
+    "records compared": ("r {t}%ROWTYPE;", "IF r = r THEN NULL; END IF;"),
+    "record compared with null": ("r {t}%ROWTYPE;", "IF NULL = r THEN NULL; END IF;"),
+    "collections compared": ("TYPE l IS TABLE OF NUMBER; a l;", "CASE a WHEN a THEN NULL; END CASE;"),
+    "with name twice": ("", "FOR r IN (WITH w AS (SELECT 1 x FROM dual), w AS (SELECT 2 x FROM dual) SELECT x FROM w) LOOP NULL; "
+                            "END LOOP;"),
+    "local routine twice": ("PROCEDURE l IS BEGIN NULL; END; PROCEDURE l IS BEGIN NULL; END;", "NULL;"),
+    "exception handled twice": ("", "BEGIN NULL; EXCEPTION WHEN e0 THEN NULL; WHEN {p}.e0 THEN NULL; END;"),
+    "exception handled twice by number": (
+        "e1 EXCEPTION; PRAGMA EXCEPTION_INIT(e1, -1);", "BEGIN NULL; EXCEPTION WHEN e1 THEN NULL; WHEN DUP_VAL_ON_INDEX THEN NULL; END;"),
+    "two exceptions of one number": (
+        "e1 EXCEPTION; e2 EXCEPTION; PRAGMA EXCEPTION_INIT(e1, -20001); PRAGMA EXCEPTION_INIT(e2, -20001);",
+        "BEGIN NULL; EXCEPTION WHEN e1 THEN NULL; WHEN e2 THEN NULL; END;"),
+    "record with a boolean as into target": ("TYPE x IS RECORD (a NUMBER, f BOOLEAN); r x;", "SELECT 1, 2 INTO r FROM dual;"),
 }
 #: Faults of the package itself: (pattern, replacement) on its text, {p} is its name.
 PACKAGE_FAULTS = {
@@ -187,9 +224,9 @@ PACKAGE_FAULTS = {
 #: Where a statement goes: at the start or end of the first or last routine, or inside a nested block.
 PLACES = ("first start", "last start", "last end", "nested")
 UPLOADS = {
-    "payroll": (SAMPLE, PACKAGE_FILE, "payroll_pkg", dict(t="payroll_runs", c="run_id", d="emp_id", f="net_pay",
+    "payroll": (SAMPLE, PACKAGE_FILE, "payroll_pkg", dict(t="payroll_runs", c="run_id", d="emp_id", f="net_pay", p="payroll_pkg",
                                                           s="payroll_run_seq")),
-    "shop": ({"shop.sql": SHOP}, "shop.sql", "shop", dict(t="sale", c="id", d="units", f="total", s="sale_seq")),
+    "shop": ({"shop.sql": SHOP}, "shop.sql", "shop", dict(t="sale", c="id", d="units", f="total", p="shop", s="sale_seq")),
 }
 _NEVER = ("  DECLARE\n    q NUMBER; b BOOLEAN;\n    PROCEDURE pout (x OUT NUMBER) IS BEGIN x := 1; END pout;\n"
           "    PROCEDURE holder (p_in IN NUMBER) IS\n      {declare}\n    BEGIN\n      IF 1 = 2 THEN {statement} END IF;\n"
@@ -214,9 +251,10 @@ def with_fault(upload: str, fault: str | None, place: str) -> dict[str, str]:
     code = _NEVER.replace("{declare}", declare).replace("{statement}", statement)
     for key, value in names.items():
         code = code.replace("{" + key + "}", value)
-    if place == "last end" and package == "payroll_pkg":
-        assert "RETURN" not in code[:0]
-    return {**files, file: _insert(files[file], package, place, code)}
+    text = _insert(files[file], package, place, code)
+    if "e0" in statement:
+        text = text.replace(f"PACKAGE {package} AS\n", f"PACKAGE {package} AS\n  e0 EXCEPTION;\n")
+    return {**files, file: text}
 
 
 def with_package_fault(upload: str, fault: str) -> dict[str, str]:

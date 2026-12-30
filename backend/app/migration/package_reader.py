@@ -113,6 +113,7 @@ class Symbol:
     routines: list[Routine] = field(default_factory=list)
     params: tuple[Parameter, ...] = ()                      # a cursor's
     not_null: bool = False
+    code: int | None = None                                 # an exception's error number
     strong: bool = True                                     # False: a REF CURSOR variable, columns not known
 
 
@@ -136,6 +137,7 @@ class Source:
     alias: str | None
     table: str | None                                       # its own name, usable when it has no alias
     columns: tuple[str, ...]
+    real: bool = True                                       # a table, not a view, a query or DUAL
 
 
 @dataclass
@@ -146,8 +148,8 @@ class Query:
     clause: str = "SELECT"
     in_aggregate: bool = False
     distinct: bool = False
-    groups: tuple[bool, list] = (False, [])                     # (grouped?, [(text, columns)])
-
+    subqueries: int = 0
+    groups: tuple[bool, list] = (False, [])                     # (grouped?, the columns of GROUP BY)
 
 def canonical(word: str) -> str:
     return word[1:-1] if word.startswith('"') else word.upper()
@@ -174,10 +176,10 @@ class World:
         """What ``once`` caught for ``key``, with its place in that object's own source."""
         return self._read[key]
 
-    def once(self, key: str, at: int, what: str, read, pending=None):
+    def once(self, key: str, at: int, what: str, read):
         """``read()``, once; NotUnderstood of it becomes one of the code at ``at`` that uses the object."""
         if key not in self._read:
-            self._read[key] = pending
+            self._read[key] = None
             try:
                 self._read[key] = read()
             except NotUnderstood as exc:
@@ -261,10 +263,9 @@ class Reader(_Tokens):
         self.loops: list[str | None] = []
         self.returns: Type | None | str = "none"             # "none": not in a routine
         self.handler = False
-        self.sequence_ok = True
         self.view = False
         self.routine_level = False                            # in the declarations of a routine itself
-        self.with_queries: dict[str, tuple[str, ...]] = {}
+        self.itself: tuple = (None, None)                     # a standalone routine that may call itself
 
     # -- tokens
 
@@ -441,24 +442,28 @@ class Reader(_Tokens):
             return self.cursor()
         name = self.name("a declaration")
         if self.accept("EXCEPTION"):
+            if name in EXCEPTIONS or self.scope.find(name) is not None:
+                self.fail(f"a second exception {name.lower()} is not understood", first)
             self.declare(name, Symbol("exception"), first)
             return self.expect(";")
         constant = self.accept("CONSTANT")
         found = self.type()
         if found.kind == CURSOR and (constant or self.scope is self.package_scope):
             self.fail("a package cannot declare a cursor variable (PLS-00994), nor can it be constant", first)
-        not_null = self.word() == "NOT"
-        self.value(found, needed="a constant needs a value" if constant else None)
+        not_null = not constant and found.kind == VALUE and self.accept("NOT", "NULL")
+        if not_null:
+            if not self.accept(":="):
+                self.expect("DEFAULT")
+            self.literal()
+        else:
+            self.value(found, needed="a constant needs a value" if constant else None)
         self.declare(name, Symbol("constant" if constant else "variable", found, strong=found.kind != CURSOR,
                                   not_null=not_null), first)
         self.expect(";")
         return None
 
     def value(self, wanted: Type, needed: str | None = None) -> bool:
-        """[NOT NULL] [:= | DEFAULT expression]"""
-        if self.accept("NOT"):
-            self.expect("NULL")
-            needed = needed or "NOT NULL needs a value"
+        """[:= | DEFAULT expression]"""
         if self.accept(":=") or self.accept("DEFAULT"):
             i = self.i
             self.fits(wanted, self.expression(), i)
@@ -492,10 +497,15 @@ class Reader(_Tokens):
         if symbol is None or symbol.kind != "exception":
             self.fail(f"PRAGMA EXCEPTION_INIT needs an exception declared in the same block, not {self.raw[i]}", i)
         self.expect(",")
-        if self.word() != "-":
-            self.expected("a negative error number")
-        if self.whole_number(-1000000, -1) == -1403:
-            self.fail("-1403 is not allowed here (PLS-00701)", self.i - 1)
+        code = self.whole_number(-20999, -20000)
+        scope: Scope | None = self.scope
+        while scope is not None:                                # two exceptions of one number cannot both be handled
+            if any(other.code == code for other in scope.names.values()):
+                self.fail(f"the error number {code} is given twice", i)
+            scope = scope.parent
+        if symbol.code is not None:
+            self.fail(f"{self.raw[i]} gets a second error number", i)
+        symbol.code = code
         self.expect(")", ";")
 
     def type_body(self) -> Type:
@@ -530,8 +540,8 @@ class Reader(_Tokens):
 
     def element_type(self) -> Type:
         i, found = self.i, self.type()
-        if found.kind == CURSOR:
-            self.fail("a record or collection cannot hold a cursor variable (PLS-00989)", i)
+        if found.kind != VALUE:
+            self.fail(f"a record or collection of {found.kind} values is not understood", i)
         return found
 
     def cursor(self) -> None:
@@ -547,7 +557,7 @@ class Reader(_Tokens):
             self.declare(name, Symbol("cursor", returned, params=params), i)
             return self.expect(";")
         self.expect("IS")
-        columns = self.query()
+        columns = self.query("cursor")
         self.scope = scope
         found = self.row_of(columns)
         if returned is not None and (returned.kind != RECORD or len(returned.fields or ()) != len(columns)):
@@ -630,6 +640,8 @@ class Reader(_Tokens):
         inner, self.scope = self.scope, outer
         if self.accept(";"):
             self.fail(f"the forward declaration of local routine {name.lower()} is not followed", i)
+        if outer.find(name) is not None:
+            self.fail(f"a second {name.lower()} in the same routine or package is not understood", i)
         self.routine_symbol(name, routine, i)
         self.scope = inner
         self.implementation(name, routine)
@@ -674,6 +686,8 @@ class Reader(_Tokens):
                 seen.add("OTHERS")
             else:
                 while True:
+                    if self.word(1) == ".":
+                        self.fail("a handler for an exception of another unit is not understood")
                     name = self.exception()
                     if name in seen:
                         self.fail(f"exception {name.lower()} has two handlers", self.i - 1)
@@ -717,9 +731,9 @@ class Reader(_Tokens):
                 self.fail("a label is understood only before a loop or a block", first)
         simple = {"NULL": self.null, "RETURN": self.return_, "IF": self.if_, "CASE": self.case_statement,
                   "EXIT": self.exit, "CONTINUE": self.exit, "RAISE": self.raise_, "SELECT": self.select_into,
-                  "WITH": self.select_into, "INSERT": self.dml, "UPDATE": self.dml, "DELETE": self.dml, "OPEN": self.open,
+                  "INSERT": self.dml, "UPDATE": self.dml, "DELETE": self.dml, "OPEN": self.open,
                   "FETCH": self.fetch, "CLOSE": self.close, "COMMIT": self.transaction, "ROLLBACK": self.transaction,
-                  "SAVEPOINT": self.transaction, "EXECUTE": self.execute, "FORALL": self.forall}
+                  "SAVEPOINT": self.transaction, "EXECUTE": self.execute}
         if word in ("LOOP", "WHILE", "FOR"):
             self.loop(label)
         elif word in ("BEGIN", "DECLARE"):
@@ -768,7 +782,7 @@ class Reader(_Tokens):
 
     def case_statement(self) -> None:
         self.expect("CASE")
-        subject = None if self.word() == "WHEN" else self.expression()
+        subject = self.case_subject()
         if self.word() != "WHEN":
             self.expected("WHEN")
         while self.accept("WHEN"):
@@ -779,6 +793,14 @@ class Reader(_Tokens):
         if self.accept("ELSE"):
             self.statements("END")
         self.expect("END", "CASE", ";")
+
+    def case_subject(self) -> Type | None:
+        if self.word() == "WHEN":
+            return None
+        i, found = self.i, self.expression()
+        if found.kind != VALUE:
+            self.fail(f"CASE of a {found.kind} is not understood", i)
+        return found
 
     def exit(self) -> None:
         i = self.i
@@ -826,9 +848,9 @@ class Reader(_Tokens):
         self.scope = outer
 
     def loop_range(self) -> Symbol:
-        if self.word() == "(" and self.word(1) in ("SELECT", "WITH"):
+        if self.word() == "(" and self.word(1) == "SELECT":
             self.i += 1
-            columns = self.query()
+            columns = self.query("cursor")
             self.expect(")")
             return Symbol("index", self.row_of(columns))
         if self.is_name():
@@ -845,29 +867,6 @@ class Reader(_Tokens):
         self.expect("..")
         self.plain()
         return Symbol("index")
-
-    def forall(self) -> None:
-        self.expect("FORALL")
-        outer, self.scope = self.scope, Scope(self.scope)
-        i = self.i
-        name = self.name("an index")
-        self.expect("IN")
-        self.plain()
-        self.expect("..")
-        self.plain()
-        self.declare(name, Symbol("index"), i)
-        if self.word() not in ("INSERT", "UPDATE", "DELETE"):
-            self.expected("INSERT, UPDATE or DELETE")
-        start = self.i
-        self.dml()
-        used = [k for k in range(start, self.i) if self.up[k] == name]
-        for k in used:                                        # only as the index of a collection
-            symbol = self.scope.find(canonical(self.raw[k - 2]))
-            if self.up[k - 1] != "(" or self.up[k + 1] != ")" or symbol is None or symbol.type.kind != TABLE:
-                self.fail(f"{name.lower()} may stand only as the index of a collection here", k)
-        if not used:
-            self.fail("FORALL needs a collection element in its statement", start)
-        self.scope = outer
 
     def plain(self) -> None:
         """An expression that is a plain value."""
@@ -900,8 +899,8 @@ class Reader(_Tokens):
             if symbol.kind == "in":
                 self.fail("an IN parameter cannot be opened", i)
             self.expect("FOR")
-            if self.word() in ("SELECT", "WITH"):
-                self.query()
+            if self.word() == "SELECT":
+                self.query("cursor")
             else:
                 self.plain()
                 self.using()
@@ -964,6 +963,8 @@ class Reader(_Tokens):
             if any(t.kind != TABLE for t in targets):
                 self.fail("BULK COLLECT needs a collection", i)
             targets = [t.element for t in targets]
+        if any(kind != VALUE for t in targets if t.kind == RECORD for kind in (f.kind for _, f in t.fields or ())):
+            self.fail("INTO a record with fields that are no plain values is not understood", i)
         if len(targets) == 1 and targets[0].kind == RECORD:
             if count is not None and len(targets[0].fields or ()) != count:
                 self.fail(f"{count} columns do not fit the record's {len(targets[0].fields or ())} fields", i)
@@ -975,8 +976,14 @@ class Reader(_Tokens):
 
     # assignments and calls
 
-    def target(self) -> Type:
-        """Something that can be assigned: its type."""
+    def literal(self) -> None:
+        """A number or a string that is not empty: all that a NOT NULL variable takes here."""
+        if not _NUMBER.match(self.word()) and not (self.word().startswith("'") and len(self.word()) > 2):
+            self.expected("a number or text for a variable that is NOT NULL")
+        self.i += 1
+
+    def target(self, *, literal: bool = False) -> Type:
+        """Something that can be assigned: its type. ``literal``: by a literal, which a NOT NULL variable needs."""
         first = self.i
         name = self.name("a variable")
         symbol = self.scope.find(name)
@@ -991,6 +998,8 @@ class Reader(_Tokens):
             self.fail(f"{name.lower()} is {why}, so it cannot be assigned", first)
         if symbol.kind != "variable":
             self.fail(f"{name.lower()} is not a variable", first)
+        if symbol.not_null and not literal:
+            self.fail(f"{name.lower()} is NOT NULL, and only a literal is understood as its value", first)
         found = symbol.type
         while True:
             if self.word() == "." and self.is_name(1):
@@ -1015,10 +1024,15 @@ class Reader(_Tokens):
             depth += (self.up[end] == "(") - (self.up[end] == ")")
             end += 1
         if end < len(self.up) and self.up[end] == ":=":
-            wanted = self.target()
+            symbol = self.scope.find(canonical(self.raw[first]))
+            literal = symbol is not None and symbol.not_null
+            wanted = self.target(literal=literal)
             self.expect(":=")
             i = self.i
-            self.fits(wanted, self.expression(), i)
+            if literal:
+                self.literal()
+            elif wanted.kind != VALUE or not self.sequence_value(";"):
+                self.fits(wanted, self.expression(), i)
             return self.expect(";")
         if self.accept("RAISE_APPLICATION_ERROR") and self.scope.find("RAISE_APPLICATION_ERROR") is None:
             self.plain_arguments("RAISE_APPLICATION_ERROR", 2, 3, first)
@@ -1073,6 +1087,8 @@ class Reader(_Tokens):
         if len(rest) != 1 or len(found) != 1:
             self.fail(f"{written} is declared nowhere PixelVyne can see: not in the routine, not in the package, not in "
                       "the upload", i)
+        if found[0].object_id == self.itself[0]:
+            return [self.itself[1]]
         return [read_standalone(self.world, found[0], self.at[i])]
 
     def split_schema(self, parts: list[str]) -> tuple[str, list[str]]:
@@ -1177,7 +1193,7 @@ class Reader(_Tokens):
             if not self.in_sql:
                 self.fail("EXISTS is allowed only inside an SQL statement")
             self.i += 2
-            self.query(nested=True)
+            self.subquery()
             self.expect(")")
             return FLAG
         first, left = self.i, self.additive()
@@ -1198,7 +1214,7 @@ class Reader(_Tokens):
         if self.accept("IS"):
             self.accept("NOT")
             self.expect("NULL")
-            if left.kind in (RECORD, CURSOR):
+            if left.kind not in (VALUE, BOOL, ANY):
                 self.fail(f"a {left.kind} cannot be tested for NULL", first)
             return FLAG
         if self.word() in ("BETWEEN", "IN", "LIKE") or self.word() == "NOT" and self.word(1) in ("BETWEEN", "IN", "LIKE"):
@@ -1214,8 +1230,8 @@ class Reader(_Tokens):
                     self.plain()
             else:
                 self.expect("IN", "(")
-                if self.word() in ("SELECT", "WITH"):
-                    self.subquery(1)
+                if self.word() == "SELECT":
+                    self.subquery()
                 else:
                     self.plain()
                     while self.accept(","):
@@ -1224,12 +1240,14 @@ class Reader(_Tokens):
             return FLAG
         return left
 
-    def subquery(self, columns: int) -> None:
+    def subquery(self) -> None:
+        """A query inside a condition or value: one column, and no groups."""
         i = self.i
-        if not self.in_sql:
-            self.fail("a query inside a PL/SQL expression is not allowed")
-        if len(self.query(nested=True)) != columns:
-            self.fail(f"this query must have {columns} column{'s' * (columns > 1)}", i)
+        if not self.in_sql or self.queries[-1].clause == "ON":
+            self.fail("a query is not understood here")
+        self.queries[-1].subqueries += 1
+        if len(self.query("value")) != 1:
+            self.fail("this query must have one column", i)
 
     def additive(self) -> Type:
         first, found = self.i, self.term()
@@ -1277,8 +1295,8 @@ class Reader(_Tokens):
         if word in ("DATE", "TIMESTAMP", "INTERVAL"):
             return self.dated_literal(word)
         if self.accept("("):
-            if self.word() in ("SELECT", "WITH"):
-                self.subquery(1)
+            if self.word() == "SELECT":
+                self.subquery()
                 found = PLAIN
             else:
                 found = self.expression()
@@ -1311,7 +1329,7 @@ class Reader(_Tokens):
         return PLAIN
 
     def case_expression(self) -> Type:
-        subject = None if self.word() == "WHEN" else self.expression()
+        subject = self.case_subject()
         found: Type | None = None
         if self.word() != "WHEN":
             self.expected("WHEN")
@@ -1359,16 +1377,9 @@ class Reader(_Tokens):
                 return PLAIN
         parts = self.dotted_value()
         written = ".".join(self.raw[first:self.i:2])
-        if self.word() == "." and self.word(1) in ("NEXTVAL", "CURRVAL"):
-            self.i += 2
-            schema, rest = self.split_schema(parts)
-            if len(rest) != 1 or not any(o.type is ObjectType.SEQUENCE for o in self.world.find(schema, rest[0])):
-                self.fail(f"{written} is not a sequence PixelVyne can find", first)
-            if not self.sequence_ok:
-                self.fail(f"{written}.{self.raw[self.i - 1]} is not allowed in this part of a statement", first)
-            if self.in_sql:
-                self.queries[-1].used.append(("", "NEXTVAL"))       # and so not beside an aggregate
-            return PLAIN
+        if self.word() == ".":
+            self.fail("a sequence is understood only as x := s.NEXTVAL;, as a value of INSERT, or in SELECT s.NEXTVAL "
+                      "INTO x FROM dual;", first)
         symbol = self.scope.find(parts[0])
         used = 1
         if symbol is None and len(parts) > 1:
@@ -1412,6 +1423,20 @@ class Reader(_Tokens):
         if self.in_sql and found.kind != VALUE:
             self.fail(f"{written} is a {found.kind}, which SQL does not know", first)
         return found
+
+    def sequence_value(self, *ends: str) -> bool:
+        """Takes [schema.]sequence.NEXTVAL (or CURRVAL) when it stands alone before one of ``ends``."""
+        k = 0
+        while self.is_name(k) and self.word(k + 1) == ".":
+            k += 2
+        if not k or self.word(k) not in ("NEXTVAL", "CURRVAL") or self.word(k + 1) not in ends:
+            return False
+        schema, rest = self.split_schema([canonical(w) for w in self.raw[self.i:self.i + k:2]])
+        if len(rest) != 1 or self.scope.find(rest[0]) is not None or not any(
+                o.type is ObjectType.SEQUENCE for o in self.world.find(schema, rest[0])):
+            self.fail(f"{self.word()} is not a sequence PixelVyne can find")
+        self.i += k + 1
+        return True
 
     def dotted_value(self) -> list[str]:
         """The parts of a name in an expression; the methods of a collection are no reserved words here."""
@@ -1579,61 +1604,22 @@ class Reader(_Tokens):
                 return True
         return False
 
-    def query(self, *, into: bool = False, nested: bool = False) -> list[str | None]:
-        """A query with ORDER BY and row limits; the names of its columns (None: an expression without one).
-        ``nested``: a query in a condition or value, which takes neither."""
-        outer_with, self.with_queries = self.with_queries, dict(self.with_queries)
-        if self.accept("WITH"):
-            while True:
-                i = self.i
-                name = self.name()
-                names = self.name_list() if self.word() == "(" else None
-                self.expect("AS", "(")
-                self.queries, saved = [Query()], self.queries       # a WITH query does not see the tables around it
-                columns = self.query()
-                self.queries = saved
-                self.expect(")")
-                if names is not None and len(names) != len(columns) or names is None and (
-                        None in columns or len(set(columns)) != len(columns)):
-                    self.fail(f"the columns of {name.lower()} are not clear", i)
-                self.with_queries[name] = tuple(names or columns)
-                if not self.accept(","):
-                    break
-        columns, query, items = self.select(into)
-        compound = False
-        while self.word() in ("UNION", "MINUS", "INTERSECT"):
-            compound = True
-            if self.accept("UNION"):
-                self.accept("ALL")
-            else:
-                self.i += 1
-            i = self.i
-            if len(self.select(False)[0]) != len(columns):
-                self.fail("the parts of this query have different numbers of columns", i)
-        if compound and any("NEXTVAL" in item[1] for item in items):
-            self.fail("NEXTVAL is not allowed in this query")
-        if nested and self.word() in ("ORDER", "FETCH"):
-            self.fail(f"{self.word()} is not understood in a query that is part of a condition or value")
-        if self.accept("ORDER", "BY"):
-            self.order_by(columns, query, items, compound)
-        if self.accept("FETCH"):
-            if self.word() not in ("FIRST", "NEXT"):
-                self.expected("FIRST or NEXT")
-            self.i += 1
-            self.plain()
-            if self.word() not in ("ROW", "ROWS"):
-                self.expected("ROWS")
-            self.i += 1
-            self.expect("ONLY")
-        if self.word() == "FOR" and len(self.queries) == 0:
-            if compound or query.distinct or query.aggregates or query.clause == "GROUPED":
-                self.fail("FOR UPDATE is not allowed in this query")
+    def query(self, use: str) -> list[str | None]:
+        """A query; the names of its columns (None: an expression without one). ``use`` says where it stands and so
+        which clauses it may have: "cursor" and "into" take ORDER BY or FOR UPDATE, "view" ORDER BY, the others
+        ("rows": a FROM list or INSERT; "value": a condition or value) neither. WITH, UNION, HAVING and row limits are
+        not read: a person looks at them."""
+        columns, query = self.select(use == "into")
+        if use in ("cursor", "view") or use == "rows" and self.queries:
+            if None in columns or len(set(columns)) != len(columns):
+                self.fail("every column of this query needs a name of its own")
+        if self.word() == "ORDER" and use in ("cursor", "into", "view"):
+            self.order_by(columns, query)
+        elif self.word() == "FOR" and use in ("cursor", "into"):
+            if query.distinct or query.groups[0] or len(query.sources) != 1 or not query.sources[0].real:
+                self.fail("FOR UPDATE is understood only for a plain query of one table")
             self.expect("FOR", "UPDATE")
-            if self.accept("WAIT"):
-                self.whole_number(0, 1000000)
-            else:
-                self.accept("NOWAIT")
-        self.with_queries = outer_with
+            self.accept("NOWAIT")
         return columns
 
     def name_list(self) -> list[str]:
@@ -1646,8 +1632,8 @@ class Reader(_Tokens):
         self.expect(")")
         return found
 
-    def select(self, into: bool) -> tuple[list[str | None], Query, list[tuple]]:
-        """SELECT ... FROM ... WHERE ... GROUP BY ... HAVING. The FROM list is read first: it says what names mean."""
+    def select(self, into: bool) -> tuple[list[str | None], Query]:
+        """SELECT ... FROM ... WHERE ... GROUP BY. The FROM list is read first: it says what names mean."""
         first = self.i
         self.expect("SELECT")
         distinct = self.word() in ("DISTINCT", "UNIQUE")
@@ -1661,17 +1647,14 @@ class Reader(_Tokens):
             self.i += 1
         if self.word() != "FROM" or depth:
             self.expected("FROM")
-        top = not self.queries
-        query, sequence = Query(), self.sequence_ok
+        query = Query()
         self.queries.append(query)
-        self.sequence_ok = False
         self.i += 1
         query.clause = "FROM"
         self.from_list(query)
         query.used.clear()
         after = self.i
         self.i, query.clause = start, "SELECT"
-        self.sequence_ok = top and sequence and not distinct
         items: list[tuple[str | None, str, list, int]] = []        # (name, text, columns used, aggregates)
         while True:
             if self.word() == "*" and items or items and items[-1][1] == "**":
@@ -1679,7 +1662,6 @@ class Reader(_Tokens):
             items += self.select_item(query)
             if not self.accept(","):
                 break
-        self.sequence_ok = False
         names = [item[0] for item in items]
         if into:
             self.queries.pop()                                      # targets are PL/SQL variables
@@ -1688,48 +1670,40 @@ class Reader(_Tokens):
         if self.word() != "FROM":
             self.expected("FROM")
         self.i = after
+        selected = query.subqueries                                 # those of the SELECT list
         if self.accept("WHERE"):
             query.clause = "WHERE"
             self.condition()
-        groups: list[tuple[str, list]] = []
-        grouped = False
+        if query.aggregates and selected:
+            self.fail("a subquery beside an aggregate or GROUP BY is not understood", first)
+        groups: list[tuple[str, str]] = []
         if self.accept("GROUP", "BY"):
-            grouped = True
-            query.clause = "GROUP"
+            if selected or distinct:
+                self.fail("GROUP BY with a subquery or DISTINCT is not understood")
             while True:
-                if _NUMBER.match(self.word()):
-                    self.expected("a column or expression")
-                mark, i = len(query.used), self.i
-                self.plain()
-                groups.append((self.text(i), query.used[mark:]))
+                mark = len(query.used)
+                if not self.is_name() or not self.column() or len(query.used) == mark:
+                    self.expected("a column of this query")
+                groups.append(query.used[-1])
                 if not self.accept(","):
                     break
-        checks = list(items)
-        if self.accept("HAVING"):
-            query.clause = "HAVING"
-            mark, i = len(query.used), self.i
-            self.condition()
-            checks.append((None, self.text(i), query.used[mark:], 1))
-        self.sequence_ok = sequence
-        query.groups = (grouped or query.aggregates > 0 or len(checks) > len(items), groups)
-        for _, text, used, _count in checks:
-            self.grouped(query, text, used, first)
-        query.clause = "GROUPED" if query.groups[0] else "ORDER"
+        query.groups = (bool(groups) or query.aggregates > 0, groups)
+        if distinct and query.groups[0]:
+            self.fail("DISTINCT with an aggregate is not understood", first)
+        for item in items:
+            self.grouped(query, item[2], first)
         query.distinct = distinct
         self.queries.pop()
-        return names, query, items
+        return names, query
 
     def text(self, start: int) -> str:
         return " ".join(self.up[start:self.i])
 
-    def grouped(self, query: Query, text: str, used: list, i: int) -> None:
+    def grouped(self, query: Query, used: list, i: int) -> None:
         """In a query with GROUP BY or an aggregate, a column outside an aggregate must be in GROUP BY."""
         active, groups = query.groups
-        if not active or any(text == g for g, _ in groups):
-            return
-        single = {columns[0] for g, columns in groups if len(columns) == 1 and re.fullmatch(r'(?:[\w$#"]+ \. )*[\w$#"]+', g)}
-        missing = [c for c in used if c not in single]
-        if missing:
+        missing = [c for c in used if c not in groups]
+        if active and missing:
             self.fail(f"the column {missing[0][1].lower()} is neither in GROUP BY nor inside an aggregate", i)
 
     def select_item(self, query: Query) -> list[tuple]:
@@ -1761,18 +1735,15 @@ class Reader(_Tokens):
         while True:
             before, query.sources = query.sources, []          # ON does not see what stands before a comma
             self.from_item(query)
-            while self.word() in ("JOIN", "INNER", "LEFT", "RIGHT", "FULL", "CROSS"):
-                cross = self.accept("CROSS")
-                if not cross and not self.accept("INNER") and self.word() != "JOIN":
-                    self.i += 1
+            while self.word() in ("JOIN", "INNER", "LEFT"):
+                if not self.accept("INNER") and self.accept("LEFT"):
                     self.accept("OUTER")
                 self.expect("JOIN")
                 self.from_item(query)
-                if not cross:
-                    self.expect("ON")
-                    query.clause = "ON"
-                    self.condition()
-                    query.clause = "FROM"
+                self.expect("ON")
+                query.clause = "ON"
+                self.condition()
+                query.clause = "FROM"
             names = [s.alias or s.table for s in before + query.sources if s.alias or s.table]
             if len(set(names)) != len(names):
                 self.fail("two tables of this query have one name")
@@ -1783,50 +1754,35 @@ class Reader(_Tokens):
     def from_item(self, query: Query) -> None:
         i = self.i
         if self.accept("("):
-            if self.word() not in ("SELECT", "WITH"):
-                self.expected("SELECT")
             around, self.queries = self.queries, self.queries[:-1] or [Query()]    # it does not see its neighbours
-            columns = self.query()
+            columns = self.query("rows")
             self.queries = around
             self.expect(")")
-            table, named = None, tuple(c if c is not None and columns.count(c) == 1 else f"?{k}"
-                                       for k, c in enumerate(columns))
+            table, named, real = None, tuple(columns), False
         elif self.accept("DUAL"):
-            table, named = "DUAL", ("DUMMY",)
+            table, named, real = "DUAL", ("DUMMY",), False
         else:
             parts = self.dotted()
-            inner = self.with_queries
-            table = parts[-1]
-            named = inner[table] if len(parts) == 1 and table in inner else self.table(parts, i)[1]
+            obj, named, _ = self.table(parts, i)
+            table, real = parts[-1], obj.type is ObjectType.TABLE
         alias = self.name() if self.is_name() else None
         name = alias or table
         if name is not None and name in {s.alias or s.table for s in query.sources}:
             self.fail(f"two tables of this query are called {name.lower()}", i)
-        query.sources.append(Source(alias, None if alias else table, named))
+        query.sources.append(Source(alias, None if alias else table, named, real))
 
-    def order_by(self, columns: list[str | None], query: Query, items: list[tuple], compound: bool) -> None:
+    def order_by(self, columns: list[str | None], query: Query) -> None:
+        """ORDER BY plain columns: selected ones by name, or others of a query without DISTINCT or groups."""
+        self.expect("ORDER", "BY")
         self.queries.append(query)
-        saved, self.sequence_ok = self.sequence_ok, False
-        query.clause, was = "ORDER", query.clause
         while True:
-            i = self.i
-            if self.word().isdigit():
-                if not 1 <= int(self.word()) <= len(columns):
-                    self.fail("ORDER BY names a column that the query does not have")
+            name = canonical(self.word()) if self.is_name() else None
+            if name in columns and self.word(1) != ".":
+                if columns.count(name) > 1:
+                    self.fail(f"{self.word()} names two columns of the query")
                 self.i += 1
-            elif self.is_name() and canonical(self.raw[i]) in columns and self.word(1) in (
-                    ",", "", ")", ";", "ASC", "DESC", "NULLS", "FETCH", "FOR"):
-                if columns.count(canonical(self.raw[i])) > 1:
-                    self.fail(f"{self.raw[i]} names two columns of the query")
-                self.i += 1
-            elif compound:
+            elif query.distinct or query.groups[0] or name is None or not self.column():
                 self.expected("a column of the query")
-            else:
-                mark = len(query.used)
-                self.plain()
-                if query.distinct and self.text(i) not in {item[1] for item in items}:
-                    self.fail("with DISTINCT, ORDER BY must use a selected column", i)
-                self.grouped(query, self.text(i), query.used[mark:], i)
             if self.word() in ("ASC", "DESC"):
                 self.i += 1
             if self.accept("NULLS"):
@@ -1835,14 +1791,16 @@ class Reader(_Tokens):
                 self.i += 1
             if not self.accept(","):
                 break
-        if query.aggregates and not query.groups[0]:
-            self.fail("an aggregate in ORDER BY of a query without one")
-        query.clause, self.sequence_ok = was, saved
         self.queries.pop()
 
     def select_into(self) -> None:
-        self.query(into=True)
-        self.expect(";")
+        self.i += 1
+        if self.sequence_value("INTO"):                    # SELECT s.NEXTVAL INTO x FROM dual;
+            self.into(1, self.i)
+            return self.expect("FROM", "DUAL", ";")
+        self.i -= 1
+        self.query("into")
+        return self.expect(";")
 
     def dml(self) -> None:
         word = self.word()
@@ -1868,7 +1826,6 @@ class Reader(_Tokens):
                 self.expect("SET")
                 self.assignments(writable)
             query.clause = "WHERE"
-            sequence, self.sequence_ok = self.sequence_ok, False
             if self.accept("WHERE"):
                 if self.accept("CURRENT", "OF"):
                     k = self.i
@@ -1876,7 +1833,6 @@ class Reader(_Tokens):
                         self.fail("CURRENT OF needs a declared cursor", k)
                     self.fail("whether this cursor locks its rows is not checked (WHERE CURRENT OF)", k)
                 self.condition()
-            self.sequence_ok = sequence
             self.queries.pop()
         if self.word() in ("RETURNING", "RETURN"):
             k = self.i
@@ -1902,7 +1858,7 @@ class Reader(_Tokens):
 
     def insert(self, columns: tuple[str, ...], writable: list[str], source: Source) -> None:
         seen: list[str] = []
-        if self.word() == "(" and self.word(1) not in ("SELECT", "WITH"):
+        if self.word() == "(" and self.word(1) != "SELECT":
             self.i += 1
             self.column_name(writable, seen)
             while self.accept(","):
@@ -1921,15 +1877,15 @@ class Reader(_Tokens):
             self.queries.append(Query(clause="VALUES"))
             count = 0
             while True:
-                if not self.accept("DEFAULT"):
+                if not self.accept("DEFAULT") and not self.sequence_value(",", ")"):
                     self.plain()
                 count += 1
                 if not self.accept(","):
                     break
             self.queries.pop()
             self.expect(")")
-        elif self.word() in ("SELECT", "WITH"):
-            count = len(self.query())
+        elif self.word() == "SELECT":
+            count = len(self.query("rows"))
             if self.word() in ("RETURNING", "RETURN"):
                 self.fail("RETURNING is not allowed after INSERT ... SELECT")
         else:
@@ -1939,23 +1895,14 @@ class Reader(_Tokens):
 
     def assignments(self, writable: list[str]) -> None:
         seen: list[str] = []
+        source = self.queries[-1].sources[0]
         while True:
-            if self.accept("("):
-                before = len(seen)
-                self.column_name(writable, seen)
-                while self.accept(","):
-                    self.column_name(writable, seen)
-                self.expect(")", "=", "(")
-                self.subquery(len(seen) - before)
-                self.expect(")")
-            else:
-                if self.word(1) == "." and self.is_name() and canonical(self.raw[self.i]) in (
-                        self.queries[-1].sources[0].alias, self.queries[-1].sources[0].table):
-                    self.i += 2
-                self.column_name(writable, seen)
-                self.expect("=")
-                if not self.accept("DEFAULT"):
-                    self.plain()
+            if self.word(1) == "." and self.is_name() and canonical(self.raw[self.i]) in (source.alias, source.table):
+                self.i += 2
+            self.column_name(writable, seen)
+            self.expect("=")
+            if not self.accept("DEFAULT"):
+                self.plain()
             if not self.accept(","):
                 break
 
@@ -2008,11 +1955,12 @@ def read_standalone(world: World, obj: IRObject, at: int) -> Routine:
     reader, name, routine = world.once(key, at, what, heading)
 
     def body() -> bool:
+        reader.itself = obj.object_id, routine
         reader.implementation(name, routine)
         _finished(reader)
         return True
 
-    world.once(obj.object_id, at, what, body, pending=True)
+    world.once(obj.object_id, at, what, body)
     return routine
 
 
@@ -2020,12 +1968,11 @@ def read_view(world: World, obj: IRObject) -> tuple[str, ...]:
     """The columns of a view whose query is understood."""
     reader = _object_reader(world, obj)
     reader.view = True
-    reader.sequence_ok = False
     reader.expect("VIEW")
     reader.dotted()
     names = reader.name_list() if reader.word() == "(" else None
     reader.expect("AS")
-    columns = reader.query()
+    columns = reader.query("view")
     if reader.accept("WITH"):
         reader.expect("READ", "ONLY")
     reader.accept(";")
@@ -2122,7 +2069,7 @@ def read_body(world: World, obj: IRObject, source: str, masked: str, spec: Scope
         return
     scope = Scope()
     for key, symbol in spec.names.items():                    # routines get the body's own list
-        scope.names[key] = Symbol(symbol.kind, symbol.type, list(symbol.routines), symbol.params, symbol.not_null, symbol.strong)
+        scope.names[key] = replace(symbol, routines=list(symbol.routines))
     reader.scope = reader.package_scope = scope
     reader.package = name
     while reader.word() not in ("BEGIN", "END", ""):
