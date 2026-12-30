@@ -206,6 +206,7 @@ def build_readiness(
     locations: Mapping[str, object] | None = None,
     *,
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
+    joined_words: frozenset[str] | None = None,
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -226,7 +227,7 @@ def build_readiness(
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
     roots = {*stops, *unmapped_refs}
     tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
-    reach = with_unseen_uses(objects, graph) if roots else graph
+    reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
     downstream = {root: _stopped_with(reach, root, tables) for root in roots}
     stopped_by = _root_causes(stops, unmapped_refs, downstream)
 
@@ -437,6 +438,8 @@ def build_tickets(
     """One open ticket per needs_human outcome. ``tests_for(object_id)`` gives its golden tests."""
     by_id = {o.object_id: o for o in objects}
     statuses = {o.object_id: o.status for o in outcomes}
+    tables = frozenset(i for i, o in by_id.items() if o.type in (ObjectType.TABLE, ObjectType.VIEW))
+    blocked_by = {o.object_id: o.blocked_by for o in outcomes}
     tickets = []
     for outcome in outcomes:
         if outcome.status is not ObjectStatus.NEEDS_HUMAN:
@@ -459,6 +462,8 @@ def build_tickets(
         last = attempts[-1] if attempts else None
         last_error = (last.compile_error or last.feedback_summary) if last else None
         tests = tests_for(outcome.object_id)
+        relying = {*_stopped_with(graph, outcome.object_id, tables),              # and what the run stopped by other paths
+                   *(i for i, roots in blocked_by.items() if outcome.object_id in roots)}
         failing = set(last.failing_tests) if last else set()
 
         on_line = refs.on_line(object_line) if refs else ()
@@ -495,7 +500,7 @@ def build_tickets(
                     for r in on_line],
                 fired_by=_firing_lines(outcome.object_id, references, by_id),
                 dependents=[Dependent(object_id=d, distance=n)
-                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
+                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d in relying],
                 impact_complete=refs.impact_complete if refs else True,
                 incomplete_reasons=[redact(r) for r in refs.incomplete_reasons] if refs else []),
             causes=causes,
