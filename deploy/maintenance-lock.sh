@@ -15,6 +15,9 @@ maintenance_lock() {      # $1: seconds to wait (default: do not wait)
   [ /proc/$$/fd/9 -ef "$file" ] || exec 9< "$file"
   flock -w "${1:-0}" 9 || { echo "Another restore, upgrade or backup is running (sudo fuser -v $file). Nothing was done." >&2; exit 75; }
   [ /proc/$$/fd/9 -ef "$file" ] || { echo "$file was replaced meanwhile. Nothing was done; run this again." >&2; exit 75; }
+  # Somebody may have deleted the file while a script held it: then the file locked here is a new one.
+  [ -z "$(find /proc/[0-9]*/fd -lname "$file (deleted)" 2> /dev/null)" ] \
+    || { echo "$file was deleted while another restore, upgrade or backup is running. Nothing was done." >&2; exit 75; }
 }
 
 # An unfinished restore is recorded in four places, so that losing some of them is noticed:

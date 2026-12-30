@@ -329,6 +329,17 @@ give_rights() {     # nothing to do if nothing is taken away
   sql pixelvyne "BEGIN; $give COMMIT" && [ "$(rights)" = "$before" ] && sql postgres "UPDATE pv_restore SET rights = NULL" \
     || { echo "The access rights could not be put back as they were. Before: $before" >&2; return 1; }
 }
+# If the record of an unfinished restore was lost, so were the rights noted in it, and PUBLIC may have fewer than before.
+# They are never given back on a guess; every restore says at its end what is missing.
+report_rights() {
+  local missing
+  missing=$(sql pixelvyne "SELECT string_agg(what, ', ') FROM (
+      SELECT 'TEMPORARY on the database' AS what WHERE NOT has_database_privilege('public', current_database(), 'TEMPORARY')
+      UNION ALL SELECT 'EXECUTE on ' || f FROM unnest(string_to_array('$creators', ' ')) AS f
+        WHERE NOT has_function_privilege('public', f, 'EXECUTE')) AS m") || { echo "The access rights of PUBLIC could not be read." >&2; return 0; }
+  [ -z "$missing" ] || say "PUBLIC does not have these rights in the live database, which PostgreSQL gives by default: $missing.
+That is right if an administrator took them away. If not, see deploy/README.md, \"Missing access rights\"."
+}
 # Everything the temporary account can effectively do, whether it was granted to the account, to a role it is in or
 # to PUBLIC. Anything besides reading fails the check. pg_settings only changes the account's own session.
 checker_only_reads() {
@@ -390,9 +401,10 @@ for write in ("UPDATE alembic_version SET version_num = version_num", "CREATE TA
 # The old jobs, waiting or handed to a worker that was killed (Redis would deliver those again). Asked of
 # Celery itself, so the names are the ones the worker uses. Every Celery application on one Redis database keeps its
 # interrupted jobs under the same key, so only those that would come back to a queue of this platform are taken out,
-# each with its entry in the index. First those, then the queues: a job that is delivered again meanwhile is moved in
-# one step, so it is found in one place or the other. Nothing else in Redis is touched: other queues, the lock
-# "unacked_mutex" (it expires by itself), the Gemini answers and the job results.
+# each with its entry in the index. Where a job would come back to is Celery's answer, never a guess from its name.
+# An entry that Celery could not read either is left alone and counted. First those, then the queues: a job that is
+# delivered again meanwhile is moved in one step, so it is found in one place or the other. Nothing else in Redis is
+# touched: other queues, the lock "unacked_mutex" (it expires by itself), the Gemini answers and the job results.
 discard_jobs() {
   $compose run --rm -T --no-deps api python -c '
 import json, sys
@@ -401,21 +413,24 @@ with celery_app.connection_for_write() as connection:
     channel = connection.default_channel
     queues = set(celery_app.amqp.queues)
     def ours():
-        tags = []
+        tags, unreadable = [], 0
         for tag, entry in channel.client.hgetall(channel.unacked_key).items():
-            message, exchange, routing_key = json.loads(entry)
-            if set(channel._lookup(exchange, routing_key) or [routing_key]) & queues: tags.append(tag)
-        return tags
+            try:
+                message, exchange, routing_key = json.loads(entry)
+                if set(channel._lookup(exchange, routing_key)) & queues: tags.append(tag)
+            except (ValueError, TypeError): unreadable += 1
+        return tags, unreadable
     waiting = lambda: sum(channel._size(q) for q in queues)
-    tags = ours()
+    tags, unreadable = ours()
     for tag in tags:
         with channel.client.pipeline() as one: one.zrem(channel.unacked_index_key, tag).hdel(channel.unacked_key, tag).execute()
     count = waiting()
     for q in queues: channel._purge(q)
-    if waiting() or ours(): sys.exit("Old jobs are still in Redis.")
+    if waiting() or ours()[0]: sys.exit("Old jobs are still in Redis.")
     print(f"== {count} waiting and {len(tags)} interrupted jobs of the replaced database were discarded.")
-    others = channel.client.hlen(channel.unacked_key)
-    if others: print(f"== {others} jobs in progress of other applications were left alone.")' < /dev/null
+    others = channel.client.hlen(channel.unacked_key) - unreadable
+    if others > 0: print(f"== {others} jobs in progress of other applications were left alone.")
+    if unreadable: print(f"== {unreadable} unreadable entries among the jobs in progress were left alone.")' < /dev/null
 }
 
 # The point of no return, recorded before anything irreversible: from here on an interruption is always
@@ -546,6 +561,7 @@ nothing was changed, and every database is kept. See deploy/README.md, \"Unclear
     settle "$(recorded previous)" "$(recorded failed)"
   fi
   say "open on: $(note pixelvyne | grep . || echo 'the database that was never replaced')"
+  report_rights
   say "other databases kept:"; leftovers
   exit
 fi
@@ -574,6 +590,7 @@ if [ "${1:-}" = --undo ]; then
   prepare "$previous" "undone at=$(date -u +%FT%TZ) previous=pixelvyne_undone_$stamp" || die "$previous could not be prepared. The site was not touched."
   promote "$previous" "pixelvyne_undone_$stamp" "$previous" || die "the live database is in use; nothing was swapped."
   say "back on $previous. The database it replaces is kept as pixelvyne_undone_$stamp."
+  report_rights
   exit
 fi
 
@@ -637,3 +654,4 @@ promote "$new" "$previous" "pixelvyne_failed_$stamp"
 say "restored from $file (revision $from, now $to). Everyone is signed out. The previous database is kept as $previous."
 [ "$(sql pixelvyne "SELECT count(*) FROM users WHERE role = 'admin' AND active")" != 0 ] \
   || say "This backup has no administrator. Create one with scripts/create_user.py (deploy/README.md)."
+report_rights
