@@ -360,6 +360,86 @@ def test_what_the_code_declares_itself_is_not_from_outside(declared, statements)
     assert outside_names(body(declared, statements), "procedure") == set()
 
 
+OWN_NAME = (                                   # a declaration in which {n} is taken from outside, not from itself
+    "{n} {n}%ROWTYPE;", "{n} {n}.x%TYPE;", "{n} {n};", "{n} NUMBER := {n};", "{n} NUMBER := {n}(1);", "{n} CONSTANT NUMBER := {n}.c;",
+    "{n} NUMBER DEFAULT NVL({n}(1), 0);", "TYPE {n} IS TABLE OF {n}%ROWTYPE;", "TYPE {n} IS RECORD (a {n}.x%TYPE);",
+    "TYPE {n} IS VARRAY(3) OF {n};", "SUBTYPE {n} IS {n}%ROWTYPE;", "CURSOR {n} RETURN {n}%ROWTYPE IS SELECT id FROM emp;",
+    "CURSOR {n}(a {n}.x%TYPE) IS SELECT 1 c FROM emp;", "CURSOR {n} IS SELECT {n}(id) c FROM emp;",
+    "CURSOR c({n} {n}.x%TYPE) IS SELECT 1 c FROM emp;", "CURSOR c({n} NUMBER, b {n}.x%TYPE) IS SELECT 1 c FROM emp;",
+    "CURSOR c({n} NUMBER) RETURN {n}%ROWTYPE IS SELECT id FROM emp;", "TYPE q IS RECORD ({n} {n}%ROWTYPE);",
+    "PROCEDURE {n}(a {n}%ROWTYPE) IS BEGIN NULL; END;", "PROCEDURE {n}(a {n}%ROWTYPE);",
+    "PROCEDURE {n}(a NUMBER := {n}(1)) IS BEGIN NULL; END;",
+    "FUNCTION {n} RETURN {n}%ROWTYPE IS BEGIN RETURN NULL; END;", "FUNCTION {n}(a NUMBER) RETURN {n}.x%TYPE IS BEGIN RETURN NULL; END;",
+    "PROCEDURE q({n} {n}%ROWTYPE) IS BEGIN NULL; END;", "PROCEDURE q({n} NUMBER, b {n}.x%TYPE) IS BEGIN NULL; END;")
+
+
+@pytest.mark.parametrize("form", OWN_NAME)
+def test_a_declaration_does_not_see_its_own_name(form):
+    from app.parsers.quoted_uses import outside_names
+
+    declared = form.format(n='"My T"')
+    assert outside_names(body(declared, ""), "procedure") == {"My T"}
+    assert outside_names(body("", f"DECLARE {declared} BEGIN NULL; END;"), "procedure") == {"My T"}
+    assert outside_names(f" AS {declared} END k;", "package") == {"My T"}
+
+
+def test_an_object_stops_when_a_declaration_uses_its_own_name_and_no_other_line_does():
+    code = proc("a", "NULL;", '"My Table" "My Table"%ROWTYPE;') + proc("b", "a;") + proc("c", "NULL;")
+    assert names(code) == {"a", "b"}
+
+
+@pytest.mark.parametrize("bounds", ['1.."I x"', '1.."I x".COUNT', '"I x".FIRST..3', 'INDICES OF "I x"', 'VALUES OF "I x"',
+                                    '1.."I x".COUNT SAVE EXCEPTIONS'])
+def test_the_bounds_of_a_forall_do_not_see_its_index(bounds):
+    from app.parsers.quoted_uses import outside_names
+
+    for change in ("DELETE FROM emp;", "UPDATE emp SET x = 1;", 'INSERT INTO emp (id) VALUES ("I x");', "EXECUTE IMMEDIATE v;",
+                   "MERGE INTO emp a USING dual b ON (1 = 1) WHEN MATCHED THEN UPDATE SET x = 1;"):
+        assert outside_names(body("", f'FORALL "I x" IN {bounds} {change}'), "procedure") == {"I x"}, change
+
+
+@pytest.mark.parametrize("declared, statements", [
+    ("", 'FORALL "I x" IN 1..3 DELETE FROM emp WHERE id = t("I x");'),
+    ("", 'FORALL "I x" IN INDICES OF t SAVE EXCEPTIONS UPDATE emp SET id = t("I x");'),
+    ("", 'FORALL "I x" IN 1..t.COUNT EXECUTE IMMEDIATE v USING t("I x");'),
+    ("", 'FORALL "I x" IN 1..t.COUNT INSERT INTO emp (id) VALUES (t("I x"));'),
+    ("", 'FORALL "I x" IN 1..t.COUNT MERGE INTO emp a USING dual b ON (a.id = t("I x")) WHEN MATCHED THEN UPDATE SET x = 1;'),
+    ('CURSOR "C x"("P x" NUMBER) IS SELECT 1 c FROM emp WHERE id = "P x"; r "C x"%ROWTYPE;', ""),
+    ('CURSOR c("P x" NUMBER) RETURN emp%ROWTYPE IS SELECT * FROM emp WHERE id = "P x";', ""),
+    ('FUNCTION "F x"("P x" NUMBER := 1) RETURN NUMBER IS BEGIN RETURN "F x"("P x"); END; w NUMBER := "F x"(1);', ""),
+    ('PROCEDURE "Q x"; PROCEDURE z IS BEGIN "Q x"; END; PROCEDURE "Q x" IS BEGIN z; END;', ""),
+    ('"A b" NUMBER := NVL(1, 2); "A c" CONSTANT NUMBER := "A b"; TYPE "T x" IS TABLE OF NUMBER; t "T x" := "T x"();', ""),
+    ('"A b" NUMBER;', 'DECLARE "A b" "A b"%TYPE; BEGIN "A b" := 1; END;'),
+])
+def test_what_a_finished_declaration_declares_is_seen(declared, statements):
+    from app.parsers.quoted_uses import outside_names
+
+    assert outside_names(body(declared, statements), "procedure") == set()
+
+
+@pytest.mark.parametrize("default", ['"A x"', '("A x")', 'NVL("A x", 1)', "NVL(1, \"A x\")", '1 + "A x"', 'ON NULL ("A x")',
+                                     'CASE WHEN "A x" = 1 THEN 1 END'])
+def test_a_default_has_no_column_so_a_name_in_it_is_from_outside(default):
+    from app.parsers.quoted_uses import outside_names
+
+    assert outside_names(f'("A x" NUMBER, b NUMBER DEFAULT {default}, c NUMBER)', "table") == {"A x"}
+    assert outside_names(f'("A x" NUMBER DEFAULT {default} NOT NULL)', "table") == {"A x"}
+    columns = {"E": {"A x", "D"}}
+    for change in (f"MODIFY (d DEFAULT {default})", f"MODIFY d DEFAULT {default}", f"ADD (z NUMBER DEFAULT {default}, y NUMBER)"):
+        assert outside_names(f"ALTER TABLE e {change}", "", columns) == {"A x"}, change
+
+
+@pytest.mark.parametrize("code", [
+    '("A x" NUMBER DEFAULT 1 CHECK ("A x" > 0), b NUMBER DEFAULT NVL(1, 2), CHECK ("A x" > b))',
+    '("A x" NUMBER DEFAULT 1 CONSTRAINT "K x" CHECK ("A x" > 0), b NUMBER DEFAULT 0 NOT NULL, c NUMBER AS ("A x" + 1))',
+    '(b NUMBER DEFAULT 1 REFERENCES emp ("P x"), "A x" NUMBER, PRIMARY KEY ("A x"))',
+])
+def test_what_follows_a_default_still_sees_the_columns(code):
+    from app.parsers.quoted_uses import outside_names
+
+    assert outside_names(code, "table") == set()
+
+
 @pytest.mark.parametrize("kind, code, outside", [
     ('procedure', '("A b" IN NUMBER, c "My T") IS BEGIN c := "A b"; END;', 'My T'),
     ('function', '("A b" NUMBER) RETURN NUMBER IS BEGIN RETURN "A b"; END;', ''),

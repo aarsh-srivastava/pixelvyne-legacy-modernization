@@ -7,7 +7,8 @@ object too many. So the code below lists the proofs; anything it does not know i
 
 An alias or a column holds only inside the SQL statement that has it, from its first keyword to its own end, and there
 only where Oracle sees it: in its own SELECT, UPDATE, DELETE or MERGE and in the queries inside that, not in a sibling
-in the FROM clause, in a WITH query, in another part of a UNION, or in the PL/SQL around it.
+in the FROM clause, in a WITH query, in another part of a UNION, or in the PL/SQL around it. A declaration does not see
+its own name: ``"My T" "My T"%ROWTYPE`` takes "My T" from outside.
 """
 
 from __future__ import annotations
@@ -78,6 +79,8 @@ class _Frame:
     in_on: bool = False                        # inside the ON of a join, which sees only the tables before it
     titles: set[str] = field(default_factory=set)      # its column aliases
     item: str = ""                             # the first name of the item being read
+    default: bool = False                      # in the DEFAULT of a column, where Oracle allows no column
+    in_default: bool = False                   # inside a bracket of one
 
 
 @dataclass
@@ -159,6 +162,18 @@ class _Reader:
         self.columns: set[str] = set()         # of a CREATE TABLE
         self.query = False                     # a SELECT was read
         self.checked: list[tuple[set[str], str]] = []
+        self.declared: dict[int, list[tuple[set[str], str]]] = {}      # by the token from which it is seen
+
+    def declare(self, names: set[str], name: str, i: int, *ends: str) -> None:
+        """``name`` counts as the code's own only from the first of the words ``ends`` after ``i`` that is in no bracket.
+        Without one it never does."""
+        depth = len(self.frames) - 1
+        for j in range(i + 1, len(self.tokens)):
+            word = self.word(j)
+            depth += (word == "(") - (word == ")")
+            if depth == 0 and word in ends and self.word(j - 1) != ".":
+                self.declared.setdefault(j, []).append((names, name))
+                return
 
     def word(self, i: int) -> str:
         """The token at ``i``, a word in upper case; a quoted name as '"'."""
@@ -175,6 +190,8 @@ class _Reader:
         i = 0
         while i < len(self.tokens):
             word = self.word(i)
+            for names, name in self.declared.pop(i, ()):
+                names.add(name)
             if self.is_name(i) and (word not in _NOT_A_CHAIN or self.word(i + 1) == "."):
                 i = self.chain(i)
                 continue
@@ -208,7 +225,7 @@ class _Reader:
         elif word == ")" and len(self.frames) > 1:
             self.frames.pop()
         elif word == ",":
-            frame.item = ""
+            frame.item, frame.default = "", False
             if frame.clause in ("from", "on"):
                 frame.clause, frame.expect, frame.after_table = "from", True, False
         elif word == ">>":
@@ -220,6 +237,7 @@ class _Reader:
         apart = frame.clause in ("from", "with")
         inner = _Frame(_Scope(frame.scope.parent if apart else frame.scope))
         inner.in_on = frame.in_on or frame.clause == "on"
+        inner.in_default = frame.default or frame.in_default
         before = self.word(i - 1)
         if frame.expect:                       # a query, or a join in brackets, in the place of a table
             frame.expect, frame.after_table = False, True
@@ -287,6 +305,8 @@ class _Reader:
             frame.clause, frame.expect = "with", False
         elif word == "LOCK":
             frame.clause = "lock"
+        elif word in ("CONSTRAINT", "REFERENCES"):
+            frame.default = False
         elif word in ("UNION", "INTERSECT", "MINUS", "EXCEPT"):
             frame.scope, frame.clause = _Scope(frame.scope.parent), ""
         elif word == "FROM":
@@ -392,6 +412,11 @@ class _Reader:
         if len(names) == 1 and self.own(i, names[0], frame, start, first_of_item):
             return j
         frame.after_table = False
+        if self.kind in ("table", "alter") and self.word(i) in ("DEFAULT", "CHECK"):
+            frame.default = self.word(i) == "DEFAULT"
+        if frame.default or frame.in_default:
+            self.found |= unsupported
+            return j
         if not unsupported or self.visible(i, j, names, frame):
             return j
         after = self.word(j)
@@ -431,22 +456,25 @@ class _Reader:
         before, after = self.word(i - 1), self.word(i + 1)
         declaring = self.declaring()
         if before in ("PROCEDURE", "FUNCTION") and self.header is not None and declaring:
-            self.blocks[-1].names.add(name)
+            self.declare(self.blocks[-1].names, name, i, "IS", "AS", ";")
             return True
         if declaring and before in ("CURSOR", "TYPE", "SUBTYPE") and self.word(i - 2) in ("", ";", "IS", "AS", "DECLARE"):
-            self.blocks[-1].names.add(name)
+            self.declare(self.blocks[-1].names, name, i, ";")
             return True
         if declaring and start and self.is_name(i + 1) and self.header is None:
-            self.blocks[-1].names.add(name)
+            self.declare(self.blocks[-1].names, name, i, ";")
             return True
         if before in ("FOR", "FORALL") and after == "IN" and self.at_statement(i - 1):
-            (self.loop if before == "FOR" else self.statement).add(name)
+            if before == "FOR":
+                self.loop.add(name)
+            else:
+                self.declare(self.statement, name, i, "INSERT", "UPDATE", "DELETE", "MERGE", "EXECUTE")
             return True
         if first_of_item and frame.kind in ("params", "cursor params", "columns", "fields"):
             if frame.kind == "params":
                 self.header.add(name)
             elif frame.kind == "cursor params":
-                self.statement.add(name)
+                self.declare(self.statement, name, i, "IS", "AS")
             elif frame.kind == "columns":
                 self.columns.add(name)
             return True
