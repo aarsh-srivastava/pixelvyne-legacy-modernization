@@ -26,7 +26,7 @@ from datetime import datetime, timedelta, timezone
 from typing import Any
 
 from fastapi import Depends, HTTPException, Request, Response, status
-from sqlalchemy import select
+from sqlalchemy import func, select
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -182,8 +182,18 @@ def audit(db: Session, actor: Actor | None, action: str, *, target_type: str | N
           target_id: Any = None, detail: dict[str, Any] | None = None, request: Request | None = None,
           email: str | None = None) -> None:
     """Record one event and commit. ``detail``: names, counts, statuses; never code or secrets."""
-    ip = request.client.host if request is not None and request.client else None
-    db.add(AuditEvent(user_id=actor.id if actor else None, actor=(actor.email if actor else email) or "anonymous",
-                      action=action, target_type=target_type, target_id=str(target_id) if target_id is not None else None,
-                      detail=detail, ip=ip))
+    db.add(audit_event(actor, action, target_type=target_type, target_id=target_id, detail=detail, request=request,
+                       email=email))
     db.commit()
+
+
+def audit_event(actor: Actor | None, action: str, *, target_type: str | None = None, target_id: Any = None,
+                detail: dict[str, Any] | None = None, request: Request | None = None,
+                email: str | None = None) -> AuditEvent:
+    """The event, not yet added: for a change that must be recorded in the same transaction as itself.
+    ``at`` is the moment of the insert, not of the transaction's start: of two changes that waited for
+    each other, the later one must also look later (migration 0007 trusts a project's latest event)."""
+    ip = request.client.host if request is not None and request.client else None
+    return AuditEvent(user_id=actor.id if actor else None, actor=(actor.email if actor else email) or "anonymous",
+                      action=action, target_type=target_type, target_id=str(target_id) if target_id is not None else None,
+                      detail=detail, ip=ip, at=func.clock_timestamp())

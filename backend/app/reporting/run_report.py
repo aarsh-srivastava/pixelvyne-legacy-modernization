@@ -19,6 +19,7 @@ from datetime import datetime, timezone
 from html import escape
 
 from app.contracts import CONTRACT_VERSION
+from app.contracts.pipeline import TRIGGER_NOTE
 from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report
 
 _SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
@@ -111,6 +112,13 @@ def _untested(o) -> bool:
     return o.deployed and not o.validated and o.status.value in ("passed", "passed_needs_review")
 
 
+def _why(o) -> str:
+    if not _untested(o):
+        return o.reason or ""
+    trigger = (o.reason or "").partition(TRIGGER_NOTE)[2]
+    return NOT_TESTED_REASON + (f" Without what its trigger does: {trigger}." if trigger else "")
+
+
 def _status_word(o) -> str:
     if _untested(o):
         return "deployed, not tested"
@@ -124,7 +132,7 @@ def outcomes_html(run) -> str:
         f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
         f"<td><span class='pill {'warn' if _untested(o) else _STATUS_PILL.get(o.status.value, '')}'>"
         f"{escape(_status_word(o))}</span></td>"
-        f"<td>{escape(NOT_TESTED_REASON if _untested(o) else (o.reason or ''))}</td></tr>" for o in run.objects)
+        f"<td>{escape(_why(o))}</td></tr>" for o in run.objects)
     return (f"<section><h2>Every object</h2><div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
             f"<th>Why</th></tr>{rows}</table></div></section>")
 
