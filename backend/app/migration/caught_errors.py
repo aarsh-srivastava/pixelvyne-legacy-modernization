@@ -670,7 +670,7 @@ class _Reader:
         """The type as written, or one that nothing is known about when the code or its package declares that name
         itself: after SUBTYPE integer IS PLS_INTEGER RANGE 0..5, an INTEGER cannot hold every number."""
         if declared and self.shadowed(declared[0].text):
-            return [_Token("word", "redeclared type", declared[0].at)]
+            return [_Token("word", _REDECLARED, declared[0].at)]
         return declared
 
     def shadowed(self, name: str) -> bool:
@@ -1005,10 +1005,14 @@ def _catches(handler: str, kind: str, scope: _Scope) -> bool:
     return True          # an exception declared somewhere else: it can stand for any error
 
 
+#: Stands for any type name that the code or its package declares itself. Two of them may be different types.
+_REDECLARED = "redeclared type"
+
+
 def _safe_assignment(declared: list[_Token], value: list[_Token], scope: _Scope, *, parameter: bool) -> bool:
     """Whether assigning ``value`` cannot fail: a literal that fits the declared type, or a variable of
     the same type written without a size. Parameters and return types have no size."""
-    if not declared or not value or any(t.text in ("not", "%", ".", "range") for t in declared):
+    if not declared or not value or any(t.text in ("not", "%", ".", "range", _REDECLARED) for t in declared):
         return False
     if len(value) == 2 and value[0].text == "-" and value[1].kind == "number":
         value = value[1:]

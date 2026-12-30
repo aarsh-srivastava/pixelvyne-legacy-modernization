@@ -704,3 +704,27 @@ def test_the_payroll_package_with_a_type_declared_again_goes_to_review():
         return routes_for(parse_sources(files))["procedure:legacy.payroll_pkg.close_month"]
     assert route("") is Route.RULES
     assert route("SUBTYPE integer IS PLS_INTEGER RANGE 0..5;") is Route.REVIEW
+
+
+@pytest.mark.parametrize("place", ["spec", "body", "local"])
+def test_two_types_declared_again_are_not_taken_for_one(place):
+    types = "SUBTYPE integer IS PLS_INTEGER RANGE 0..5; SUBTYPE int IS PLS_INTEGER;"
+    spec, body, local = (types if place == p else "" for p in ("spec", "body", "local"))
+    assert findings_of(f"""CREATE OR REPLACE PACKAGE k AS
+  {spec}
+  PROCEDURE p;
+END k;
+/
+CREATE OR REPLACE PACKAGE BODY k AS
+  {body}
+  PROCEDURE p IS
+    {local}
+    x INTEGER; y INT;
+  BEGIN
+    UPDATE emp SET salary = 1 WHERE emp_id = 5;
+    x := y;
+  EXCEPTION WHEN OTHERS THEN NULL;
+  END p;
+END k;
+/
+""")
