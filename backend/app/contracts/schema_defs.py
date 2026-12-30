@@ -1,4 +1,4 @@
-"""Schema metadata and the schema migration result (contract 0.7).
+"""Schema metadata and the schema migration result (contract 0.7; how a foreign key works: 0.10).
 
 ``TableDef`` is the one description of a table that both workstreams use: the schema
 module (Workstream A, M3) produces it from the Oracle DDL, the engine (Workstream B) reads
@@ -76,6 +76,11 @@ class ForeignKeyDef(BaseModel):
     ref_table: str                               # object_id of the referenced table
     ref_columns: list[str] = Field(min_length=1)
     on_delete: Literal["no_action", "restrict", "cascade", "set_null", "set_default"] = "no_action"
+    #: 0.10, how the key works; None: not recorded (a run written before)
+    on_update: Literal["no_action", "restrict", "cascade", "set_null", "set_default"] | None = None
+    deferrable: bool | None = None
+    initially_deferred: bool | None = None
+    validated: bool | None = None                # False: NOT VALID, nobody checked the rows the table had
 
     @field_validator("columns", "ref_columns")
     @classmethod
@@ -91,6 +96,8 @@ class ForeignKeyDef(BaseModel):
     def _same_length(self) -> ForeignKeyDef:
         if len(self.columns) != len(self.ref_columns):
             raise ValueError(f"foreign key has {len(self.columns)} columns but references {len(self.ref_columns)}")
+        if self.initially_deferred and not self.deferrable:
+            raise ValueError("initially_deferred needs deferrable")
         return self
 
 

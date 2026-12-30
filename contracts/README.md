@@ -111,6 +111,10 @@ other's modules, only these contracts.
 load. A run is read under the rules of the version that wrote it (`READABLE_VERSIONS`), and its stored version
 and results are never rewritten. 0.9 reads 0.8 runs. 0.8 code refuses a 0.9 run, and says so.
 
+A run is stored with the version that wrote it, which is never rewritten; `READABLE_VERSIONS` lists the ones this code
+still reads. 0.10 adds to `ForeignKeyDef` how the key works (`on_update`, `deferrable`, `initially_deferred`,
+`validated`); they are `None` in a 0.8 or 0.9 run, which did not record them. 0.9 code refuses a 0.10 run.
+
 ## Stand-ins
 
 - `app/migration/prepared_target.py`: `PreparedTargetSchema`, the `SchemaMigrator` until M3:

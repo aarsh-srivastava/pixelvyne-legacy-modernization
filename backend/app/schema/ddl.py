@@ -20,7 +20,7 @@ transaction) is part 2. The decisions applied:
 * D4: NUMBER without precision stays numeric.
 * D6: a name PostgreSQL reserves, or that is not a plain lower-case identifier, refuses the object
   (as R14 does for columns in code), instead of quoting it everywhere.
-* D8 (NOVALIDATE): a foreign key of a table whose DDL says NOVALIDATE is created NOT VALID and left
+* D8 (NOVALIDATE): a foreign key whose DDL says NOVALIDATE is created NOT VALID and left
   so (Oracle kept rows that break it); the note says so. The rows themselves are reported at the copy
   (M3b). Other foreign keys are added NOT VALID and then validated.
 * Layout (schema map, part C2): every object goes to the PostgreSQL schema its Oracle schema maps to
@@ -32,8 +32,10 @@ transaction) is part 2. The decisions applied:
   rules; any other expression refuses the table with the reason.
 * Constraints (D3 PR D): keys, CHECK rules and unique indexes are read from the CREATE TABLE, from ALTER TABLE and
   from CREATE UNIQUE INDEX. A CHECK is written in the form check_rules reads on both sides; a unique index becomes
-  a UNIQUE key, which allows the same rows. One with no rule (DISABLE, DEFERRABLE, a CHECK that is not read)
+  a UNIQUE key, which allows the same rows. One with no rule (DISABLE, a DEFERRABLE primary or unique key, a CHECK that is not read)
   refuses the table.
+* A foreign key keeps Oracle's DEFERRABLE and INITIALLY DEFERRED, which mean the same in PostgreSQL (D3 PR E). Two keys
+  over the same columns get two names, numbered as PostgreSQL numbers its own.
 """
 
 from __future__ import annotations
@@ -135,7 +137,7 @@ def _plan_table(plan: SchemaPlan, object_id: str, oracle_all: dict[tuple[str, st
         return
     problems = [p for p in [_name_problem("table", name)] if p] + oracle.without_rule
     problems += [f"its constraint {shown} is NOVALIDATE, which has a rule for foreign keys only (D8)"
-                 for kind, shown in oracle.not_validated if kind != "foreign"]
+                 for shown in oracle.not_validated]
     problems += [p for c in oracle.columns for p in [_name_problem("column", c)] if p]
     columns, lines = [], []
     for column in oracle.columns.values():
@@ -154,8 +156,8 @@ def _plan_table(plan: SchemaPlan, object_id: str, oracle_all: dict[tuple[str, st
         if _BYTE_LENGTH.match(" ".join(column.oracle_type.split())) and "CHAR)" not in column.oracle_type.upper():
             plan.note(object_id, f"{column.name} {column.oracle_type}: Oracle counts bytes, PostgreSQL counts "
                                  f"characters, so {pg_type} accepts some longer multi-byte values (D3)")
-    foreign_keys = []
-    for fk in sorted(oracle.foreign_keys, key=lambda f: (f.columns, f.ref_table)):
+    foreign_keys: list[ForeignKeyDef] = []
+    for fk in sorted(oracle.foreign_keys, key=lambda f: (f.columns, f.ref_table, f.ref_schema or "", f.ref_columns, f.on_delete)):
         if why := fk.unclear(schema):
             problems.append(f"foreign key ({', '.join(fk.columns)}) {why}")
             continue
@@ -179,8 +181,10 @@ def _plan_table(plan: SchemaPlan, object_id: str, oracle_all: dict[tuple[str, st
             problems.append(f"foreign key ({', '.join(fk.columns)}) references {fk.ref_table}, which has no "
                             "primary key to refer to")
             continue
-        foreign_keys.append(ForeignKeyDef(name=f"{name}_{'_'.join(fk.columns)}_fkey"[:63], columns=list(fk.columns),
-                                          ref_table=ref_object, ref_columns=ref_columns, on_delete=fk.on_delete))
+        foreign_keys.append(ForeignKeyDef(name=_key_name(name, fk.columns, {k.name for k in foreign_keys}), columns=list(fk.columns),
+                                          ref_table=ref_object, ref_columns=ref_columns, on_delete=fk.on_delete,
+                                          on_update="no_action", deferrable=fk.deferrable,
+                                          initially_deferred=fk.initially_deferred, validated=fk.validated))
     if problems:
         plan.refused[object_id] = "; ".join(problems)
         return
@@ -194,9 +198,20 @@ def _plan_table(plan: SchemaPlan, object_id: str, oracle_all: dict[tuple[str, st
     keys += [f"CHECK ({rule})" for rule in sorted(map(check_rules.shown, oracle.checks))]
     body = ",\n  ".join(lines + keys)
     plan.statements.append(f"CREATE TABLE {target_schema}.{name} (\n  {body}\n)")
-    if any(kind == "foreign" for kind, _ in oracle.not_validated):
-        plan.note(object_id, "Oracle declares NOVALIDATE: its foreign keys are created NOT VALID and stay so, "
-                             "because Oracle kept rows that may break them; the rows are reported at the copy (D8)")
+    if kept := [fk.name for fk in foreign_keys if not fk.validated]:
+        plan.note(object_id, f"Oracle declares NOVALIDATE: {', '.join(kept)} is created NOT VALID and stays so, "
+                             "because Oracle kept rows that may break it; the rows are reported at the copy (D8)")
+
+
+def _key_name(table: str, columns: tuple[str, ...], taken: set[str | None]) -> str:
+    """PostgreSQL's own way: t_c_fkey, then t_c_fkey1, cut to 63 characters before the ending."""
+    number = 0
+    while True:
+        ending = f"_fkey{number or ''}"
+        name = f"{table}_{'_'.join(columns)}"[:63 - len(ending)] + ending
+        if name not in taken:
+            return name
+        number += 1
 
 
 def _targets(schema_map: dict[str, str] | None, target_schema: str | None) -> dict[str, str]:
@@ -295,15 +310,15 @@ def plan_schema(sources: Iterable[str], *, expected_tables: list[str], expected_
                 changed = True
     where = {t.object_id: (t.target_schema, t.target_name) for t in plan.tables}
     for table in plan.tables:
-        stays_unvalidated = any("NOVALIDATE" in n for n in plan.notes.get(table.object_id, []))
         for fk in table.foreign_keys:
             ref_schema, ref_name = where[fk.ref_table]
             plan.references.append((table.object_id, fk.ref_table))
             plan.statements.append(
                 f"ALTER TABLE {table.target_schema}.{table.target_name} ADD CONSTRAINT {fk.name} FOREIGN KEY "
                 f"({', '.join(fk.columns)}) REFERENCES {ref_schema}.{ref_name} ({', '.join(fk.ref_columns)})"
-                f"{_FK_ON_DELETE[fk.on_delete]} NOT VALID")
-            if not stays_unvalidated:
+                f"{_FK_ON_DELETE[fk.on_delete]}{' DEFERRABLE' * bool(fk.deferrable)}"
+                f"{' INITIALLY DEFERRED' * bool(fk.initially_deferred)} NOT VALID")
+            if fk.validated:
                 plan.statements.append(
                     f"ALTER TABLE {table.target_schema}.{table.target_name} VALIDATE CONSTRAINT {fk.name}")
     plan.target_schemas = sorted({t.target_schema for t in plan.tables} | {s.target_schema for s in plan.sequences})

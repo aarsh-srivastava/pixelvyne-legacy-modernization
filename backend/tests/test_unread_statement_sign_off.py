@@ -317,7 +317,7 @@ def test_the_counts_the_json_and_the_exit_code_keep_the_sign_off_apart():
     result = result_of(TABLES + ADD_COLUMN)
     counts = result.metrics.objects
     assert (counts.total, counts.passed, counts.passed_needs_review) == (4, 2, 2)
-    assert result.contract_version == CONTRACT_VERSION == "0.9"
+    assert result.contract_version == CONTRACT_VERSION == "0.10"
     stored = result.model_dump(mode="json")
     assert MigrationRun.model_validate(stored) == result
     assert {o["object_id"]: o["status"] for o in stored["objects"]}[T] == REVIEW
@@ -376,7 +376,7 @@ def test_a_run_of_0_8_is_still_held_to_the_rules_of_0_8():
     stored = with_table_status(stored_08(), REVIEW)
     with pytest.raises(ValidationError, match="the schema result makes it"):
         MigrationRun.model_validate(stored)
-    assert MigrationRun.model_validate(stored | {"contract_version": "0.9"})
+    assert MigrationRun.model_validate(stored | {"contract_version": "0.10"})
 
 
 def test_a_table_that_is_not_ready_can_never_be_said_to_pass():
@@ -389,7 +389,7 @@ def test_a_table_that_is_not_ready_can_never_be_said_to_pass():
         MigrationRun.model_validate(stored)
 
 
-@pytest.mark.parametrize("version", ["0.7", "0.10", "1.0", None])
+@pytest.mark.parametrize("version", ["0.7", "0.11", "1.0", None])
 def test_a_run_of_any_other_version_is_refused_with_a_message(version):
     with pytest.raises(migration_runs.UnreadableRun, match="cannot turn into a report.*JSON download still works"):
         migration_runs.report_html(stored_08() | {"contract_version": version})
