@@ -405,6 +405,10 @@ class RunStatus(str, Enum):
     NOT_RUN = "not_run"       # the target was not ready (see problems): nothing was converted
 
 
+#: The contracts whose stored runs this one still reads. What a later one added is None in them: not recorded.
+READABLE_VERSIONS = ("0.8", CONTRACT_VERSION)
+
+
 class MigrationRun(BaseModel):
     """Everything one migration run did, for reports, storage and the API.
 
@@ -416,7 +420,7 @@ class MigrationRun(BaseModel):
 
     model_config = _STRICT
 
-    contract_version: str = Field(default=CONTRACT_VERSION, pattern=_VERSION.pattern)   # exactly CONTRACT_VERSION
+    contract_version: str = Field(default=CONTRACT_VERSION, pattern=_VERSION.pattern)   # the one that wrote it
     run_id: str = Field(pattern=_RUN_ID.pattern)
     status: RunStatus
     started_at: AwareDatetime
@@ -439,9 +443,9 @@ class MigrationRun(BaseModel):
     @field_validator("contract_version")
     @classmethod
     def _this_version(cls, value: str) -> str:
-        # A run is read only by the contract that wrote it: another version needs an explicit
-        # migration of the stored run, never a silent read (Aarsh's v0.7 review, 19 Nov).
-        if value != CONTRACT_VERSION:
+        # Any version that is not listed needs an explicit migration of the stored run, never a silent
+        # read (Aarsh's v0.7 review, 19 Nov).
+        if value not in READABLE_VERSIONS:
             raise ValueError(f"this is contract {CONTRACT_VERSION}; a run written for contract {value} "
                              "must be migrated to it first")
         return value

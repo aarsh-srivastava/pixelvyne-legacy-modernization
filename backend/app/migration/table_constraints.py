@@ -11,15 +11,16 @@ whole table over a state such as NOT NULL ENABLE or USING INDEX, and because hal
 An ALTER TABLE that gives a constraint and also does something that is not read is a problem too. SQL*Plus commands
 between the statements (REM, PROMPT, SET, ...) are no SQL (``sql_text``).
 
-What cannot be read, or has a state with no rule (DISABLE, NOVALIDATE, DEFERRABLE), is a ``problem``: the table
-needs a person (table_support). ALTER TABLE statements that say nothing about constraints are not judged here.
+DEFERRABLE and NOVALIDATE on a foreign key are read, because PostgreSQL has the same (D3 PR E). What cannot be read, or
+has a state with no rule (DISABLE; DEFERRABLE on anything else), is a ``problem``: the table needs a
+person (table_support). ALTER TABLE statements that say nothing about constraints are not judged here.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 _ID = r'(?:"[^"]+"|[\w$#]+)'
 _NAME = rf"(?P<name>{_ID}(?:\s*\.\s*{_ID})?)"
@@ -59,6 +60,8 @@ class Constraint:
     on_delete: str = "no_action"
     text: str = ""                         # check: the expression
     not_validated: bool = False
+    deferrable: bool = False               # foreign only, as the next one
+    initially_deferred: bool = False
 
 
 @dataclass(slots=True)
@@ -275,18 +278,18 @@ class _Reader:
             made = Constraint("foreign", columns or (), tuple(target), ref_columns or (), on_delete)
         else:
             return None
-        at, problems, not_validated = self._state(tokens, at)
+        at, problems, state = self._state(tokens, at, made.kind)
         if columns is None:
             problems = ["names something other than columns", *problems]
-        if not_validated:
-            made = Constraint(made.kind, made.columns, made.target, made.ref_columns, made.on_delete, made.text, True)
         text = self.shown(tokens[first:at])
-        return made, at, [f"its constraint {text} {why}" for why in problems]
+        return replace(made, **state), at, [f"its constraint {text} {why}" for why in problems]
 
-    def _state(self, tokens: list[Token], at: int) -> tuple[int, list[str], bool]:
-        """Reads the states after a constraint: (the index after them, what has no rule, NOVALIDATE)."""
+    def _state(self, tokens: list[Token], at: int, kind: str) -> tuple[int, list[str], dict[str, bool]]:
+        """Reads the states after a constraint: (the index after them, what has no rule, Constraint's fields for them).
+        PostgreSQL has a DEFERRABLE key as Oracle does, but no such CHECK or NOT NULL, and a deferrable primary or unique
+        key there cannot be referenced or used by ON CONFLICT."""
         words = [t.word for t in tokens]
-        problems, not_validated = [], False
+        problems, not_validated, deferrable, deferred = [], False, False, False
         while at < len(tokens):
             word, following = words[at], words[at + 1] if at + 1 < len(words) else ""
             if word in ("ENABLE", "VALIDATE", "RELY", "NORELY"):
@@ -294,12 +297,9 @@ class _Reader:
             elif word == "NOT" and following == "DEFERRABLE":
                 at += 2
             elif word == "INITIALLY" and following in ("IMMEDIATE", "DEFERRED"):
-                if following == "DEFERRED":
-                    problems.append("is checked at the end of the transaction (INITIALLY DEFERRED), which has no rule yet")
-                at += 2
+                deferred, at = following == "DEFERRED", at + 2
             elif word == "DEFERRABLE":
-                problems.append("is DEFERRABLE, which has no rule yet")
-                at += 1
+                deferrable, at = True, at + 1
             elif word == "DISABLE":
                 problems.append("is DISABLE (not enforced at all), which has no rule yet, because PostgreSQL would enforce it")
                 at += 1
@@ -312,7 +312,11 @@ class _Reader:
                     at += 1
             else:
                 break
-        return at, problems, not_validated
+        if deferrable and kind != "foreign":
+            problems.append("is DEFERRABLE, which has a rule for foreign keys only")
+        elif deferred and not deferrable:
+            problems.append("is INITIALLY DEFERRED without DEFERRABLE, so PixelVyne cannot tell when Oracle checks it")
+        return at, problems, {"not_validated": not_validated, "deferrable": deferrable, "initially_deferred": deferred}
 
     # --- the statements -----------------------------------------------------------------
 
@@ -326,8 +330,7 @@ class _Reader:
                 at += 1
                 continue
             made, at, problems = found
-            statement.constraints.append(Constraint(made.kind, name, made.target, made.ref_columns, made.on_delete,
-                                                    made.text, made.not_validated))
+            statement.constraints.append(replace(made, columns=name))
             statement.problems += problems
         text, last = name[0], tokens[0].end
         for token in kept:

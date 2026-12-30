@@ -122,7 +122,7 @@ def test_db_what_says_the_same_twice_is_no_difference():
 
 NO_RULE = {
     "disable": (with_item("FOREIGN KEY (d) REFERENCES hr.dept (id) DISABLE"), "is DISABLE"),
-    "novalidate": (with_item("CONSTRAINT k FOREIGN KEY (d) REFERENCES hr.dept (id) ENABLE NOVALIDATE"), "is NOVALIDATE"),
+    "novalidate": (with_item("CONSTRAINT k UNIQUE (d) ENABLE NOVALIDATE"), "is NOVALIDATE"),
     "deferrable": (with_item("CONSTRAINT p PRIMARY KEY (id) DEFERRABLE"), "is DEFERRABLE"),
     "deferred": (with_item("UNIQUE (d) INITIALLY DEFERRED"), "INITIALLY DEFERRED"),
     "alter-disable": (PLAIN + "ALTER TABLE emp ADD CONSTRAINT k UNIQUE (d) DISABLE;\n", "is DISABLE"),
@@ -331,8 +331,7 @@ def test_the_planned_target_holds_every_constraint_and_passes_its_own_check():
 
 def test_the_plan_refuses_what_has_no_rule():
     for ddl, reason in NO_RULE.values():
-        if "NOVALIDATE" not in ddl:              # D8: a foreign key is created NOT VALID
-            assert reason in planned(DEPT + LONE + ddl).refused[EMP]
+        assert reason in planned(DEPT + LONE + ddl).refused[EMP]
 
 
 # ================================================================== CHECK rules on both sides

@@ -103,6 +103,12 @@ other's modules, only these contracts.
 6. **Secrets:** `TargetEnvironment` keeps URLs and passwords as `SecretStr` and is not part of
    any stored model.
 
+## Versions
+
+A run is stored with the version that wrote it, which is never rewritten; `READABLE_VERSIONS` lists the ones this code
+still reads. 0.10 adds to `ForeignKeyDef` how the key works (`on_update`, `deferrable`, `initially_deferred`,
+`validated`); they are `None` in a 0.8 run, which did not record them. 0.8 code refuses a 0.10 run, and says so.
+
 ## Stand-ins
 
 - `app/migration/prepared_target.py`: `PreparedTargetSchema`, the `SchemaMigrator` until M3:

@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.8",
+  "contract_version": "0.10",
   "run_id": "sample-20261117090326",
   "status": "completed",
   "started_at": "2026-11-17T09:03:26.697048Z",
@@ -194,7 +194,11 @@
               "ref_columns": [
                 "dept_id"
               ],
-              "on_delete": "no_action"
+              "on_delete": "no_action",
+              "on_update": "no_action",
+              "deferrable": false,
+              "initially_deferred": false,
+              "validated": true
             },
             {
               "name": "employees_manager_id_fkey",
@@ -205,7 +209,11 @@
               "ref_columns": [
                 "emp_id"
               ],
-              "on_delete": "no_action"
+              "on_delete": "no_action",
+              "on_update": "no_action",
+              "deferrable": false,
+              "initially_deferred": false,
+              "validated": true
             }
           ]
         },
@@ -278,7 +286,11 @@
               "ref_columns": [
                 "emp_id"
               ],
-              "on_delete": "no_action"
+              "on_delete": "no_action",
+              "on_update": "no_action",
+              "deferrable": false,
+              "initially_deferred": false,
+              "validated": true
             }
           ]
         },

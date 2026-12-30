@@ -18,9 +18,9 @@ is a ``mismatch`` with the reason (Aarsh's v0.7 review, 19 Nov):
   type rule, ``translate_type``); NOT NULL (declared, or implied by the primary key); the
   default (literals only: a non-literal Oracle default such as SYSDATE cannot be checked
   here and is a mismatch, M3 creates those); the primary key; unique keys; foreign keys
-  (columns, referenced table with its schema, referenced columns, ON DELETE), wherever the upload declares
-  them (table_constraints); CHECK rules by what they allow (check_rules); the rights
-  setup_target_roles.py grants.
+  (columns, referenced table with its schema, referenced columns, ON DELETE, and how it works: ON UPDATE,
+  DEFERRABLE, NOT VALID, MATCH, checks switched off), wherever the upload declares them (table_constraints);
+  CHECK rules by what they allow (check_rules); the rights setup_target_roles.py grants.
 * sequences: START WITH, INCREMENT BY, MINVALUE and CYCLE, with Oracle's defaults when
   the DDL leaves them out; MAXVALUE only when declared (Oracle's default, 10^28 - 1, does
   not fit a PostgreSQL sequence); the runner's rights.
@@ -239,6 +239,15 @@ class OracleForeignKey:
     #: the reference as written when a part of it is a quoted name that is not the plain, upper-case one
     #: ("Hr".dept, "MY DEPT"), which ref_schema and ref_table fold; else None
     quoted: str | None = None
+    deferrable: bool = False
+    initially_deferred: bool = False
+    validated: bool = True       # False: NOVALIDATE, Oracle kept rows that may break it
+
+    @property
+    def options(self) -> str:
+        """How it works beyond ON DELETE, in the words pg_get_constraintdef uses."""
+        return " ".join(["DEFERRABLE"] * self.deferrable + ["INITIALLY DEFERRED"] * self.initially_deferred
+                        + ["NOT VALID"] * (not self.validated))
 
     def unclear(self, schema: str) -> str | None:
         """Why this key, of a table of ``schema``, cannot be tied to one table; None when it can. The rules
@@ -265,8 +274,8 @@ class OracleTable:
     checks: set[check_rules.Rule] = field(default_factory=set)
     #: what the table itself holds that no rule covers, one phrase each: a DISABLE constraint, a CHECK that is not read
     without_rule: list[str] = field(default_factory=list)
-    #: (kind, constraint) for each one Oracle never checked against the rows it had
-    not_validated: list[tuple[str, str]] = field(default_factory=list)
+    #: each constraint but a foreign key that Oracle never checked against the rows it had
+    not_validated: list[str] = field(default_factory=list)
     #: declared with a quoted, case-sensitive name or schema ("Emp", "Hr".emp): its key folds case, so the test harness
     #: never samples, seeds or watches it (oracle_tables leaves it out)
     quoted_case: bool = False
@@ -275,7 +284,7 @@ class OracleTable:
         """Why PixelVyne cannot create or check this table as declared; empty when it can."""
         found = [p for column in self.columns.values() for p in column.problems()] + self.without_rule
         found += [f"its constraint {shown} is NOVALIDATE (Oracle kept rows that may break it), which has no rule yet"
-                  for _, shown in self.not_validated]
+                  for shown in self.not_validated]
         return list(dict.fromkeys(found))
 
 
@@ -304,7 +313,8 @@ def _quoted_case(written: str) -> bool:
 def _foreign_key(key: Constraint) -> OracleForeignKey:
     return OracleForeignKey(tuple(map(_plain, key.columns)), _plain(key.target[0]) if len(key.target) == 2 else None,
                             _plain(key.target[-1]), tuple(map(_plain, key.ref_columns)), key.on_delete,
-                            ".".join(key.target) if any(map(_quoted_case, key.target)) else None)
+                            ".".join(key.target) if any(map(_quoted_case, key.target)) else None,
+                            key.deferrable, key.initially_deferred, not key.not_validated)
 
 
 @lru_cache(maxsize=4096)
@@ -430,8 +440,8 @@ def _constrain(table: OracleTable, constraints: list[Constraint]) -> None:
         if unknown := [c for c in columns if c not in table.columns]:
             table.without_rule.append(f"its constraint {shown} names {', '.join(unknown)}, which its CREATE TABLE does not declare")
             continue
-        if constraint.not_validated:
-            table.not_validated.append((constraint.kind, shown))
+        if constraint.not_validated and constraint.kind != "foreign":
+            table.not_validated.append(shown)
         if constraint.kind == "primary":
             if table.primary_key not in ([], list(columns)):
                 table.without_rule.append("it is given two primary keys")
@@ -556,6 +566,11 @@ class _TargetKey:
     place: tuple[str, str]       # the referenced table's (schema, name)
     ref_columns: tuple[str, ...]
     on_delete: str
+    on_update: str
+    deferrable: bool
+    initially_deferred: bool
+    validated: bool
+    options: str                 # as OracleForeignKey.options, and whatever else its definition says
 
     def ref_table(self, tables: dict[tuple[str, str], str], oracle_all) -> str | None:
         """The referenced table's object id. A table where the map puts no uploaded one keeps its PostgreSQL
@@ -573,7 +588,16 @@ class _TargetKey:
         if ref_table is None or not all(map(IDENTIFIER_PATTERN.match, self.ref_columns)):
             return None
         return ForeignKeyDef(name=self.name, columns=list(self.columns), ref_table=ref_table,
-                             ref_columns=list(self.ref_columns), on_delete=self.on_delete)
+                             ref_columns=list(self.ref_columns), on_delete=self.on_delete, on_update=self.on_update,
+                             deferrable=self.deferrable, initially_deferred=self.initially_deferred, validated=self.validated)
+
+
+def _options(definition: str) -> str:
+    """What a foreign key's pg_get_constraintdef says beyond its columns, its table and a plain ON DELETE."""
+    text = re.sub(r'"(?:[^"]|"")*"', "x", definition)
+    columns, rest = re.fullmatch(r"FOREIGN KEY \(([^()]*)\) REFERENCES [^()]*\([^()]*\)(.*)", text, re.S).groups()
+    rest = re.sub(r"ON DELETE (?:CASCADE|RESTRICT|SET NULL|SET DEFAULT)(?! \()", "", rest)
+    return " ".join(["PERIOD"] * ("PERIOD " in columns) + rest.split())
 
 
 class PreparedTargetSchema:
@@ -708,6 +732,9 @@ class PreparedTargetSchema:
             reasons += [f"{name} generates its values (identity) in PostgreSQL, but not in the Oracle DDL" for (name,) in
                         conn.execute("SELECT attname FROM pg_attribute WHERE attrelid = %s AND attnum > 0 "
                                      "AND attidentity <> '' ORDER BY attnum", (oid,)).fetchall()]
+            reasons += [f"its constraint {key} is DEFERRABLE, but not in the Oracle DDL" for (key,) in conn.execute(
+                "SELECT conname FROM pg_constraint WHERE conrelid = %s AND contype IN ('p', 'u') AND condeferrable "
+                "ORDER BY conname", (oid,)).fetchall()]
             reasons += self._key_differences(object_id, oracle, oracle_all, primary, unique, foreign_keys, tables)
         for role, privileges in ((DEPLOYER_ROLE, DEPLOYER_TABLE_PRIVILEGES), (RUNNER_ROLE, RUNNER_TABLE_PRIVILEGES)):
             lacking = _missing(conn, role, "table", {name: oid}, privileges)
@@ -783,18 +810,19 @@ class PreparedTargetSchema:
             # REFERENCES t without columns means t's primary key.
             referenced = oracle_all.get((fk.ref_schema or schema, fk.ref_table))
             ref_columns = fk.ref_columns or tuple(referenced.primary_key if referenced else ())
-            expected.add((fk.columns, places[ref], ref_columns, fk.on_delete))
+            expected.add((fk.columns, places[ref], ref_columns, fk.on_delete, fk.options))
         # Compared by where they lead in PostgreSQL, never by id: a PostgreSQL schema can be called like an
         # Oracle one (hr, next to hr_target), and "Dept" is not dept there either.
-        actual = {(k.columns, k.place, k.ref_columns, k.on_delete) for k in foreign_keys}
+        actual = {(k.columns, k.place, k.ref_columns, k.on_delete, k.options) for k in foreign_keys}
 
         ids = {k.place: k.ref_table(tables, oracle_all) for k in foreign_keys}
 
         def shown(key) -> str:
-            columns, place, ref_columns, on_delete = key
+            columns, place, ref_columns, on_delete, options = key
             table = (tables.get(place) or ids.get(place)
                      or f"PostgreSQL's {'.'.join(place)}, where the schema map puts no uploaded table,")
-            return f"foreign key ({', '.join(columns)}) -> {table} ({', '.join(ref_columns)}) on delete {on_delete}"
+            return (f"foreign key ({', '.join(columns)}) -> {table} ({', '.join(ref_columns)}) on delete {on_delete}"
+                    + f" {options}".rstrip())
 
         reasons += [f"{shown(key)} is not in the Oracle DDL" for key in sorted(actual - expected)]
         reasons += [f"{shown(key)} of the Oracle DDL is missing (it leads to {'.'.join(key[1])} in PostgreSQL)"
@@ -855,12 +883,17 @@ class PreparedTargetSchema:
             "       (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(n, ord) "
             "          JOIN pg_attribute a ON a.attrelid = c.conrelid AND a.attnum = k.n), "
             "       (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(c.confkey) WITH ORDINALITY k(n, ord) "
-            "          JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n) "
+            "          JOIN pg_attribute a ON a.attrelid = c.confrelid AND a.attnum = k.n), "
+            "       c.confupdtype, c.condeferrable, c.condeferred, c.convalidated, pg_get_constraintdef(c.oid), "
+            "       EXISTS (SELECT FROM pg_trigger t WHERE t.tgconstraint = c.oid AND t.tgenabled NOT IN ('O', 'A')) "
             "  FROM pg_constraint c JOIN pg_class r ON r.oid = c.confrelid "
             "  JOIN pg_namespace rn ON rn.oid = r.relnamespace "
             " WHERE c.conrelid = %s AND c.contype = 'f' ORDER BY c.conname", (oid,)).fetchall()
-        return [_TargetKey(name, tuple(columns), (ref_schema, ref_name), tuple(ref_columns), _ON_DELETE[on_delete])
-                for name, ref_schema, ref_name, on_delete, columns, ref_columns in rows]
+        return [_TargetKey(name, tuple(columns), (ref_schema, ref_name), tuple(ref_columns), _ON_DELETE[on_delete],
+                           _ON_DELETE[on_update], deferrable, deferred, validated,
+                           " ".join(filter(None, [_options(definition), "with its checks switched off" * switched_off])))
+                for (name, ref_schema, ref_name, on_delete, columns, ref_columns, on_update, deferrable, deferred, validated,
+                     definition, switched_off) in rows]
 
     # --- one sequence ---------------------------------------------------------------------
 

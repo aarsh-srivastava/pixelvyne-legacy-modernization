@@ -148,9 +148,12 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   * A `CHECK` is compared by what it allows, however it is written: numbers and texts with a column of that kind, two
     columns of one kind (numbers, texts, `DATE`s), `IN`, `BETWEEN`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`. Anything
     whose meaning could differ (a function, arithmetic, `LIKE`, the order of texts, `''`, a date literal) has no rule.
+  * A foreign key must also work as Oracle's does. `DEFERRABLE`, `INITIALLY DEFERRED` and `NOVALIDATE` (PostgreSQL's
+    `NOT VALID`) are compared both ways. `ON UPDATE`, `MATCH FULL`, checks that are switched off, and a deferrable
+    primary or unique key are always differences, because Oracle has none.
   * A unique index and a `UNIQUE` key over the same columns are the same rule, in any order of the columns.
   * The **table** needs a person, and only what uses it waits, when a constraint has no rule: `DISABLE`,
-    `NOVALIDATE`, `DEFERRABLE`, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,
+    `NOVALIDATE` or `DEFERRABLE` on anything but a foreign key, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,
     `DROP CONSTRAINT` and other changes that are not read, an `ALTER TABLE` that gives a constraint and also does
     something that is not read, a partition clause or anything else but storage after the columns.
   * SQL*Plus commands between the statements (`REM`, `PROMPT`, `SET`) are not read as SQL.

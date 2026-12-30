@@ -1,4 +1,4 @@
-"""Build the MigrationRun sample fixture (contract 0.8) from a real run of the sample.
+"""Build the MigrationRun sample fixture (contract 0.10) from a real run of the sample.
 
 What runs is real: the parser, PreparedTargetSchema, the converter (Gemini OFF: no calls,
 no key needed), the restricted deployer and the repair loop, on PostgreSQL. Only Oracle's
