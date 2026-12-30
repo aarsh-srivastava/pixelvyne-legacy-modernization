@@ -15,7 +15,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Literal
 
-from app.contracts.pipeline import SUCCESS
+from app.contracts.pipeline import SUCCESS, TRIGGER_NOTE
 from app.contracts import (
     GeminiCall,
     IRObject,
@@ -105,7 +105,7 @@ def _naming_triggers(outcomes: list[ObjectOutcome], objects: list[IRObject]) -> 
         if obj.trigger is not None and statuses[obj.object_id] not in SUCCESS:
             missing.setdefault(obj.trigger.table, []).append(f"{obj.object_id} ({statuses[obj.object_id].value})")
     return [o if o.object_id not in missing or o.status not in SUCCESS else o.model_copy(update={"reason": (
-        f"{o.reason}; without what its trigger does: {', '.join(missing[o.object_id])} did not pass")}) for o in outcomes]
+        f"{o.reason}{TRIGGER_NOTE}{', '.join(missing[o.object_id])} did not pass")}) for o in outcomes]
 
 
 def build_migration_run(

@@ -12,6 +12,7 @@ Oracle's answers are stood in. Database tests need PV_TEST_ADMIN_URL.
 from __future__ import annotations
 
 import random
+import re
 
 import pytest
 
@@ -20,6 +21,8 @@ from app.contracts.readiness import TicketStatus
 from app.migration.postgres_deployer import DeployResult, DeployTarget
 from app.orchestration.human_fix import verify_fix
 from app.orchestration.pipeline import analyse, failure_paths, plan_order
+from app.reporting.migration_report import NOT_TESTED_REASON
+from app.reporting.run_report import render_run_report
 from app.schema.active import schema_map_in_use
 from tests.test_foreign_key_isolation import MAP, blocked, count, files, on_postgres, passed, routine
 from tests.test_pipeline_engine import ENV, FakeStages, engine, one_test, run, statuses
@@ -465,3 +468,27 @@ def test_the_ticket_keeps_a_view_that_also_uses_the_trigger():
     result, _ = offline(TABLES, code, fail={TRG})
     ticket = next(t for t in result.tickets if t.object_id == TRG)
     assert "view:legacy.w" in {d.object_id for d in ticket.impact.dependents}
+
+
+def test_the_ticket_of_a_table_keeps_a_view_that_the_run_stopped_because_of_it():
+    """bad loses rows with lone, so f waits for it and w uses f; the ticket's graph reaches w only by its trigger."""
+    ddl = "CREATE TABLE lone (id NUMBER(4) PRIMARY KEY);\nCREATE TABLE bad (id NUMBER(4) REFERENCES lone (id), x XMLTYPE);\n"
+    code = ("CREATE OR REPLACE VIEW w AS SELECT id, f() AS n FROM lone;\n/\n" + routine("f", "DELETE FROM lone WHERE id = 1;")
+            + trigger("INSTEAD OF INSERT ON w", "UPDATE bad SET id = 1;"))
+    result, _ = offline(ddl, code)
+    assert result.outcome("view:legacy.w").blocked_by == ["table:legacy.bad"]
+    ticket = next(t for t in result.tickets if t.object_id == "table:legacy.bad")
+    assert "view:legacy.w" in {d.object_id for d in ticket.impact.dependents}
+
+
+def test_the_report_names_the_failed_trigger_of_a_view_that_no_test_ran_for():
+    code = VIEWS + trigger("INSTEAD OF DELETE ON vl", "DELETE FROM sink WHERE id = :OLD.id;", "tv")
+    stages = FakeStages(fail={"trigger:legacy.tv"})
+    with schema_map_in_use(MAP):
+        result = run(files(TABLES, code), stages=stages, tests_for=lambda i, *_: one_test(i) if i.startswith("trigger") else [])
+    assert "trigger:legacy.tv (needs_human)" in result.outcome("view:legacy.vl").reason
+    rows = {i: re.search(f"<tr><td class='id'><code>{i}</code>.*?</tr>", render_run_report(result)).group()
+            for i in ("view:legacy.vl", "view:legacy.vv")}
+    assert all(NOT_TESTED_REASON in row for row in rows.values())
+    assert "Without what its trigger does: trigger:legacy.tv (needs_human) did not pass." in rows["view:legacy.vl"]
+    assert "trigger" not in rows["view:legacy.vv"]

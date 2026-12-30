@@ -421,6 +421,7 @@ def build_tickets(
     by_id = {o.object_id: o for o in objects}
     statuses = {o.object_id: o.status for o in outcomes}
     tables = frozenset(i for i, o in by_id.items() if o.type in (ObjectType.TABLE, ObjectType.VIEW))
+    blocked_by = {o.object_id: o.blocked_by for o in outcomes}
     tickets = []
     for outcome in outcomes:
         if outcome.status is not ObjectStatus.NEEDS_HUMAN:
@@ -443,7 +444,8 @@ def build_tickets(
         last = attempts[-1] if attempts else None
         last_error = (last.compile_error or last.feedback_summary) if last else None
         tests = tests_for(outcome.object_id)
-        relying = set(_stopped_with(graph, outcome.object_id, tables))
+        relying = {*_stopped_with(graph, outcome.object_id, tables),              # and what the run stopped by other paths
+                   *(i for i, roots in blocked_by.items() if outcome.object_id in roots)}
         failing = set(last.failing_tests) if last else set()
 
         on_line = refs.on_line(object_line) if refs else ()

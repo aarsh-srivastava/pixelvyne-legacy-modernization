@@ -4,7 +4,7 @@ import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
-import { NOT_TESTED_LABEL, NOT_TESTED_REASON, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownUntested, statusLabel } from '../status'
+import { NOT_TESTED_LABEL, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownReason, shownUntested, statusLabel } from '../status'
 import { FINISHED, type MigrationRun, type ObjectOutcome, type Run } from '../types'
 
 export const POLL_MS = 1500
@@ -164,7 +164,7 @@ function ObjectRow({ o, run, open, hasTicket, toggle }: { o: ObjectOutcome; run:
         <td>{routeLabel(o)}</td>
         <td>{shownUntested(o) ? <Badge status="deployed_not_tested">{NOT_TESTED_LABEL}</Badge>
           : <Badge status={o.status}>{statusLabel(o)}</Badge>}</td>
-        <td className="why">{shownUntested(o) ? NOT_TESTED_REASON : (o.reason ?? '—')}
+        <td className="why">{shownReason(o)}
           {hasTicket ? <div><a href={href.ticket(run.id, o.object_id)}>Open ticket</a></div> : null}
           {o.blocked_by.length ? <div className="muted small">blocked by {o.blocked_by.map(shortName).join(', ')}</div> : null}
         </td>
