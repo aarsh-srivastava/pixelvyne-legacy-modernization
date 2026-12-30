@@ -11,8 +11,10 @@ from app.migration.converter import OracleToPostgresConverter
 from app.orchestration.pipeline import analyse
 from app.orchestration.run_result import routes_for
 from app.contracts.pipeline import SourceFile
+from app.contracts.readiness import Severity
 from app.parsers.oracle_parser import parse_sources
 from app.parsers.trigger_state import trigger_states
+from app.reporting.run_report import readiness_html
 from app.validation.triage import routing_reasons
 
 TABLES = """CREATE TABLE emp (emp_id NUMBER(6) PRIMARY KEY, ename VARCHAR2(40));
@@ -351,3 +353,43 @@ def test_nothing_else_about_the_trigger_changes():
     a, b = (next(o for o in objects if o.name == "emp_trg") for objects in (plain, off))
     assert b.source_code.startswith(a.source_code)
     assert a.model_dump(exclude={"source_code"}) == b.model_dump(exclude={"source_code"})
+
+
+def reenabled(*files: str) -> list[str]:
+    """What the readiness report says about triggers the script switched off and on again."""
+    found = analyse([SourceFile.of("0.sql", TABLES)] + [SourceFile.of(f"{i}.sql", t) for i, t in enumerate(files, 1)])
+    return [f.object_id for f in found.readiness.findings if "assuming the script ran without errors" in f.detail]
+
+
+NOTE = "this script disables and re-enables the trigger. It is created enabled, assuming the script ran without errors"
+
+
+@pytest.mark.parametrize("files, said", [
+    ([trigger() + OFF + LOAD + ON], True),
+    ([trigger() + ALL_OFF + LOAD + ALL_ON], True),
+    ([trigger(option="DISABLE") + ON], True),
+    ([trigger(), OFF + LOAD + ON], True),
+    ([trigger() + block(f"{RUN}'ALTER TRIGGER emp_trg DISABLE';\n{LOAD}{RUN}'ALTER TRIGGER emp_trg ENABLE';")], True),
+    ([trigger() + block(f"FOR r IN (SELECT trigger_name n FROM user_triggers) LOOP\n{RUN}'ALTER TRIGGER ' || r.n || ' DISABLE';\n"
+                        f"END LOOP;\n{LOAD}FOR r IN (SELECT trigger_name n FROM user_triggers) LOOP\n"
+                        f"{RUN}'ALTER TRIGGER ' || r.n || ' ENABLE';\nEND LOOP;")], True),
+    # nothing was switched off, or not since the trigger was created
+    ([trigger()], False),
+    ([trigger() + ON], False),
+    ([OFF + trigger() + ON], False),
+    ([trigger() + "ALTER TABLE dept DISABLE ALL TRIGGERS;\nALTER TABLE dept ENABLE ALL TRIGGERS;\n"], False),
+    # it stays disabled: DISABLED_TRIGGER says so instead
+    ([trigger() + OFF + ON + OFF], False),
+    ([trigger() + OFF + ON, OFF], False),
+])
+def test_the_report_says_that_an_enable_is_assumed_to_have_run(files, said):
+    assert reenabled(*files) == (["trigger:legacy.emp_trg"] if said else [])
+
+
+def test_the_note_is_in_the_migration_report_and_stops_nothing():
+    found = analyse([SourceFile.of("1.sql", TABLES), SourceFile.of("2.sql", trigger() + OFF + LOAD + ON)])
+    assert NOTE in readiness_html(found.readiness)
+    finding = next(f for f in found.readiness.findings if f.detail == NOTE)
+    assert finding.severity is Severity.WARNING and not finding.blocks
+    assert found.routes["trigger:legacy.emp_trg"] is Route.RULES
+    assert "trigger:legacy.emp_trg" in found.readiness.can_proceed

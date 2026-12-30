@@ -28,7 +28,7 @@ from app.contracts import (
     TriggerInfo,
 )
 from app.migration.features import mask_oracle
-from app.parsers.trigger_state import trigger_states, with_state
+from app.parsers.trigger_state import trigger_history, with_state
 
 DEFAULT_SCHEMA = default_schema(settings.ORACLE_USER)
 
@@ -1270,6 +1270,8 @@ class ParseResult:
     #: is both), "synonym" (a CREATE SYNONYM of the upload, not followed; detail empty, written = its target),
     #: or "other_spelling" (emp where the upload declares "Emp"; detail = the declared spelling).
     reference_notes: dict[str, dict[str, tuple[str, str, str]]] = field(default_factory=dict)
+    #: triggers the upload disables and enables again (OC-35): readiness says that this is assumed to have run.
+    reenabled_triggers: frozenset[str] = frozenset()
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
@@ -1501,7 +1503,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
     reference_notes = resolve_object_dependencies(objects, declared_names, declared_schemas, synonyms)
 
     # ENABLE / DISABLE statements (OC-35)
-    states = trigger_states(sources, [o.object_id for o in objects if o.type is ObjectType.TRIGGER])
+    states, reenabled = trigger_history(sources, [o.object_id for o in objects if o.type is ObjectType.TRIGGER])
     for obj in objects:
         if obj.type is ObjectType.TRIGGER:
             obj.source_code = with_state(obj.source_code, f'"{declared_names[obj.object_id]}"',
@@ -1513,6 +1515,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         declared_names=declared_names,
         declared_schemas=declared_schemas,
         reference_notes=reference_notes,
+        reenabled_triggers=reenabled,
     )
 
 

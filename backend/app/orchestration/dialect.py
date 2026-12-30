@@ -58,6 +58,7 @@ class ParsedSources:
     declared_names: Mapping[str, str] = field(default_factory=dict)
     declared_schemas: Mapping[str, str] = field(default_factory=dict)
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] = field(default_factory=dict)
+    reenabled_triggers: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

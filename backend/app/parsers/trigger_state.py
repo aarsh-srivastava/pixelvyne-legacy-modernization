@@ -210,9 +210,15 @@ def switched_off(source: str) -> bool:
 
 def trigger_states(sources: Mapping[str, str], object_ids: Iterable[str]) -> dict[str, bool]:
     """{trigger object id: whether the upload leaves it enabled}, for the triggers the parser found."""
+    return trigger_history(sources, object_ids)[0]
+
+
+def trigger_history(sources: Mapping[str, str], object_ids: Iterable[str]) -> tuple[dict[str, bool], frozenset[str]]:
+    """trigger_states, and the triggers left enabled only because the script disables and then enables them:
+    that assumes that the script ran to its ENABLE without errors, so the report says it."""
     object_ids = list(object_ids)
     if not object_ids:
-        return {}
+        return {}, frozenset()
     units = [list(_units(content)) for content in sources.values()]
     tainted = _routines_that_disable(unit for file in units for unit in file)
     triggers: dict[str, _Trigger] = {}
@@ -224,11 +230,13 @@ def trigger_states(sources: Mapping[str, str], object_ids: Iterable[str]) -> dic
             if renamed.what == "table" and _on(renamed.old, trigger, exact=False):
                 trigger.tables.add(_canonical(renamed.new))
     left: dict[str, list[bool]] = {object_id: [] for object_id in triggers}
+    again: set[str] = set()                                   # disabled since its CREATE, then enabled
     for events in files:
         states: dict[str, bool] = {}
         off_by: dict[str, _Event] = {}                        # trigger -> what disabled it last
         before: dict[tuple, dict[str, bool]] = {}             # loop -> the states it found
         failed: set[int] = set()                              # blocks with an ALTER of something unknown
+        was_off: set[str] = set()                             # disabled since its CREATE
         for event in events:
             if not isinstance(event, _Event):
                 continue
@@ -238,7 +246,10 @@ def trigger_states(sources: Mapping[str, str], object_ids: Iterable[str]) -> dic
                     before[event.loop] = dict(states)
                 states |= dict.fromkeys(affected, False)
                 off_by |= dict.fromkeys(affected, event)
+                was_off.update(affected)
                 continue
+            if event.created is not None:
+                was_off.difference_update(affected)
             if event.block is not None and not affected:
                 failed.add(event.block)
             if event.risky or event.block in failed:          # only good for what the same block disabled
@@ -250,9 +261,12 @@ def trigger_states(sources: Mapping[str, str], object_ids: Iterable[str]) -> dic
                     states[object_id] = before[event.loop].get(object_id, True)
         for object_id, state in states.items():
             left[object_id].append(state)
+            if state and object_id in was_off:
+                again.add(object_id)
     # One the units above do not show (its CREATE is inside something else): enabled only if nothing disables.
     quiet = not any(re.search(r"\bDISABLE\b", content, re.I) for content in sources.values())
-    return {i: all(left[i]) if i in left else quiet for i in object_ids}
+    states = {i: all(left[i]) if i in left else quiet for i in object_ids}
+    return states, frozenset(i for i in again if states.get(i))
 
 
 def _affected(event: _Event, triggers: Mapping[str, _Trigger]) -> list[str]:
