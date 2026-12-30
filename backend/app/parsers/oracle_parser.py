@@ -16,6 +16,7 @@ from typing import Iterable
 from app.config import settings
 from app.contracts import (
     IRObject,
+    MigrationInputError,
     ObjectType,
     Param,
     ParamMode,
@@ -50,12 +51,24 @@ CREATE_PATTERN = re.compile(
         TABLE |
         SEQUENCE
     )
-    \s+
+    (?:\s+|(?="))                               # TABLE"T": a quoted name needs no space before it
+    (?P<guard>IF\s+NOT\s+EXISTS(?:\s+|(?=")))?
     (?:(?P<schema>"[^"]+"|[\w$#]+)\s*\.\s*)?   # CREATE legacy.x: the schema, if written (v11)
     (?P<name>"[^"]+"|[\w$#]+)
     """,
     re.IGNORECASE | re.VERBOSE,
 )
+
+
+def _plain_head(statement: str, match: re.Match) -> str:
+    """The statement with its CREATE head written the usual way, so that every later reader finds the name:
+    a space before it, and IF NOT EXISTS (which changes nothing here) blanked. No line moves."""
+    start = match.start("schema") if match.group("schema") else match.start("name")
+    head = statement[:start]
+    if match.group("guard"):
+        head = head[:match.start("guard")] + " " * len(match.group("guard"))
+    return head + ("" if head[-1].isspace() else " ") + statement[start:]
+
 
 PLSQL_TYPES = {"PACKAGE BODY", "PACKAGE", "FUNCTION", "PROCEDURE", "TRIGGER"}
 
@@ -75,26 +88,129 @@ TYPE_MAP = {
 # 2. Comment handling
 # ---------------------------------------------------------------------------
 
+_Q_CLOSE = {"[": "]", "{": "}", "(": ")", "<": ">"}
+
+
+def _word_char(ch: str) -> bool:
+    return ch.isalnum() or ch in "_$#"
+
+
+class _Quotes:
+    """Finds where quoted text ends, in linear time over the whole text.
+
+    ``never_closed`` remembers the closing marks already searched to the end in vain; ``closers`` maps
+    each character to the last index where it stands right before an apostrophe, so a q-quote whose
+    closing mark never comes later fails at once, whatever its delimiter (a different, never-closed
+    delimiter each time made every q-quote search to the end: quadratic)."""
+
+    def __init__(self, sql: str):
+        self.sql = sql
+        self.never_closed: set[str] = set()
+        self.closers: dict[str, int] | None = None
+
+    def find(self, mark: str, at: int) -> int:
+        if mark in self.never_closed:
+            return -1
+        found = self.sql.find(mark, at)
+        if found == -1:
+            self.never_closed.add(mark)
+        return found
+
+    def _last_before_apostrophe(self, ch: str) -> int:
+        if self.closers is None:
+            self.closers = {}
+            sql, p = self.sql, self.sql.find("'", 1)
+            while p != -1:
+                self.closers[sql[p - 1]] = p - 1
+                p = sql.find("'", p + 1)
+        return self.closers.get(ch, -1)
+
+    def end(self, i: int) -> int | None:
+        """Where the string or quoted identifier starting at ``i`` ends (the index after it), or None when
+        nothing is quoted there. Strings: '...' with '' inside, and q-quoting (q'[...]', Q'{...}',
+        nq'<...>', q'!...!'), recognised as features.mask_oracle recognises them. An unterminated quote
+        ends where the old pattern ended it (at its last doubled quote, or nowhere), so malformed text
+        reads as before."""
+        sql = self.sql
+        ch = sql[i]
+        if ch in "qQ":
+            if sql[i + 1:i + 2] == "'" and i + 2 < len(sql) and (
+                    i == 0 or not _word_char(sql[i - 1])
+                    or (sql[i - 1] in "nN" and (i == 1 or not _word_char(sql[i - 2])))):
+                close = _Q_CLOSE.get(sql[i + 2], sql[i + 2])
+                if self._last_before_apostrophe(close) >= i + 3:
+                    return sql.find(close + "'", i + 3) + 2
+            return None          # not q-quoting (or never closed): the quote after it is read on its own
+        j, last_pair = i + 1, None
+        while True:              # '...' or "...", a doubled mark inside
+            j = self.find(ch, j)
+            if j == -1:
+                return None if last_pair is None else last_pair + 1
+            if sql[j + 1:j + 2] == ch:
+                last_pair, j = j, j + 2
+                continue
+            return j + 1
+
+
+_COMMENT_OR_QUOTE = re.compile(r"['\"qQ]|--|/\*")
+
+
 def remove_comments(sql: str) -> str:
-    """Remove SQL line and block comments without removing quoted text."""
+    """Remove SQL line and block comments without removing quoted text.
 
-    pattern = re.compile(
-        r"""
-        ('(?:''|[^'])*')       # single-quoted string
-        |("(?:\"\"|[^"])*")    # double-quoted identifier/string
-        |(--[^\n]*)            # line comment
-        |(/\*.*?\*/)           # block comment
-        """,
-        re.DOTALL | re.VERBOSE,
-    )
+    Oracle reads a comment as a separator, so a block comment that touches code on both sides becomes
+    one space (``FROM/*x*/emp`` is ``FROM emp``, not ``FROMemp``). A block comment over several lines
+    becomes its line breaks, and a line comment ends at its line break, which stays, so every line keeps
+    its number. Nothing is added where whitespace, or the start or end of the text, already separates
+    the tokens, so such text comes out exactly as before. Strings (also q-quoted) and quoted names are
+    kept as written, and ``--`` or ``/*`` inside them is not a comment. An unterminated block comment is
+    left as it is, and the text after it is read on, as before.
+    """
 
-    def replace(match: re.Match) -> str:
-        if match.group(1) or match.group(2):
-            return match.group(0)
-        # Keep a block comment's line breaks, so line numbers after it stay right.
-        return "\n" * match.group(0).count("\n")
+    out: list[str] = []
+    start = i = 0
+    n = len(sql)
+    glued = False                # whether the text kept so far ends in something other than whitespace
+    quotes = _Quotes(sql)
 
-    return pattern.sub(replace, sql)
+    def keep(piece: str) -> None:
+        nonlocal glued
+        if piece:
+            out.append(piece)
+            glued = not piece[-1].isspace()
+
+    while i < n:
+        found = _COMMENT_OR_QUOTE.search(sql, i)
+        if found is None:
+            break
+        i = found.start()
+        ch = sql[i]
+        if ch in "'\"qQ":
+            end = quotes.end(i)
+            i = end if end is not None else i + 1
+            continue
+        two = sql[i:i + 2]
+        if two == "--":
+            end = sql.find("\n", i)
+            end = n if end == -1 else end
+            keep(sql[start:i])
+            start = i = end
+            continue
+        if two == "/*":
+            end = quotes.find("*/", i + 2)
+            if end == -1:
+                i += 1
+                continue
+            end += 2
+            keep(sql[start:i])
+            breaks = sql.count("\n", i, end)
+            if breaks:
+                keep("\n" * breaks)
+            elif glued and end < n and not sql[end].isspace() and sql[end:end + 2] not in ("--", "/*"):
+                keep(" ")        # code on both sides: keep them apart (a comment next decides for itself)
+            start = i = end
+    keep(sql[start:])
+    return "".join(out)
 
 
 # ---------------------------------------------------------------------------
@@ -147,6 +263,22 @@ def split_statements_with_lines(sql: str) -> list[tuple[str, int]]:
 
     flush()
     return statements
+
+
+def joined_words(sql: str) -> frozenset[str]:
+    """Every word (lower case) that removing a comment makes out of two: ``d/*c*/ual`` leaves ``dual``.
+
+    Oracle reads two words there, and once the comment is gone nothing tells them from one. A word that is
+    not listed stands in the upload as it is. remove_comments itself is asked what it leaves for a
+    comment between two words: where that is a line break or a space, nothing is joined."""
+
+    def left(match: re.Match) -> str:
+        return match.group(1) or ("\0" if remove_comments(f"a{match.group()}b") == "ab" else " ")
+
+    marked = re.sub(
+        r"""('(?:''|[^'])*'|"(?:""|[^"])*")|--[^\n]*|/\*.*?\*/""",
+        left, sql, flags=re.DOTALL)
+    return frozenset(word.replace("\0", "").lower() for word in re.findall(r"[\w$#]+(?:\0+[\w$#]+)+", marked))
 
 
 # ---------------------------------------------------------------------------
@@ -330,10 +462,188 @@ def _blank_strings(source: str) -> str:
     ``nq'{...}'``) are handled too. Unreadable source (an unterminated string) falls back
     to blanking ordinary literals; feature detection routes such an object to review.
     """
+    return _blanked(source)[0]
+
+
+def _blanked(source: str) -> tuple[str, bool]:
+    """_blank_strings, and whether the source could be read."""
     try:
-        return mask_oracle(source, keep_positions=True)
+        return mask_oracle(source, keep_positions=True), True
     except ValueError:
-        return re.sub(r"'(?:''|[^'])*'", "''", source)
+        return re.sub(r"'(?:''|[^'])*'", "''", source), False
+
+
+_LIST_TOKEN = re.compile(r'"[^"]*"|[\w$#]+|\S')
+_FROM_OR_JOIN = re.compile(r"FROM|JOIN", re.IGNORECASE)
+#: Words that end a FROM clause when they follow a table or its alias: after them a comma no longer
+#: separates tables (ORDER BY a, b; FOR UPDATE OF a, b; RETURNING a, b INTO x, y; UNION SELECT a, b ...).
+_FROM_LIST_END = frozenset({
+    "WHERE", "GROUP", "ORDER", "HAVING", "CONNECT", "START", "UNION", "INTERSECT", "MINUS", "EXCEPT",
+    "SELECT", "WITH", "FOR", "RETURNING", "RETURN", "INTO", "VALUES", "SET", "THEN", "LOOP", "ELSE",
+    "ELSIF", "WHEN", "END", "BEGIN", "MODEL", "FETCH", "OFFSET", "LOG", "WINDOW",
+})
+#: Words that are never a table where one is expected: a subquery starts (SELECT, WITH), or the text is
+#: not a FROM list after all.
+_NOT_A_TABLE = frozenset({
+    "SELECT", "WITH", "WHERE", "GROUP", "ORDER", "HAVING", "UNION", "INTERSECT", "MINUS", "CONNECT",
+    "START", "FOR", "INTO", "VALUES", "SET", "THEN", "ELSE", "END", "BEGIN",
+})
+
+
+class _Frame:
+    """What _from_list_tables knows about one open bracket."""
+
+    __slots__ = ("in_list", "expect", "names", "with_open", "defines", "recursive")
+
+    def __init__(self, tentative: bool = False, defines=None, recursive: bool = False):
+        self.in_list = tentative       # inside a FROM list
+        self.expect = tentative        # a table is expected next
+        self.names: list = []          # the WITH names visible until this bracket closes
+        self.with_open = False         # between a WITH's queries and its main SELECT: another may follow
+        self.defines = defines         # this bracket is the query of that WITH name
+        self.recursive = recursive     # ... which has a column list, so it may use itself after UNION ALL
+
+
+def _is_name(token: str) -> bool:
+    """A word, or a closed, non-empty quoted name (not a stray quote)."""
+    return _word_char(token[0]) or (token[0] == '"' and len(token) > 2)
+
+
+def _with_key(token: str) -> tuple[str, str]:
+    """A WITH name as Oracle compares it: quoted exact, unquoted folded. An unquoted name with other than
+    ASCII letters equals only the same spelling (how it folds is not certain)."""
+    if token[0] == '"':
+        return ("name", token[1:-1])
+    return ("name", token.upper()) if token.isascii() else ("as written", token)
+
+
+def _with_header(tokens: list[str], k: int) -> tuple[int, bool] | None:
+    """For ``name [(columns)] AS (SELECT`` (or WITH, or a bracket) at ``k``: the index of the bracket its
+    query opens, and whether it has a column list. None for anything else."""
+    n, columns = len(tokens), False
+    if k >= n or not _is_name(tokens[k]):
+        return None
+    k += 1
+    if k < n and tokens[k] == "(":
+        columns, k = True, k + 1
+        while k + 1 < n and _is_name(tokens[k]) and tokens[k + 1] == ",":
+            k += 2
+        if not (k + 1 < n and _is_name(tokens[k]) and tokens[k + 1] == ")"):
+            return None
+        k += 2
+    if k + 2 < n and tokens[k].upper() == "AS" and tokens[k + 1] == "(" and tokens[k + 2].upper() in (
+            "SELECT", "WITH", "("):
+        return k + 1, columns
+    return None
+
+
+def _from_list_tables(masked: str) -> list[tuple[int, int]]:
+    """The spans of ``masked`` (strings and comments blanked) that name a table in a FROM list, after a
+    comma or in a bracketed join included: FROM a, b c, hr.d; FROM (emp e JOIN dept d ON ...) and nested
+    brackets; FROM"EMP" and JOIN"Dept". A subquery (a bracket starting with SELECT or WITH) is not a
+    table: the FROM inside it is read on its own. TABLE(...), LATERAL (...) and other names followed by a
+    bracket are not tables either. A list ends at a bracket closing it, a semicolon or a word of
+    _FROM_LIST_END (right before a comma such a word is an alias: FROM a log, b), or USING with no bracket
+    (bind values; JOIN b USING (x) goes on).
+
+    A name a WITH clause defines is left out where it is visible: in the queries after it in the same
+    WITH and in the main query, up to the closing bracket or semicolon, subqueries included; in its own
+    query only after UNION ALL when it has a column list (a recursive query). Anywhere else, qualified
+    (hr.w), at a link (w@l), or in a WITH not read for certain, it is a table: a name too many stops an
+    object, a missing one hides a dependency.
+
+    One pass over the tokens, with one frame per open bracket: linear in the text."""
+    if not _FROM_OR_JOIN.search(masked):
+        return []                                # most routines: no list to read, no tokens to make
+    matches = list(_LIST_TOKEN.finditer(masked))
+    tokens = [m.group() for m in matches]
+    spans: list[tuple[int, int]] = []
+    visible: dict[tuple[str, str], int] = defaultdict(int)     # WITH name -> how many open frames define it
+    stack = [_Frame()]
+    body: tuple | None = None                    # (name, recursive) of the WITH query the next bracket opens
+    k, n = 0, len(tokens)
+
+    def define(frame: _Frame, key: tuple[str, str]) -> None:
+        frame.names.append(key)
+        visible[key] += 1
+
+    def close(frame: _Frame) -> None:
+        for key in frame.names:
+            visible[key] -= 1
+
+    while k < n:
+        token, frame = tokens[k], stack[-1]
+        header = None                            # the index a WITH name is looked for at, if any
+        if token == "(":
+            if body is not None:
+                stack.append(_Frame(False, *body))
+                body = None
+            else:
+                stack.append(_Frame(frame.expect))   # a table expected: a bracketed join, unless SELECT
+                frame.with_open = False
+            frame.expect = False
+        elif token == ")":
+            close(stack.pop())
+            if not stack:
+                stack.append(_Frame())
+            elif frame.defines is not None:
+                define(stack[-1], frame.defines)
+                stack[-1].with_open = True
+        elif token == ";":
+            for open_frame in stack:
+                close(open_frame)
+            stack = [_Frame()]
+        elif token == ",":
+            frame.expect = frame.in_list
+            if frame.with_open:
+                header = k + 1
+        elif _is_name(token):
+            word = token.upper() if token[0] != '"' else ""
+            follows = tokens[k + 1] if k + 1 < n else ""
+            if word == "SELECT":
+                frame.with_open = False
+            if word == "UNION" and frame.recursive and follows.upper() == "ALL":
+                define(frame, frame.defines)
+                frame.recursive = False
+            if word in ("FROM", "JOIN"):
+                frame.in_list = frame.expect = True
+            elif frame.expect:
+                frame.expect = False
+                if word in _NOT_A_TABLE:
+                    frame.in_list = False
+                    header = k + 1 if word == "WITH" else None
+                else:
+                    last = k
+                    if follows == "." and k + 2 < n and _is_name(tokens[k + 2]):
+                        last = k + 2
+                    after = tokens[last + 1] if last + 1 < n else ""
+                    is_with_name = last == k and after not in (".", "@") and visible.get(_with_key(token), 0) > 0
+                    if after != "(" and not is_with_name:
+                        spans.append((matches[k].start(), matches[last].end()))
+                    k = last
+            elif word in _FROM_LIST_END or word == "USING":
+                if follows != "," and not (word == "USING" and follows == "("):
+                    frame.in_list = False
+                    header = k + 1 if word == "WITH" else None
+        else:
+            frame.expect = False
+        found = _with_header(tokens, header) if header is not None else None
+        if found is not None:
+            body = (_with_key(tokens[header]), found[1])
+            k = found[0]                         # the bracket its query opens
+            continue
+        k += 1
+    return spans
+
+
+class UnsupportedTableName(MigrationInputError):
+    """A table later in a FROM list has a name no object id can hold ("My Table"). Leaving it out would
+    hide a dependency, so the upload is refused. The name itself is not repeated: it is text of the file."""
+
+    def __init__(self, offset: int, where: str = ""):
+        self.offset = offset           # where the name starts, in the text that was read
+        super().__init__(f"{where or 'a FROM list'} names a table PixelVyne cannot handle: Not a supported "
+                         "identifier (letters, digits, _, $ and # only)")
 
 
 def extract_table_references(source: str) -> tuple[list[str], list[str]]:
@@ -360,7 +670,7 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
 
     # Words inside string literals are not table references: a message such as
     # 'Loaded from staging' must not become a dependency on "staging" (PR 1, G2).
-    source = _blank_strings(source)
+    source, readable = _blanked(source)
 
     # Support regular and quoted Oracle identifiers.
     identifier = r'(?:"[^"]+"|[\w$#]+)'
@@ -425,6 +735,15 @@ def _table_references(source: str, name_of) -> tuple[list[str], list[str]]:
     for pattern in read_patterns:
         for match in pattern.finditer(source):
             reads.add(name_of(match.group(1)))
+    # Every table of a FROM list and of a bracketed join, and a quoted name with no space after FROM or
+    # JOIN. Added to what the patterns above find, so nothing they found is lost.
+    # Not in unreadable text (an unterminated string): what looks like a list there may be a string's
+    # words, and the object goes to review anyway.
+    for start, end in _from_list_tables(source) if readable else ():
+        try:
+            reads.add(name_of(source[start:end]))
+        except ValueError:
+            raise UnsupportedTableName(start) from None
 
     for pattern in write_patterns:
         for match in pattern.finditer(dml_source):
@@ -459,19 +778,44 @@ def extract_dependencies(
     return sorted(dependencies)
 
 
+_TRIGGER_ID = r'(?:"[^"]+"|[\w$#]+)'
+_TRIGGER_EVENT = rf"(?:INSERT|DELETE|UPDATE(?:\s*OF\s*{_TRIGGER_ID}(?:\s*,\s*{_TRIGGER_ID})*)?)"
+#: A DML trigger's header, word by word: name, options, timing (FOR: a compound trigger), events, ON, table or
+#: view, which may follow NESTED TABLE column OF. Read this way ON needs no space around it (ON"LONE", or
+#: ONlone where a comment was removed) and a column onhand is not ON hand. Of two readings the longer name
+#: wins, so a word that stands alone is never cut.
+_TRIGGER_HEADER = re.compile(
+    rf"\A[^';]*?\bTRIGGER\s*{_TRIGGER_ID}(?:\s*\.\s*{_TRIGGER_ID})?"
+    r"(?:\s*SHARING\s*=\s*(?:METADATA|NONE)\b)?(?:\s*DEFAULT\s+COLLATION\s+[\w$#]+)?"
+    rf"\s*(?P<timing>BEFORE|AFTER|INSTEAD\s*OF|FOR)"
+    rf"\s*(?P<events>{_TRIGGER_EVENT}(?:\s*OR\s*{_TRIGGER_EVENT})*)"
+    rf"\s*ON\s*(?:NESTED\s*TABLE\s*{_TRIGGER_ID}\s*OF\s*)?(?P<table>{_TRIGGER_ID})(?:\s*\.\s*(?P<second>{_TRIGGER_ID}))?",
+    re.IGNORECASE,
+)
+#: One event of that header, up to the next one or the end.
+_ONE_TRIGGER_EVENT = re.compile(rf"({_TRIGGER_EVENT})\s*(?:OR\s*(?={_TRIGGER_EVENT})|$)", re.IGNORECASE)
+
+
+#: One timing point of a compound trigger: BEFORE STATEMENT IS, AFTER EACH ROW IS, ...
+_COMPOUND_SECTION = re.compile(r"\b(BEFORE|AFTER|INSTEAD\s+OF)\s+(STATEMENT|EACH\s+ROW)\s+(?:IS|AS)\b", re.IGNORECASE)
+
+
 def extract_trigger_metadata(source: str) -> dict | None:
     """Extract the firing conditions from an Oracle CREATE TRIGGER statement.
 
     Returns the table reference, timing, DML events, UPDATE OF columns,
     and row-level setting. Canonical table resolution happens separately.
+    A compound trigger has several timing points: its first one is given, and it is
+    row-level when any of them is. It has no conversion rule (features.py: review).
     """
 
-    trigger_match = re.search(
-        r"\b(BEFORE|AFTER|INSTEAD\s+OF)\b"
+    trigger_match = _TRIGGER_HEADER.search(source) or re.search(
+        # any other header (a DDL or system trigger)
+        r"\b(?P<timing>BEFORE|AFTER|INSTEAD\s+OF)\b"
         r"(?P<events>.*?)"
-        r"\bON\s+"
+        r'\bON(?:\s+|(?="))'
         r'(?P<table>"[^"]+"|[\w$#]+)'
-        r'(?:\s*\.\s*("[^"]+"|[\w$#]+))?',
+        r'(?:\s*\.\s*(?P<second>"[^"]+"|[\w$#]+))?',
         source,
         re.IGNORECASE | re.DOTALL,
     )
@@ -479,16 +823,20 @@ def extract_trigger_metadata(source: str) -> dict | None:
     if not trigger_match:
         return None
 
-    timing_text = re.sub(
-        r"\s+", " ", trigger_match.group(1).strip().lower()
-    )
-
-    timing = timing_text.replace(" ", "_")
+    timing, for_each_row = trigger_match.group("timing"), re.search(r"\bFOR\s+EACH\s+ROW\b", source, re.IGNORECASE)
+    if timing.upper() == "FOR":
+        sections = _COMPOUND_SECTION.findall(_blank_strings(source))
+        timing = sections[0][0] if sections else "AFTER"
+        for_each_row = any(level.upper() != "STATEMENT" for _, level in sections)
+    timing = re.sub(r"\s+", "", timing.lower()).replace("insteadof", "instead_of")
 
     if timing not in {"before", "after", "instead_of"}:
         return None
 
     event_clause = trigger_match.group("events")
+    if trigger_match.re is _TRIGGER_HEADER:              # spaced as written, whatever the source left out
+        event_clause = " OR ".join(re.sub(r"^UPDATE\s*OF\s*", "UPDATE OF ", event, flags=re.IGNORECASE)
+                                   for event in _ONE_TRIGGER_EVENT.findall(event_clause))
 
     events = list(
         dict.fromkeys(
@@ -526,9 +874,9 @@ def extract_trigger_metadata(source: str) -> dict | None:
     )
 
     # Include the optional schema qualification.
-    if trigger_match.group(4):
+    if trigger_match.group("second"):
         table_reference += "." + re.sub(
-            r"\s+", "", trigger_match.group(4)
+            r"\s+", "", trigger_match.group("second")
         )
 
 
@@ -537,9 +885,7 @@ def extract_trigger_metadata(source: str) -> dict | None:
         "timing": timing,
         "events": events,
         "update_columns": update_columns,
-        "for_each_row": bool(
-            re.search(r"\bFOR\s+EACH\s+ROW\b", source, re.IGNORECASE)
-        ),
+        "for_each_row": bool(for_each_row),
     }
 
 
@@ -1269,6 +1615,8 @@ class ParseResult:
     #: is both), "synonym" (a CREATE SYNONYM of the upload, not followed; detail empty, written = its target),
     #: or "other_spelling" (emp where the upload declares "Emp"; detail = the declared spelling).
     reference_notes: dict[str, dict[str, tuple[str, str, str]]] = field(default_factory=dict)
+    #: joined_words of every file: the words that are two words in the upload.
+    joined_words: frozenset[str] = frozenset()
 
 
 def _line_at(text: str, index: int, first_line: int) -> int:
@@ -1346,7 +1694,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                     "name": name,
                     "declared": oracle_canonical(match.group("name")),
                     "kind": kind,
-                    "source": statement.strip(),
+                    "source": _plain_head(statement, match).strip(),
                     "filename": filename,
                     "line": line,
                 }
@@ -1403,7 +1751,13 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         object_type = TYPE_MAP[kind]
         source = "\n\n".join(item["source_parts"])
 
-        reads, writes = extract_table_references(source)
+        try:
+            reads, writes = extract_table_references(source)
+        except UnsupportedTableName as exc:      # the members of a package are inside its source
+            place = _member_location(item, exc.offset)
+            object_id = make_object_id(object_type.value, name, schema=item["schema_id"])
+            raise UnsupportedTableName(
+                exc.offset, f"{place.file} line {place.line}: a FROM list in {object_id}") from None
 
         # For CREATE TABLE foreign keys, capture referenced tables too, schema kept
         # (REFERENCES hr.departments is hr.departments, not hr; v11).
@@ -1505,6 +1859,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         declared_names=declared_names,
         declared_schemas=declared_schemas,
         reference_notes=reference_notes,
+        joined_words=frozenset().union(*map(joined_words, sources.values())),
     )
 
 

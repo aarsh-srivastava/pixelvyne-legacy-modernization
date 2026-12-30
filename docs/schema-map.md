@@ -152,6 +152,30 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   its `target_schemas` and its foreign-key `references` (the dependency graph across schemas).
 * **The run** treats a table or sequence of an unmapped schema as *needs a person* and blocks what uses
   it (G5), but no longer stops the whole run: the mapped schemas are converted and tested.
+  The same goes for a table that cannot be migrated because of **where its foreign keys lead** (directly or
+  through other tables): to a table of an unmapped schema, to one the upload does not define (also when it is
+  named like one of Oracle's own, such as `user_errors`), to a view, or to one with a column type PixelVyne has
+  no rule for. Each ends `needs_human` with every bad reference named, whatever
+  the target holds, and is not watched by the test harness. Every other table must still be in the target
+  exactly as its DDL says: a supported table that is missing or different stops the run, as before.
+* **Readiness** stops a table whose foreign key references a table of an unmapped schema, and everything that
+  uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table.
+  A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
+  (`UNSUPPORTED_TABLE`). A table is not stopped only because its trigger is: the trigger and the code that
+  fires it are. That includes a compound trigger (always `COMPOUND_TRIGGER`, for review) and an `INSTEAD OF`
+  trigger on a nested table of a view.
+* **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
+  routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
+  changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
+  CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma,
+  in brackets, with no space before a quoted name); and everything that uses those. A `FROM` clause is not
+  parsed form by form: a name in it that could be the table counts, and when it cannot be told which column a
+  statement changes, the routine is blocked. A column, alias or longer name that only looks like the table
+  (`status` in a select list, `ON` or `USING`; `dual` beside a table `d`) does not count, except in code where
+  removing a comment joined two words (`d/*c*/ual`), which is read the wider way. Only this blocking uses these
+  links: the conversion order and the impact analysis keep the parser's.
+* These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
+  yet, so it is neither checked nor reported. A run checks foreign keys in a prepared target; it creates none.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
@@ -236,11 +260,11 @@ detail:
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
-  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including one comment with
-  no space around it, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE` or `BEGIN/*c*/OPEN`; two comments inside
-  one word, such as `OPEN/*c*/rc/*c*/FOR/*c*/v_sql`, are not recognised. `FOR` is looked for up to about 600
-  characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor whose name
-  ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
+  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including comments with no
+  space around them, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE`, `BEGIN/*c*/OPEN` or
+  `OPEN/*c*/rc/*c*/FOR/*c*/v_sql` (the parser reads each comment as a separator). `FOR` is looked for up to
+  about 600 characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor
+  whose name ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
   qualified by another owner is **not** recognised (`XDB.DBMS_XMLSCHEMA`, `FLOWS_030000.WWV_FLOW_...`; an owner
@@ -255,8 +279,7 @@ detail:
   `SIMPLE_SQL_NAME`, `QUALIFIED_SQL_NAME`). Any other package or member, such as
   `DBMS_UTILITY.EXEC_DDL_STATEMENT` or `ANALYZE_SCHEMA`, counts until it is examined. A static
   `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks, also for a cursor named like
-  `rc_for`) does not count; only a comment glued between such a name and `SELECT` (`OPEN rc_for FOR/*c*/SELECT`)
-  makes it count, a cautious refusal.
+  `rc_for`, and also with a comment and no space around it: `OPEN rc_for FOR/*c*/SELECT`) does not count.
 * a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or
   bare (`'Emp'`) for human fixes, because code inside or outside the upload could run it
   (`util_pkg.exec_sql('DELETE FROM "Emp"')`). The one exception is a string passed straight to a message
