@@ -15,6 +15,7 @@ from dataclasses import asdict
 from datetime import datetime
 from typing import Literal
 
+from app.contracts.pipeline import SUCCESS, TRIGGER_NOTE
 from app.contracts import (
     GeminiCall,
     IRObject,
@@ -95,6 +96,18 @@ def gemini_calls(records: Iterable) -> list[GeminiCall]:
     return [GeminiCall(**asdict(r)) for r in records]
 
 
+def _naming_triggers(outcomes: list[ObjectOutcome], objects: list[IRObject]) -> list[ObjectOutcome]:
+    """A table or view passes without its trigger, which it does not rely on; its own reason then says that the
+    trigger did not pass, so that its line alone does not read as if everything on it worked."""
+    statuses = {o.object_id: o.status for o in outcomes}
+    missing: dict[str, list[str]] = {}
+    for obj in sorted(objects, key=lambda o: o.object_id):
+        if obj.trigger is not None and statuses[obj.object_id] not in SUCCESS:
+            missing.setdefault(obj.trigger.table, []).append(f"{obj.object_id} ({statuses[obj.object_id].value})")
+    return [o if o.object_id not in missing or o.status not in SUCCESS else o.model_copy(update={"reason": (
+        f"{o.reason}{TRIGGER_NOTE}{', '.join(missing[o.object_id])} did not pass")}) for o in outcomes]
+
+
 def build_migration_run(
     *,
     run_id: str,
@@ -161,6 +174,8 @@ def build_migration_run(
                                           blocked_by=blocked_by.get(obj.object_id, [])))
         else:
             raise ValueError(f"{obj.object_id} has no repair run, schema outcome or reason: a silent skip")
+    if status is RunStatus.COMPLETED:
+        outcomes = _naming_triggers(outcomes, objects)
     outcomes = [redacted_outcome(o) for o in outcomes]
     problems = [redact(p) for p in problems or []]
     return MigrationRun(

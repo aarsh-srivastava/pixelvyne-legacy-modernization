@@ -18,7 +18,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 
-from app.reporting.migration_report import _CSS, render_report, untested_reason
+from app.contracts.pipeline import TRIGGER_NOTE
+from app.contracts.statuses import SIGN_OFF
+from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report, untested_reason
 
 _SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
 _STATUS_PILL = {"passed": "ok", "passed_needs_review": "warn", "needs_human": "warn", "not_converted": "", "error": "bad"}
@@ -112,6 +114,15 @@ def _untested(o) -> bool:
     return o.deployed and not o.validated and o.status.value in ("passed", "passed_needs_review")
 
 
+def _why(o) -> str:
+    if not _untested(o):
+        return o.reason or ""
+    if (o.reason or "").startswith(SIGN_OFF):      # kept whole, so the trigger is in it
+        return untested_reason(o.reason)
+    trigger = (o.reason or "").partition(TRIGGER_NOTE)[2]
+    return NOT_TESTED_REASON + (f" Without what its trigger does: {trigger}." if trigger else "")
+
+
 def _status_word(o) -> str:
     if _untested(o):
         return "deployed, not tested"
@@ -125,7 +136,7 @@ def outcomes_html(run) -> str:
         f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
         f"<td><span class='pill {'warn' if _untested(o) else _STATUS_PILL.get(o.status.value, '')}'>"
         f"{escape(_status_word(o))}</span></td>"
-        f"<td>{escape(untested_reason(o.reason) if _untested(o) else (o.reason or ''))}</td></tr>" for o in run.objects)
+        f"<td>{escape(_why(o))}</td></tr>" for o in run.objects)
     waiting = run.metrics.objects.passed_needs_review
     note = (f"<p>{waiting} of {len(run.objects)} objects passed what could be checked but still need a person's sign-off: for "
             "these, equivalence with Oracle is not established.</p>" if waiting else "")
