@@ -71,3 +71,12 @@ Both texts then become the same bytes:
 Both numbers must be equal. All of Oracle's tables are read in one READ ONLY transaction, so they show the same
 moment. Oracle and PostgreSQL do not share a transaction: only PostgreSQL's side is rolled back when
 something differs, and nothing was written in Oracle.
+
+## The role that owns the tables
+
+`pv_schema_owner` (`scripts/setup_target_roles.py --schema-owner`) creates and owns the tables and sequences.
+It is no superuser, cannot create databases, roles, schemas or temporary tables, and belongs to no role; no
+role belongs to it. It may create only in the mapped schemas. It gives `pv_deployer` SELECT, REFERENCES and
+TRIGGER on each table, and `pv_runner` SELECT, INSERT, UPDATE and DELETE, plus USAGE and SELECT on each
+sequence: the rights they have on a prepared target. Its URL, `TARGET_SCHEMA_OWNER_URL`, is a secret and is
+masked like the other two.

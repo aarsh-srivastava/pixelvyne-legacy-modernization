@@ -10,6 +10,11 @@ superuser. Two roles split ownership from execution:
   write rows in the sandbox tables and call the deployed routines, but cannot
   create, alter, drop or truncate anything.
 
+A third role is made only for a target whose tables PixelVyne creates itself (``ensure_schema_owner``):
+
+* ``pv_schema_owner`` creates and owns the tables and sequences of the mapped schemas. It can create
+  nothing anywhere else. No other role is a member of it and converted code never runs as it.
+
 Neither role is a superuser, can create databases or roles, or belongs to any
 other role (so no ``pg_read_server_files`` and similar). Both get a
 ``statement_timeout``. The sandbox tables stay owned by the admin that loaded
@@ -34,6 +39,7 @@ from app.migration.compat import ensure_compat
 
 DEPLOYER_ROLE = "pv_deployer"
 RUNNER_ROLE = "pv_runner"
+SCHEMA_OWNER_ROLE = "pv_schema_owner"
 
 _RESTRICTED = "LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOREPLICATION NOBYPASSRLS NOINHERIT"
 _TIMEOUT_RE = re.compile(r"^\d+(ms|s|min)?$")
@@ -121,6 +127,57 @@ def ensure_roles(
 
         # Platform compatibility functions (step 7d): owned by this admin, called by both roles.
         ensure_compat(cur, deployer_role=deployer_role, runner_role=runner_role)
+
+
+def ensure_schema_owner(
+    admin_conn: psycopg.Connection,
+    *,
+    password: str,
+    schemas: tuple[str, ...] = ("public",),
+    statement_timeout: str = "15min",
+) -> None:
+    """Create or re-restrict ``pv_schema_owner``: it may create in ``schemas`` and nowhere else.
+
+    Runs in one transaction on ``admin_conn`` (a superuser connected to the target database), after
+    ``ensure_roles``. The other two roles are not changed: they get their usual rights on each table from
+    the owner when it is created. The longer ``statement_timeout`` is for copying rows.
+    """
+    if not _TIMEOUT_RE.match(statement_timeout):
+        raise ValueError(f"statement_timeout must look like '30s', got {statement_timeout!r}")
+    if not schemas:
+        raise ValueError("pv_schema_owner needs at least one schema")
+    owner = sql.Identifier(SCHEMA_OWNER_ROLE)
+    with admin_conn.transaction(), admin_conn.cursor() as cur:
+        cur.execute("SELECT rolsuper FROM pg_roles WHERE rolname = current_user")
+        if not cur.fetchone()[0]:
+            raise PermissionError("ensure_schema_owner must run as a superuser")
+        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (SCHEMA_OWNER_ROLE,))
+        verb = "ALTER" if cur.fetchone() else "CREATE"
+        cur.execute(sql.SQL(f"{verb} ROLE {{}} {_RESTRICTED} PASSWORD {{}}").format(owner, sql.Literal(password)))
+        cur.execute(sql.SQL("ALTER ROLE {} SET statement_timeout = {}").format(owner, sql.Literal(statement_timeout)))
+        # Every name the owner's session uses is written with its schema, so nothing else is looked up.
+        cur.execute(sql.SQL("ALTER ROLE {} SET search_path = pg_catalog").format(owner))
+        # Neither side of a membership: it belongs to no role, and nobody can act as it.
+        cur.execute("SELECT g.rolname, u.rolname FROM pg_auth_members m JOIN pg_roles g ON g.oid = m.roleid "
+                    "JOIN pg_roles u ON u.oid = m.member WHERE %s IN (g.rolname, u.rolname)", (SCHEMA_OWNER_ROLE,))
+        for group, member in cur.fetchall():
+            cur.execute(sql.SQL("REVOKE {} FROM {}").format(sql.Identifier(group), sql.Identifier(member)))
+
+        cur.execute("SELECT current_database()")
+        database = sql.Identifier(cur.fetchone()[0])
+        cur.execute(sql.SQL("REVOKE CREATE, TEMPORARY ON DATABASE {} FROM PUBLIC").format(database))
+        cur.execute(sql.SQL("REVOKE ALL ON DATABASE {} FROM {}").format(database, owner))
+        cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(database, owner))
+        cur.execute("SELECT nspname FROM pg_namespace WHERE nspname <> 'information_schema' AND nspname NOT LIKE 'pg\\_%'")
+        existing = {name for (name,) in cur.fetchall()}
+        missing = sorted(set(schemas) - existing)
+        if missing:
+            raise ValueError(f"no such schema in the target: {', '.join(missing)}")
+        for name in sorted(existing):
+            cur.execute(sql.SQL("REVOKE ALL ON SCHEMA {} FROM {}").format(sql.Identifier(name), owner))
+            if name in schemas:
+                cur.execute(sql.SQL("REVOKE CREATE ON SCHEMA {} FROM PUBLIC").format(sql.Identifier(name)))
+                cur.execute(sql.SQL("GRANT USAGE, CREATE ON SCHEMA {} TO {}").format(sql.Identifier(name), owner))
 
 
 def role_report(conn: psycopg.Connection, role: str) -> dict:
