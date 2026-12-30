@@ -2,9 +2,9 @@
 
 import uuid
 from datetime import datetime
-from typing import Any, Literal
+from typing import Annotated, Any, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StringConstraints, field_validator
 
 
 class ProjectCreate(BaseModel):
@@ -23,6 +23,45 @@ class ProjectOut(BaseModel):
     status: str
     created_at: datetime
     file_count: int = 0
+    #: established | unverified | missing (schema/map_state.py); runs and fix checks need established.
+    schema_map_state: Literal["established", "unverified", "missing"] = "missing"
+    #: Why runs and fix checks are blocked, or None.
+    schema_map_blocked_reason: str | None = None
+
+    @field_validator("schema_map_state", mode="before")
+    @classmethod
+    def _null_is_missing(cls, value: Any) -> Any:
+        return "missing" if value is None else value          # as the table stores it
+
+
+class SchemaMapOut(BaseModel):
+    """A project's schema map (Oracle schema -> PostgreSQL schema), its version and its state."""
+
+    schema_map: dict[str, str] | None = Field(description="None: no established mapping; runs are blocked.")
+    version: int
+    state: Literal["established", "unverified", "missing"]
+    blocked_reason: str | None = Field(None, description="Why runs and fix checks are blocked, or None.")
+    upload_schema: str = Field(description="The Oracle schema of every unqualified uploaded name; it must map to public.")
+
+
+#: Text for the audit trail: not blank, and no NUL character, which PostgreSQL cannot store.
+Reason = Annotated[str, StringConstraints(strip_whitespace=True, min_length=1, max_length=500, pattern=r"^[^\x00]*$")]
+
+
+class SchemaMapUpdate(BaseModel):
+    """A new map, based on ``version`` (the one read with GET): refused with 409 if it changed since.
+    Setting a valid map establishes it."""
+
+    schema_map: dict[str, Any]
+    version: int = Field(ge=1)
+    reason: Reason | None = Field(None, description="Why, kept in the audit trail.")
+
+
+class SchemaMapConfirm(BaseModel):
+    """An engineer confirms the stored map as it is, based on ``version``: 409 if it changed since."""
+
+    version: int = Field(ge=1)
+    reason: Reason = Field(description="Why the map is right; kept in the audit trail.")
 
 
 class SourceFileOut(BaseModel):
@@ -95,6 +134,9 @@ class RunOut(RunSummary):
     progress: int = 0
     inputs: list[RunInput]
     result: dict[str, Any] | None
+    #: The schema map the run uses (its snapshot); None for runs created before schema maps existed,
+    #: which used the upload schema to public.
+    schema_map: dict[str, str] | None = None
 
 
 class FixSubmit(BaseModel):

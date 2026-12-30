@@ -48,6 +48,7 @@ Context the caller (the converter) supplies, all optional:
 from __future__ import annotations
 
 import re
+from types import MappingProxyType
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
@@ -76,6 +77,7 @@ class _Context:
     known_functions: frozenset[str]
     function_renames: Mapping[str, str]
     constants: Mapping[str, str]
+    bare_functions: frozenset[str] = frozenset()
 
 
 # Functions that exist in PostgreSQL with the same meaning, when SQLGlot leaves them
@@ -146,6 +148,148 @@ def _remove_dual(tree: exp.Expression) -> None:
 
 
 # --- checks on the Oracle tree -------------------------------------------------------
+
+# --- schema qualifiers and quoted names (schema-aware migration, part B) -------------
+
+#: An Oracle name that is the same quoted or not ("EMP" = EMP): upper case, Oracle name characters.
+_ORACLE_CANONICAL = re.compile(r"[A-Z_][A-Z0-9_$#]*")
+#: A name PostgreSQL takes unquoted (before the reserved-word check).
+_PG_PLAIN = re.compile(r"[a-z_][a-z0-9_]*")
+
+
+def _fold_quoted(ident: exp.Identifier) -> None:
+    """Oracle's rule for one quoted name, written for PostgreSQL. "EMP" is EMP in Oracle, which this
+    translation writes as emp: it loses its quotes unless PostgreSQL needs them (a reserved word, a $
+    or #). Any other quoted name ("EmpSeq", "a b", "x""y") keeps its exact text, quoted."""
+    if not ident.quoted or not _ORACLE_CANONICAL.fullmatch(ident.this):
+        return
+    low = ident.this.lower()
+    ident.set("this", low)
+    ident.set("quoted", not _PG_PLAIN.fullmatch(low) or low in POSTGRES_RESERVED)
+
+
+def _schema_of(ident: exp.Expression) -> str | None:
+    """The canonical Oracle schema an identifier names (as object ids write it), or None.
+
+    A quoted, case-sensitive name ("Legacy") comes back quoted, as written: it is never a map key, so it
+    is never mapped to the target of its upper-case look-alike LEGACY (F1, 17 Dec)."""
+    from app.contracts.object_ids import normalize_identifier
+
+    if not isinstance(ident, exp.Identifier):
+        return None
+    if ident.quoted and ident.this != ident.this.upper():
+        return '"' + ident.this.replace('"', '""') + '"'
+    try:
+        return normalize_identifier(ident.this if ident.quoted is False else f'"{ident.this}"')
+    except ValueError:
+        return None
+
+
+def _outside_map(what: str, written: str, schema: str) -> str:
+    if schema.startswith('"'):
+        return (f"{what} {written} is in Oracle schema {schema}: a quoted, case-sensitive name, which Oracle keeps "
+                f"apart from {schema[1:-1].replace(chr(34) * 2, chr(34)).upper()}. PixelVyne cannot tell the two "
+                "apart, so it maps neither to the other: review the object.")
+    return (f"{what} {written} is in Oracle schema {schema}, which is not in the project's schema map: "
+            "add the schema to the map, or review the object.")
+
+
+def _map_schemas(tree: exp.Expression, schema_map: Mapping[str, str],
+                 packages: frozenset[str] = frozenset()) -> list[str]:
+    """Resolve every schema qualifier through the map and fold quoted names (Oracle's rules).
+
+    * table ``schema.t`` and column ``schema.t.c``: the schema becomes its mapped PostgreSQL schema;
+    * ``schema.seq.NEXTVAL`` / ``CURRVAL``: the same, in the sequence name (R8 writes the literal);
+    * a call ``schema.f(...)`` or ``schema.pkg.f(...)``: the upload schema (which maps to public, where
+      every uploaded routine is deployed) is dropped; a call into another schema is reported, because
+      routines outside the upload schema are not deployed;
+    * an unmapped schema is reported (so the result is not successful and never deployed), never sent
+      to public;
+    * ``schema.pkg.name`` where ``pkg`` is an uploaded package (``packages``): a package variable or
+      constant, so the upload schema is dropped like a call's, and another schema is reported;
+    * a three-part table name (database link or catalog) is reported.
+    """
+    from app.schema.schema_map import UPLOAD_TARGET, upload_schema
+
+    problems: list[str] = []
+    for ident in list(tree.find_all(exp.Identifier)):
+        _fold_quoted(ident)
+
+    def mapped(what: str, node: exp.Expression, key: str) -> None:
+        part = node.args.get(key)
+        schema = _schema_of(part)
+        if schema is None:
+            return
+        target = schema_map.get(schema)
+        if target is None:
+            problems.append(_outside_map(what, node.sql(dialect="oracle"), schema))
+        else:
+            node.set(key, exp.to_identifier(target))
+
+    for table in list(tree.find_all(exp.Table)):
+        if table.args.get("catalog") is not None:
+            problems.append(f"Table {table.sql(dialect='oracle')} has three parts (a database link or catalog); "
+                            "it is not supported.")
+        elif table.args.get("db") is not None:
+            mapped("Table", table, "db")
+    for column in list(tree.find_all(exp.Column)):
+        if column.args.get("db") is None:
+            continue
+        sequence = column.name.upper() in ("NEXTVAL", "CURRVAL")
+        schema = _schema_of(column.args["db"])
+        if not sequence and column.table.lower() in packages and schema in schema_map:
+            if schema == upload_schema() and schema_map[schema] == UPLOAD_TARGET:
+                column.set("db", None)          # legacy.pkg.c  ->  pkg.c (members live in schema pkg, D1)
+            else:
+                problems.append(f"{column.sql(dialect='oracle')} is a package member in Oracle schema {schema} "
+                                f"(mapped to {schema_map[schema]}): routines outside the upload schema are not "
+                                "deployed yet.")
+            continue
+        mapped("Sequence" if sequence else "Column", column, "db")
+    for call in list(tree.find_all(exp.Anonymous)):
+        dot = call.parent
+        if not isinstance(dot, exp.Dot) or dot.expression is not call:
+            continue
+        head = dot.this
+        while isinstance(head, exp.Dot):
+            head = head.this
+        schema = _schema_of(head)
+        if schema is not None and schema.startswith('"'):
+            problems.append(_outside_map("Call", dot.sql(dialect="oracle"), schema))
+            continue
+        if schema is None or schema not in schema_map:
+            continue                    # a package call, or an unknown prefix (reported as an unknown routine)
+        if dot.this is head and schema in packages:
+            problems.append(f"Call {dot.sql(dialect='oracle')}: {schema} is both a schema in the map and an uploaded "
+                            "package, and which one Oracle takes is not verified, so it is not guessed.")
+            continue
+        if schema == upload_schema() and schema_map[schema] == UPLOAD_TARGET:
+            if dot.this is head:        # schema.f(...)  ->  f(...)
+                dot.replace(call)
+            else:                       # schema.pkg.f(...)  ->  pkg.f(...)
+                head.parent.replace(head.parent.expression)
+        else:
+            problems.append(f"Call {dot.sql(dialect='oracle')} is in Oracle schema {schema} (mapped to "
+                            f"{schema_map[schema]}): routines outside the upload schema are not deployed yet.")
+    return problems
+
+
+def _bare_calls(tree: exp.Expression, ctx: _Context) -> None:
+    """``f`` / ``pkg.f`` -> ``f()`` / ``pkg.f()`` for the uploaded functions without parameters that
+    Oracle calls without brackets (see translate_sql's ``bare_functions``)."""
+    if not ctx.bare_functions:
+        return
+    aliases = {a.alias.lower() for a in tree.find_all(exp.Alias) if a.alias}
+    aliases |= {t.alias.lower() for t in tree.find_all(exp.Table) if t.alias}
+    for column in list(tree.find_all(exp.Column)):
+        if column.args.get("db") is not None or isinstance(column.this, exp.Star):
+            continue
+        name, table = column.name.lower(), column.table.lower()
+        if not table and name in ctx.bare_functions and name not in aliases:
+            column.replace(exp.Anonymous(this=column.name))
+        elif table and f"{table}.{name}" in ctx.bare_functions and table not in aliases:
+            column.replace(exp.Dot(this=exp.to_identifier(column.table), expression=exp.Anonymous(this=column.name)))
+
 
 def _function_name(node: exp.Anonymous) -> str:
     parent = node.parent
@@ -291,7 +435,17 @@ def _rewrite(node: exp.Expression, ctx: _Context, problems: list[str]) -> exp.Ex
         return _pg(_SYSDATE_SQL)
 
     if isinstance(node, exp.Column) and node.name.upper() in ("NEXTVAL", "CURRVAL") and node.table:
-        sequence = node.table.lower()
+        # Oracle allows [schema.]sequence.NEXTVAL/CURRVAL. Preserve the schema
+        # qualifier and quoted identifier case in PostgreSQL's sequence name.
+        def _sequence_identifier(identifier: exp.Identifier) -> str:
+            value = identifier.this if identifier.args.get("quoted") else identifier.this.lower()
+            return f'"{value.replace(chr(34), chr(34) * 2)}"' if identifier.args.get("quoted") else value
+
+        sequence_parts = []
+        if node.args.get("db") is not None:
+            sequence_parts.append(_sequence_identifier(node.args["db"]))
+        sequence_parts.append(_sequence_identifier(node.args["table"]))
+        sequence = ".".join(sequence_parts)
         return exp.Anonymous(this=node.name.upper(), expressions=[exp.Literal.string(sequence)])
 
     if isinstance(node, exp.Column):
@@ -600,6 +754,7 @@ def _r14(tree: exp.Expression, ctx: _Context) -> tuple[str | None, list[str]]:
         f"SELECT 1 FROM {shape.table} WHERE {shape.start.sql(dialect='oracle')}",
         date_names=ctx.date_names, number_names=ctx.number_names, known_functions=ctx.known_functions,
         function_renames=ctx.function_renames, constants=ctx.constants,
+        schema_map=ALREADY_MAPPED,     # shape.table comes from the tree the map was applied to
     )
     if not start.successful:
         return None, [f"R14: START WITH condition: {problem}" for problem in start.unsupported_features]
@@ -671,6 +826,10 @@ def _leftovers(target_sql: str) -> list[str]:
     return [f"PostgreSQL output still contains Oracle-only {name}." for name in names]
 
 
+#: translate_sql(schema_map=ALREADY_MAPPED): the SQL is a piece of a query whose schemas were mapped.
+ALREADY_MAPPED: Mapping[str, str] = MappingProxyType({})
+
+
 def translate_sql(
     source_sql: str,
     *,
@@ -679,8 +838,20 @@ def translate_sql(
     known_functions: Iterable[str] = (),
     function_renames: Mapping[str, str] | None = None,
     constants: Mapping[str, str] | None = None,
+    schema_map: Mapping[str, str] | None = None,
+    bare_functions: Iterable[str] = (),
 ) -> TranslationResult:
     """Translate one Oracle SQL statement into PostgreSQL SQL.
+
+    Schema qualifiers are resolved through ``schema_map`` (default: the run's map in force,
+    app.schema.active): a mapped Oracle schema becomes its PostgreSQL schema, an unmapped one is
+    reported (the object goes to REVIEW), never silently left as the Oracle name or sent to public.
+
+    ``bare_functions``: uploaded functions without parameters (``f``, ``pkg.f``) that Oracle lets code
+    call without brackets (``RETURN fin_total + hr_total``); written as calls, ``f()``, because
+    PostgreSQL reads a bare name as a column or a variable. The caller leaves out names a column, a
+    variable or a parameter shadows (Oracle resolves those first); a name used as an alias in the
+    statement is left alone too.
 
     Unsupported constructs are reported rather than silently treated as
     successfully translated.
@@ -694,6 +865,7 @@ def translate_sql(
         known_functions=frozenset(n.lower() for n in known_functions),
         function_renames={k.lower(): v for k, v in (function_renames or {}).items()},
         constants={k.lower(): v for k, v in (constants or {}).items()},
+        bare_functions=frozenset(n.lower() for n in bare_functions),
     )
     warnings: list[str] = []
     unsupported: list[str] = []
@@ -722,16 +894,26 @@ def translate_sql(
         )
 
     tree = statements[0]
+    if schema_map is None:
+        from app.schema.active import active_schema_map
+
+        schema_map = active_schema_map()
+    if schema_map is not ALREADY_MAPPED:
+        packages = frozenset(name.split(".", 1)[0] for name in
+                             (*ctx.constants, *ctx.known_functions, *ctx.function_renames) if "." in name)
+        unsupported.extend(_map_schemas(tree, schema_map, packages))
+
+    _bare_calls(tree, ctx)
 
     # R14 replaces the whole query; outside its shape CONNECT BY is reported by _check as before.
     r14_sql, r14_problems = _r14(tree, ctx)
     if r14_sql is not None or r14_problems:
         if r14_problems:
-            return TranslationResult(source_sql=source_sql, target_sql="", unsupported_features=r14_problems,
+            return TranslationResult(source_sql=source_sql, target_sql="", unsupported_features=unsupported + r14_problems,
                                      warnings=["Generated SQL is provisional and must not be deployed until "
                                                "unsupported features are resolved."])
         return TranslationResult(source_sql=source_sql, target_sql=r14_sql,
-                                 unsupported_features=_leftovers(r14_sql))
+                                 unsupported_features=unsupported + _leftovers(r14_sql))
 
     unsupported.extend(_check(tree, ctx))
 

@@ -92,10 +92,11 @@ from app.contracts.object_ids import parse_object_id
 from app.migration.features import (
     FeatureReport,
     Handling,
-    analyze_package,
+    package_symbols,
     column_types,
     detect_features,
     known_names,
+    quoted_case_names,
     semantic_risks,
 )
 from app.migration.llm_fallback import (
@@ -155,11 +156,8 @@ class OracleToPostgresConverter:
         objects = list(self.objects)
         self.objects = {o.object_id: o for o in objects}
         self._contexts = build_contexts(objects)
-        self._packages = {
-            o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
-            for o in objects
-            if o.type == ObjectType.PACKAGE
-        }
+        self._packages = package_symbols(objects)
+        self._quoted = quoted_case_names(objects)
         self._names = known_names(objects)
         self._columns = column_types(objects)
 
@@ -204,7 +202,9 @@ class OracleToPostgresConverter:
             ))
 
         report = detect_features(obj.source_code, package=obj.package, packages=self._packages,
-                                 names=self._names, columns=self._columns)
+                                 names=self._names, columns=self._columns,
+                                 references=[obj.object_id, *obj.depends_on],
+                                 unsupported=self._quoted)
         if report.handling is Handling.REVIEW:
             return self._result(obj, version, error=report.review_reason(), needs_review=True,
                                 failure="review_required")
@@ -298,6 +298,7 @@ class OracleToPostgresConverter:
             f"Gemini explanation: {answer.explanation.strip()}" if answer.explanation.strip() else "",
             *(f"Gemini warning: {w}" for w in answer.warnings),
             *risks,
+            *self._invoker_note(obj),
         ]
         if deployed.ok:
             return self._gemini_result(obj, version, model=model, code=answer.postgresql, compiled_ok=True,
@@ -379,8 +380,18 @@ class OracleToPostgresConverter:
                 self.objects[ref] for ref in obj.depends_on
                 if ref in self.objects and self.objects[ref].type in SIGNATURE_KINDS
             ),
-            column_types={k: v for k, v in context.column_types.items() if k.split(".", 1)[0] in tables},
+            column_types={k: v for k, v in context.column_types.items()
+                          if k.count(".") == 1 and k.split(".", 1)[0] in tables},   # the upload schema's
         )
+
+    def _invoker_note(self, obj: IRObject) -> list[str]:
+        """The reason an invoker-rights routine needs sign-off, said on the Gemini route too (21 Dec):
+        its result always needs review, but the reviewer should know this is one of the reasons."""
+        from app.migration.features import invoker_rights
+        from app.migration.plsql_translator import INVOKER_RIGHTS_REVIEW
+
+        context = self._contexts.get(obj.object_id) or ConversionContext()
+        return [f"Needs review: {INVOKER_RIGHTS_REVIEW}"] if context.invoker_rights or invoker_rights(obj) else []
 
     @staticmethod
     def _gemini_result(
@@ -504,6 +515,7 @@ def _translate_view(obj: IRObject, context: ConversionContext) -> _Translation:
         known_functions=context.known_functions,
         function_renames=context.function_renames,
         constants=context.constants,
+        bare_functions=context.bare_functions,   # SELECT cnt AS total: a call (columns and aliases still win)
     )
     if not result.successful:
         return _Translation("", None, unsupported=tuple(result.unsupported_features))

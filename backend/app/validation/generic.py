@@ -40,6 +40,7 @@ from typing import Any
 from app.contracts.models import GenerationInfo, IRObject, ObjectType, ParamMode, TestCase
 from app.migration.features import mask_oracle
 from app.validation.generators import _canon, canonical_form
+from app.validation.table_names import key_of_object, key_of_reference
 
 GENERATOR_VERSION = "m2.2-draft"
 DEFAULT_SEED = 2_000_011
@@ -149,7 +150,7 @@ def date_values_from_data(dates: Iterable[dt.datetime], offsets: Iterable[int]) 
 
 #: A parameter's declared type when it is anchored: [schema.]table.column%TYPE (the parser keeps
 #: it whole, decision 3; before, it kept only the table and the anchor was read from the source).
-_ANCHOR = re.compile(r"^(?:\w+\.)?(\w+)\.(\w+)%TYPE$", re.I)
+_ANCHOR = re.compile(r"^((?:\w+\.)?\w+)\.(\w+)%TYPE$", re.I)
 
 
 def _anchored_type(obj: IRObject, name: str, columns: Mapping[str, Any]) -> str | None:
@@ -158,7 +159,7 @@ def _anchored_type(obj: IRObject, name: str, columns: Mapping[str, Any]) -> str 
     match = _ANCHOR.match(param.oracle_type.strip()) if param is not None else None
     if match is None:
         return None
-    types = columns.get(match.group(1).lower())
+    types = columns.get(key_of_reference(match.group(1)))      # hr.employees.salary%TYPE: HR's table
     return types.get(match.group(2).lower()) if isinstance(types, Mapping) else None
 
 
@@ -221,7 +222,7 @@ def key_columns(obj: IRObject, columns: Mapping[str, Iterable[str]]) -> dict[str
     in the object's own reads-then-writes order (sorted, so the choice is stable).
     """
     masked = mask_oracle(obj.source_code)
-    tables = [t.split(".")[-1].lower() for t in sorted({*obj.reads_tables, *obj.writes_tables})]
+    tables = sorted({key_of_reference(t) for t in {*obj.reads_tables, *obj.writes_tables}})
     found: dict[str, tuple[str, str]] = {}
     for param in obj.params:
         if param.mode is ParamMode.OUT:
@@ -462,7 +463,7 @@ def view_cases(
     raw = obj.source_code
     separators = {(c.lower(), sep) for c, sep in _CONNECT_BY_PATH.findall(raw)}
     variants: list[tuple[str, str | None, dict]] = [("valid", None, {})]
-    for table in sorted({t.split(".")[-1].lower() for t in obj.reads_tables}):
+    for table in sorted({key_of_reference(t) for t in obj.reads_tables}):
         template, cols = data.rows.get(table), details.get(table, {})
         primary, unique = table_keys.get(table, ((), set()))
         existing = [v for v in data.of(table, primary[0]) if isinstance(v, int)] if len(primary) == 1 else []
@@ -520,7 +521,7 @@ def date_columns(obj: IRObject, columns: Mapping[str, Any]) -> list[tuple[str, s
     if not _ADD_MONTHS.search(mask_oracle(obj.source_code)):
         return []
     found = []
-    for table in sorted({t.split(".")[-1].lower() for t in obj.reads_tables}):
+    for table in sorted({key_of_reference(t) for t in obj.reads_tables}):
         types = columns.get(table) or {}
         if isinstance(types, Mapping):
             found += [(table, c) for c, kind in sorted(types.items()) if _DATE.match(str(kind).upper())]
@@ -544,7 +545,7 @@ def sample_columns(objects: Iterable[IRObject]) -> list[tuple[str, str]]:
 
 
 def _view_tables(obj: IRObject) -> list[str]:
-    return sorted({t.split(".")[-1].lower() for t in obj.reads_tables})
+    return sorted({key_of_reference(t) for t in obj.reads_tables})
 
 
 def template_tables(objects: Iterable[IRObject]) -> list[str]:
@@ -570,6 +571,7 @@ def sample_data(cursor, pairs: Iterable[tuple[str, str]], rows: int = DATA_SAMPL
     key is read for each. Names come from the parsed DDL and are checked as identifiers before use.
     """
     from app.validation.table_diff import check_identifier
+    from app.validation.table_names import oracle_table
 
     if int(rows) < 1:
         raise ValueError(f"a data sample needs at least 1 value per column, not {rows}")
@@ -577,19 +579,19 @@ def sample_data(cursor, pairs: Iterable[tuple[str, str]], rows: int = DATA_SAMPL
     high, low = (int(rows) + 1) // 2, int(rows) // 2
     values = {}
     for table, column in pairs:
-        t, c = check_identifier(table), check_identifier(column)
+        t, c = oracle_table(table), check_identifier(column)    # HR.EMPLOYEES for key hr.employees
         found: set[Any] = set()
         for direction, count in (("ASC", low), ("DESC", high)):
             if count:
                 cursor.execute(f"SELECT DISTINCT {c} FROM {t} WHERE {c} IS NOT NULL ORDER BY {c} {direction} "
                                f"FETCH FIRST {count} ROWS ONLY")
                 found |= {plain(r[0]) for r in cursor.fetchall()}
-        values[f"{t.lower()}.{c.lower()}"] = tuple(sorted(found))
+        values[f"{table.lower()}.{c.lower()}"] = tuple(sorted(found))
     found = {}
     for table, (primary, cols) in sorted((templates or {}).items()):
         names = [check_identifier(c) for c in cols]
         order = ", ".join(check_identifier(c) for c in primary)
-        cursor.execute(f"SELECT {', '.join(names)} FROM {check_identifier(table)} ORDER BY {order} "
+        cursor.execute(f"SELECT {', '.join(names)} FROM {oracle_table(table)} ORDER BY {order} "
                        "FETCH FIRST 1 ROWS ONLY")
         row = cursor.fetchone()
         if row is not None:
@@ -604,8 +606,8 @@ def templates_for(objects: Iterable[IRObject]) -> dict[str, tuple[tuple[str, ...
     return {t: (keys[t][0], list(columns[t])) for t in template_tables(objects) if keys.get(t, ((),))[0]}
 
 
-_INSERT = re.compile(r"\bINSERT\s+INTO\s+(?:\w+\.)?(\w+)\s*(?:\(([^)]*)\))?\s*(VALUES\s*\(|SELECT\b)", re.I)
-_UPDATE_SET = re.compile(r"\bUPDATE\s+(?:\w+\.)?(\w+)\s+SET\s+(.*?)(?:\bWHERE\b|;)", re.I | re.S)
+_INSERT = re.compile(r"\bINSERT\s+INTO\s+((?:\w+\.)?\w+)\s*(?:\(([^)]*)\))?\s*(VALUES\s*\(|SELECT\b)", re.I)
+_UPDATE_SET = re.compile(r"\bUPDATE\s+((?:\w+\.)?\w+)\s+SET\s+(.*?)(?:\bWHERE\b|;)", re.I | re.S)
 _NEW_ASSIGN = re.compile(r":\s*NEW\s*\.\s*(\w+)\s*:=\s*([^;]+);", re.I)
 _SELECT_INTO_NEW = re.compile(r"\bSELECT\s+(.*?)\s+INTO\s+((?::\s*NEW\s*\.\s*\w+\s*,?\s*)+)\s*FROM\b", re.I | re.S)
 _IDENTITY = re.compile(r"\bGENERATED\s+(?:ALWAYS|BY\s+DEFAULT(?:\s+ON\s+NULL)?)\s+AS\s+IDENTITY\b", re.I)
@@ -682,7 +684,7 @@ def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
             continue
         code = _code(obj)
         for match in _INSERT.finditer(code):
-            table = match.group(1).lower()
+            table = key_of_reference(match.group(1))
             columns = ([c.strip().lower() for c in match.group(2).split(",")] if match.group(2)
                        else table_columns.get(table, []))
             if match.group(3).upper().startswith("VALUES"):
@@ -698,11 +700,10 @@ def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
             for assignment in _split_top(match.group(2) + ")", 0):
                 column, _, value = assignment.partition("=")
                 if value and _NOISE.search(value):
-                    mark(match.group(1), column)
+                    mark(key_of_reference(match.group(1)), column)
         if obj.type == ObjectType.TRIGGER and obj.trigger is not None:
-            from app.contracts.object_ids import parse_object_id
 
-            table = parse_object_id(obj.trigger.table).name
+            table = key_of_object(obj.trigger.table)
             for column, value in _NEW_ASSIGN.findall(code):
                 if _NOISE.search(value):
                     mark(table, column)
@@ -725,7 +726,7 @@ def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
             for definition in _split_top(code, body.end()):
                 words = definition.split()
                 if words and _IDENTITY.search(definition):
-                    mark(body.group(1), words[0])
+                    mark(key_of_object(obj.object_id), words[0])
     return {t: found[t] for t in sorted(found)}
 
 

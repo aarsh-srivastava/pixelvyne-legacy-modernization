@@ -110,12 +110,23 @@ def _missing(conn, role: str, kind: str, found: dict[str, int], privileges: tupl
     return out
 
 
-def preflight(deployer, runner, *, database: str, tables: list[str], sequences: list[str]) -> list[str]:
+def _qualified(names) -> list[tuple[str, str]]:
+    """(schema, name) pairs; a bare name is in public (callers from before schema maps)."""
+    return sorted({(TARGET_SCHEMA, n) if isinstance(n, str) else tuple(n) for n in names})
+
+
+def _shown(schema: str, name: str) -> str:
+    return name if schema == TARGET_SCHEMA else f"{schema}.{name}"
+
+
+def preflight(deployer, runner, *, database: str, tables: list, sequences: list) -> list[str]:
     """Every reason the target is not ready for the real converter; empty when it is.
 
-    Read-only catalogue queries (both connections are rolled back afterwards). Called before
-    the converter or Gemini exists, so a failure here costs no Gemini call.
+    ``tables`` and ``sequences``: names in public, or (PostgreSQL schema, name) pairs, the schema
+    each one's Oracle schema maps to. Read-only catalogue queries (both connections are rolled back
+    afterwards). Called before the converter or Gemini exists, so a failure here costs no Gemini call.
     """
+    tables, sequences = _qualified(tables), _qualified(sequences)
     problems: list[str] = []
     try:
         for conn, role, variable in ((deployer, DEPLOYER_ROLE, "TARGET_DEPLOYER_URL"),
@@ -127,19 +138,29 @@ def preflight(deployer, runner, *, database: str, tables: list[str], sequences: 
                 problems.append(f"the {role} connection is on database {db}, not {database}: check {variable} "
                                 "and TARGET_DATABASE_NAME")
 
+        wanted = [f"{schema}.{name}" for schema, name in tables + sequences]
         rows = deployer.execute(
-            "SELECT c.relname, c.relkind, c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
-            "WHERE n.nspname = 'public' AND c.relname = ANY(%s)", (tables + sequences,)).fetchall()
-        found_tables = {n: oid for n, k, oid in rows if k in ("r", "p") and n in tables}
-        found_sequences = {n: oid for n, k, oid in rows if k == "S" and n in sequences}
-        for kind, wanted, found in (("table", tables, found_tables), ("sequence", sequences, found_sequences)):
-            absent = sorted(set(wanted) - set(found))
-            if absent:
-                problems.append(f"missing {kind}(s) in public: {', '.join(absent)}: {RESET_HINT}")
+            "SELECT n.nspname, c.relname, c.relkind, c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
+            "WHERE n.nspname || '.' || c.relname = ANY(%s)", (wanted,)).fetchall()
+        found_tables = {_shown(ns, n): oid for ns, n, k, oid in rows if k in ("r", "p") and (ns, n) in tables}
+        found_sequences = {_shown(ns, n): oid for ns, n, k, oid in rows if k == "S" and (ns, n) in sequences}
+        for kind, names, found in (("table", tables, found_tables), ("sequence", sequences, found_sequences)):
+            for schema in sorted({ns for ns, _ in names}):
+                absent = sorted(n for ns, n in names if ns == schema and _shown(ns, n) not in found)
+                if absent:
+                    problems.append(f"missing {kind}(s) in {schema}: {', '.join(absent)}: {RESET_HINT}")
 
-        for role, privilege in ((DEPLOYER_ROLE, "USAGE"), (DEPLOYER_ROLE, "CREATE"), (RUNNER_ROLE, "USAGE")):
-            if not deployer.execute("SELECT has_schema_privilege(%s, 'public', %s)", (role, privilege)).fetchone()[0]:
-                problems.append(f"{role} lacks {privilege} on schema public: {ROLES_HINT}")
+        needed = [(DEPLOYER_ROLE, TARGET_SCHEMA, "USAGE"), (DEPLOYER_ROLE, TARGET_SCHEMA, "CREATE"),
+                  (RUNNER_ROLE, TARGET_SCHEMA, "USAGE")]
+        for schema in sorted({ns for ns, _ in tables + sequences} - {TARGET_SCHEMA}):
+            # another mapped schema: the routines in public read and write its tables, nothing is created there
+            if not deployer.execute("SELECT EXISTS (SELECT FROM pg_namespace WHERE nspname = %s)", (schema,)).fetchone()[0]:
+                problems.append(f"schema {schema} (in the schema map) does not exist in the target: {RESET_HINT}")
+                continue
+            needed += [(DEPLOYER_ROLE, schema, "USAGE"), (RUNNER_ROLE, schema, "USAGE")]
+        for role, schema, privilege in needed:
+            if not deployer.execute("SELECT has_schema_privilege(%s, %s, %s)", (role, schema, privilege)).fetchone()[0]:
+                problems.append(f"{role} lacks {privilege} on schema {schema}: {ROLES_HINT}")
         for role, kind, names, privileges in (
             (DEPLOYER_ROLE, "table", found_tables, DEPLOYER_TABLE_PRIVILEGES),
             (RUNNER_ROLE, "table", found_tables, RUNNER_TABLE_PRIVILEGES),
@@ -202,6 +223,9 @@ class OracleTable:
     primary_key: list[str] = field(default_factory=list)
     unique: set[tuple[str, ...]] = field(default_factory=set)
     foreign_keys: set[OracleForeignKey] = field(default_factory=set)
+    #: declared with a quoted, case-sensitive name ("Emp"): its key folds case, so the test harness
+    #: never samples, seeds or watches it (oracle_tables leaves it out)
+    quoted_case: bool = False
 
 
 @dataclass(frozen=True)
@@ -227,9 +251,28 @@ def _foreign_key(columns: tuple[str, ...], reference: exp.Reference) -> OracleFo
                             _names(target) if isinstance(target, exp.Schema) else (), on_delete)
 
 
+def _key(schema: str, name: str) -> str:
+    """The test harness's key for a table (validation/table_names.py): its name in the upload schema,
+    schema.name in any other."""
+    from app.schema.schema_map import upload_schema
+
+    return name if schema == upload_schema() else f"{schema}.{name}"
+
+
 def oracle_tables(sources: Iterable[str]) -> dict[str, OracleTable]:
-    """{table name: its definition} from the Oracle CREATE TABLE statements in the sources."""
-    tables: dict[str, OracleTable] = {}
+    """{table key: its definition} from the Oracle CREATE TABLE statements of the sources: ``employees``
+    for the upload schema's table, ``hr.employees`` for another schema's (multi-schema uploads), so two
+    tables of one name never merge or pass for each other. ``oracle_tables_by_schema`` keys by pairs."""
+    return {_key(schema, name): table for (schema, name), table in oracle_tables_by_schema(sources).items()
+            if not table.quoted_case}     # "Emp" would be read as EMP / emp: never sampled, seeded or watched
+
+
+def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], OracleTable]:
+    """{(schema, table name): its definition}, lower case; an unqualified table is the upload schema's."""
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
+    tables: dict[tuple[str, str], OracleTable] = {}
     for source in sources:
         try:
             statements = sqlglot.parse(source, read="oracle")
@@ -239,7 +282,11 @@ def oracle_tables(sources: Iterable[str]) -> dict[str, OracleTable]:
             if not (isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE"
                     and isinstance(stmt.this, exp.Schema)):
                 continue
-            table = tables.setdefault(stmt.this.this.name.lower(), OracleTable(stmt.this.this.name.lower()))
+            owner = stmt.this.this.args.get("db")
+            key = (owner.name.lower() if owner is not None else upload, stmt.this.this.name.lower())
+            ident = stmt.this.this.this
+            quoted_case = bool(getattr(ident, "quoted", False)) and ident.name != ident.name.upper()
+            table = tables.setdefault(key, OracleTable(key[1], quoted_case=quoted_case))
             for item in stmt.this.expressions:
                 if isinstance(item, exp.ColumnDef) and item.args.get("kind") is not None:
                     name, not_null, default = item.name.lower(), False, None
@@ -267,12 +314,20 @@ def oracle_tables(sources: Iterable[str]) -> dict[str, OracleTable]:
     return tables
 
 
-_SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE\s+(?:(?:\"?\w+\"?)\s*\.\s*)?\"?(\w+)\"?([^;]*);", re.I)
+_SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE\s+(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\"?([^;]*);", re.I)
 
 
 def oracle_sequences(sources: Iterable[str]) -> dict[str, OracleSequence]:
-    """{sequence name: the options its CREATE SEQUENCE declares}. SQLGlot drops these options,
-    so they are read from the statement with comments and strings blanked."""
+    """{sequence key: the options its CREATE SEQUENCE declares}, keyed like oracle_tables. SQLGlot drops
+    these options, so they are read from the statement with comments and strings blanked."""
+    return {_key(schema, name): seq for (schema, name), seq in oracle_sequences_by_schema(sources).items()}
+
+
+def oracle_sequences_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], OracleSequence]:
+    """{(schema, sequence name): its options}; an unqualified sequence is the upload schema's."""
+    from app.schema.schema_map import upload_schema
+
+    upload = upload_schema()
     found = {}
     for source in sources:
         try:
@@ -280,15 +335,16 @@ def oracle_sequences(sources: Iterable[str]) -> dict[str, OracleSequence]:
         except ValueError:
             continue
         for match in _SEQUENCE.finditer(text):
-            options = match.group(2).upper()
+            options = match.group(3).upper()
 
             def number(word: str) -> int | None:
                 m = re.search(rf"\b{word}\s+(-?\d+)", options)
                 return int(m.group(1)) if m else None
 
             cycle = True if re.search(r"(?<!NO)\bCYCLE\b", options) else (False if "NOCYCLE" in options else None)
-            found[match.group(1).lower()] = OracleSequence(
-                match.group(1).lower(), number(r"START\s+WITH"), number(r"INCREMENT\s+BY"),
+            name = match.group(2).lower()
+            found[((match.group(1) or upload).lower(), name)] = OracleSequence(
+                name, number(r"START\s+WITH"), number(r"INCREMENT\s+BY"),
                 number("MINVALUE"), number("MAXVALUE"), cycle)
     return found
 
@@ -357,10 +413,48 @@ class PreparedTargetSchema:
         expected_tables: list[str],
         expected_sequences: list[str],
     ) -> SchemaMigrationResult:
-        tables = {parse_object_id(t).name: t for t in expected_tables}
-        sequences = {parse_object_id(s).name: s for s in expected_sequences}
-        oracle = oracle_tables(s.text for s in sources)
-        oracle_seqs = oracle_sequences(s.text for s in sources)
+        from app.schema.active import active_schema_map
+        from app.schema.schema_map import target_for
+
+        schema_map = active_schema_map()
+
+        def placed(object_ids: list[str]) -> tuple[dict[tuple[str, str], str], list[SchemaObjectOutcome]]:
+            """{(PostgreSQL schema, name): object_id} for the ids whose Oracle schema is mapped; a MISSING
+            outcome, without looking, for each one whose schema is not (decision 3: never public)."""
+            found, unmapped = {}, []
+            for object_id in object_ids:
+                ref = parse_object_id(object_id)
+                target = target_for(schema_map, ref.schema)
+                if target is None:
+                    unmapped.append(SchemaObjectOutcome(
+                        object_id=object_id, status=SchemaObjectStatus.MISSING,
+                        reason=f"Oracle schema {ref.schema} is not in the project's schema map, so it has no "
+                               "PostgreSQL schema to be checked in"))
+                else:
+                    found[(target, ref.name)] = object_id
+            return found, unmapped
+
+        # A table or sequence declared with a quoted, case-sensitive name ("Emp"): looking for it by its
+        # folded name could find another table, and a missing one would stop the whole run. Neither: it is
+        # missing with the reason, without looking, and blocks only what uses it (17 Dec review).
+        # A table whose foreign keys lead to one is refused by the plan and could only be checked against
+        # the folded name, so it is the same: missing with the reason, never a stop (21 Dec validation).
+        from app.migration.features import quoted_case_names, quoted_case_referrers, quoted_name_reason
+        from app.parsers.oracle_parser import parse_sources
+
+        parsed = parse_sources({s.name: s.text for s in sources})
+        quoted = quoted_case_names(parsed)
+        referrers = quoted_case_referrers(parsed, quoted)
+        not_checked = [SchemaObjectOutcome(object_id=i, status=SchemaObjectStatus.MISSING,
+                                           reason=quoted_name_reason(i, quoted[i], own=True) if i in quoted else
+                                           quoted_name_reason(referrers[i], quoted[referrers[i]], own=False,
+                                                              how="references"))
+                       for i in [*expected_tables, *expected_sequences] if i in quoted or i in referrers]
+        quoted = {**quoted, **dict.fromkeys(referrers, "")}     # neither is looked up below
+        tables, unmapped = placed([i for i in expected_tables if i not in quoted])
+        sequences, unmapped_sequences = placed([i for i in expected_sequences if i not in quoted])
+        oracle = oracle_tables_by_schema(s.text for s in sources)
+        oracle_seqs = oracle_sequences_by_schema(s.text for s in sources)
         with self._connect(env.deployer_url.get_secret_value()) as deployer, \
                 self._connect(env.runner_url.get_secret_value()) as runner:
             try:
@@ -370,10 +464,15 @@ class PreparedTargetSchema:
                 if foreign:
                     problems.append("the target holds objects pv_deployer does not own, so the converter cannot "
                                     f"replace them: {', '.join(foreign)}: {RESET_HINT}")
-                outcomes = [self._table(deployer, name, object_id, oracle, tables)
-                            for name, object_id in sorted(tables.items())]
-                outcomes += [self._sequence(deployer, name, object_id, oracle_seqs.get(name))
-                             for name, object_id in sorted(sequences.items())]
+                table_outcomes = [self._table(deployer, place, object_id, oracle, tables)
+                                  for place, object_id in tables.items()] + unmapped
+                table_outcomes += [o for o in not_checked if o.object_id in expected_tables]
+                sequence_outcomes = [self._sequence(deployer, place, object_id,
+                                                    oracle_seqs.get((parse_object_id(object_id).schema, place[1])))
+                                     for place, object_id in sequences.items()] + unmapped_sequences
+                sequence_outcomes += [o for o in not_checked if o.object_id in expected_sequences]
+                outcomes = (sorted(table_outcomes, key=lambda o: o.object_id)
+                            + sorted(sequence_outcomes, key=lambda o: o.object_id))
             finally:
                 deployer.rollback()
                 runner.rollback()
@@ -383,20 +482,22 @@ class PreparedTargetSchema:
     # --- one table ------------------------------------------------------------------------
 
     @staticmethod
-    def _oid(conn, name: str, kinds: tuple[str, ...]) -> int | None:
+    def _oid(conn, place: tuple[str, str], kinds: tuple[str, ...]) -> int | None:
         row = conn.execute(
             "SELECT c.oid FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace "
             "WHERE n.nspname = %s AND c.relname = %s AND c.relkind = ANY(%s)",
-            (TARGET_SCHEMA, name, list(kinds))).fetchone()
+            (place[0], place[1], list(kinds))).fetchone()
         return row[0] if row else None
 
-    def _table(self, conn, name: str, object_id: str, oracle_all: dict[str, OracleTable],
-               tables: dict[str, str]) -> SchemaObjectOutcome:
-        oracle = oracle_all.get(name)
-        oid = self._oid(conn, name, ("r", "p"))
+    def _table(self, conn, place: tuple[str, str], object_id: str,
+               oracle_all: dict[tuple[str, str], OracleTable],
+               tables: dict[tuple[str, str], str]) -> SchemaObjectOutcome:
+        target_schema, name = place
+        oracle = oracle_all.get((parse_object_id(object_id).schema, name))
+        oid = self._oid(conn, place, ("r", "p"))
         if oid is None:
             return SchemaObjectOutcome(object_id=object_id, status=SchemaObjectStatus.MISSING,
-                                       reason=f"not in schema {TARGET_SCHEMA}: {RESET_HINT}")
+                                       reason=f"not in schema {target_schema}: {RESET_HINT}")
         columns = conn.execute(
             "SELECT a.attname, format_type(a.atttypid, a.atttypmod), NOT a.attnotnull, "
             "       pg_get_expr(d.adbin, d.adrelid) "
@@ -427,7 +528,7 @@ class PreparedTargetSchema:
         definition = None
         if declared and all(c in declared for c in found):   # a TableDef needs every column's Oracle type
             definition = TableDef(
-                object_id=object_id, target_schema=TARGET_SCHEMA, target_name=name,
+                object_id=object_id, target_schema=target_schema, target_name=name,
                 columns=[ColumnDef(name=c, oracle_type=declared[c].oracle_type, pg_type=t, nullable=nullable,
                                    default=default) for c, t, nullable, default in columns],
                 primary_key=primary[0] if primary else [],
@@ -439,7 +540,7 @@ class PreparedTargetSchema:
                                        reason="; ".join(reasons), definition=definition)
         return SchemaObjectOutcome(
             object_id=object_id, status=SchemaObjectStatus.PRESENT, definition=definition,
-            reason=(f"present in {TARGET_SCHEMA}.{name} as the Oracle DDL defines it (the {len(found)} columns with "
+            reason=(f"present in {target_schema}.{name} as the Oracle DDL defines it (the {len(found)} columns with "
                     "their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights "
                     "the target setup grants; prepared before the run, not migrated by it"))
 
@@ -471,9 +572,9 @@ class PreparedTargetSchema:
         return reasons
 
     @staticmethod
-    def _key_differences(object_id: str, oracle: OracleTable, oracle_all: dict[str, OracleTable],
+    def _key_differences(object_id: str, oracle: OracleTable, oracle_all: dict[tuple[str, str], OracleTable],
                          primary: list[list[str]], unique: list[list[str]], foreign_keys: list[ForeignKeyDef],
-                         tables: dict[str, str]) -> list[str]:
+                         tables: dict[tuple[str, str], str]) -> list[str]:
         reasons = []
         if (primary[0] if primary else []) != oracle.primary_key:
             reasons.append(f"primary key is ({', '.join(primary[0]) if primary else 'none'}), but the Oracle DDL "
@@ -487,9 +588,9 @@ class PreparedTargetSchema:
             ref = f"table:{(fk.ref_schema or schema)}.{fk.ref_table}"
             if ref not in tables.values():
                 reasons.append(f"foreign key ({', '.join(fk.columns)}) references {fk.ref_schema or schema}."
-                               f"{fk.ref_table}, which is not a table of the upload")
+                               f"{fk.ref_table}, which is not a table of the upload in the schema map")
             # REFERENCES t without columns means t's primary key.
-            referenced = oracle_all.get(fk.ref_table) if fk.ref_schema in (None, schema) else None
+            referenced = oracle_all.get((fk.ref_schema or schema, fk.ref_table))
             ref_columns = fk.ref_columns or tuple(referenced.primary_key if referenced else ())
             expected.add((fk.columns, ref, ref_columns, fk.on_delete))
         actual = {(tuple(k.columns), k.ref_table, tuple(k.ref_columns), k.on_delete) for k in foreign_keys}
@@ -512,7 +613,7 @@ class PreparedTargetSchema:
         return [list(r[0]) for r in rows]
 
     @staticmethod
-    def _foreign_keys(conn, oid: int, tables: dict[str, str]) -> list[ForeignKeyDef]:
+    def _foreign_keys(conn, oid: int, tables: dict[tuple[str, str], str]) -> list[ForeignKeyDef]:
         rows = conn.execute(
             "SELECT c.conname, rn.nspname, r.relname, c.confdeltype, "
             "       (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(n, ord) "
@@ -524,10 +625,10 @@ class PreparedTargetSchema:
             " WHERE c.conrelid = %s AND c.contype = 'f' ORDER BY c.conname", (oid,)).fetchall()
         keys = []
         for name, ref_schema, ref_name, on_delete, columns, ref_columns in rows:
-            # Only a table in the target schema maps to an upload table; any other schema keeps
+            # Only a table where the map puts an upload table maps to it; any other schema keeps
             # its own name, so it never passes for a local table (Aarsh's v0.7 review, 19 Nov).
-            if ref_schema == TARGET_SCHEMA and ref_name in tables:
-                ref_table = tables[ref_name]
+            if (ref_schema, ref_name) in tables:
+                ref_table = tables[(ref_schema, ref_name)]
             else:
                 ref_table = f"table:{ref_schema}.{ref_name}"
             keys.append(ForeignKeyDef(name=name, columns=list(columns), ref_table=ref_table,
@@ -536,15 +637,17 @@ class PreparedTargetSchema:
 
     # --- one sequence ---------------------------------------------------------------------
 
-    def _sequence(self, conn, name: str, object_id: str, oracle: OracleSequence | None) -> SchemaObjectOutcome:
-        oid = self._oid(conn, name, ("S",))
+    def _sequence(self, conn, place: tuple[str, str], object_id: str,
+                  oracle: OracleSequence | None) -> SchemaObjectOutcome:
+        target_schema, name = place
+        oid = self._oid(conn, place, ("S",))
         if oid is None:
             return SchemaObjectOutcome(object_id=object_id, status=SchemaObjectStatus.MISSING,
-                                       reason=f"not in schema {TARGET_SCHEMA}: {RESET_HINT}")
+                                       reason=f"not in schema {target_schema}: {RESET_HINT}")
         start, increment, minimum, maximum, cycle = conn.execute(
             "SELECT seqstart, seqincrement, seqmin, seqmax, seqcycle FROM pg_sequence WHERE seqrelid = %s",
             (oid,)).fetchone()
-        definition = SequenceDef(object_id=object_id, target_schema=TARGET_SCHEMA, target_name=name,
+        definition = SequenceDef(object_id=object_id, target_schema=target_schema, target_name=name,
                                  start_with=start, increment_by=increment, min_value=minimum, max_value=maximum,
                                  cycle=cycle)
         reasons = []
@@ -572,5 +675,5 @@ class PreparedTargetSchema:
                                        reason="; ".join(reasons))
         return SchemaObjectOutcome(
             object_id=object_id, status=SchemaObjectStatus.PRESENT, definition=definition,
-            reason=(f"present in {TARGET_SCHEMA}.{name} with the options of the Oracle DDL and the rights "
+            reason=(f"present in {target_schema}.{name} with the options of the Oracle DDL and the rights "
                     "the target setup grants; prepared before the run, not migrated by it"))

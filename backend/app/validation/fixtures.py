@@ -28,6 +28,7 @@ from decimal import Decimal
 
 from app.contracts.models import IRObject, ObjectType, TestCase
 from app.validation.table_diff import check_identifier
+from app.validation.table_names import check_key, oracle_table
 
 FIXTURE_ORIGINS = frozenset({"golden", "rule"})
 
@@ -80,7 +81,7 @@ def checked_fixtures(case: TestCase, allowed: Mapping[str, frozenset[str]] | Non
         name = table.lower()
         if name not in allowed:
             raise UnsafeFixture(f"{case.test_id}: table {table!r} is not allowed for fixture rows")
-        check_identifier(name)
+        check_key(name)                     # employees, or hr.employees for another schema's table
         for row in rows:
             if not row:
                 raise UnsafeFixture(f"{case.test_id}: an empty fixture row for {name}")
@@ -102,4 +103,4 @@ def checked_fixtures(case: TestCase, allowed: Mapping[str, frozenset[str]] | Non
 def oracle_insert(table: str, columns: list[str]) -> str:
     """The INSERT for one checked fixture row, with Oracle positional binds."""
     binds = ", ".join(f":{i}" for i in range(1, len(columns) + 1))
-    return f"INSERT INTO {table.upper()} ({', '.join(c.upper() for c in columns)}) VALUES ({binds})"
+    return f"INSERT INTO {oracle_table(table)} ({', '.join(c.upper() for c in columns)}) VALUES ({binds})"

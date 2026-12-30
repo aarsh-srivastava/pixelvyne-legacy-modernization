@@ -25,6 +25,7 @@ from app.database.models import Job, MigrationRunRecord, Project
 from app.database.session import get_db
 from app.orchestration import migration_runs as runs
 from app.orchestration.job_tracking import reconcile
+from app.schema.map_state import SchemaMapBlocked
 from app.security.auth import Actor, audit, current_actor
 from app.security.masking import mask, mask_deep
 
@@ -62,7 +63,9 @@ def start_run(project_id: uuid.UUID, request: Request, db: Session = Depends(get
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
     try:
         run = runs.create_run(db, project_id)
-    except runs.RunRefused as exc:   # no files, or a source language with no dialect
+    except SchemaMapBlocked as exc:  # missing or unverified: only an engineer's change or confirmation unblocks
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
+    except runs.RunRefused as exc:   # no files, a source language with no dialect, or an unusable schema map
         raise HTTPException(422, str(exc)) from None
     except runs.ActiveRunExists as exc:
         raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
@@ -111,7 +114,7 @@ def get_run(run_id: uuid.UUID, db: Session = Depends(get_db)) -> RunOut:
     stage, progress = _stage_and_progress(run, job)
     return RunOut(**_summary(run).model_dump(), job_id=run.job_id, stage=mask(stage), progress=progress,
                   inputs=[RunInput(**{k: i[k] for k in ("path", "sha256", "size_bytes")}) for i in run.inputs],
-                  result=_shown_result(run))
+                  result=_shown_result(run), schema_map=run.schema_map)
 
 
 @router.get("/runs/{run_id}/report")

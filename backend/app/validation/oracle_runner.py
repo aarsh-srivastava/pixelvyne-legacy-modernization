@@ -38,6 +38,7 @@ from app.validation.actions import checked_action
 from app.validation.fixtures import allowed_columns, checked_fixtures, oracle_insert
 from app.validation.harness_errors import OBJECT, SETUP, SNAPSHOT_AFTER, SNAPSHOT_BEFORE, setup_failed
 from app.validation.table_diff import check_identifier, diff_snapshots
+from app.validation.table_names import oracle_table, split_key
 
 # Return Oracle NUMBERs as Decimal, never float, so 4250.03 stays exactly 4250.03.
 oracledb.defaults.fetch_decimals = True
@@ -47,6 +48,14 @@ PK_SQL = """
       FROM user_constraints c
       JOIN user_cons_columns cc ON cc.constraint_name = c.constraint_name
      WHERE c.table_name = :t AND c.constraint_type = 'P'
+     ORDER BY cc.position
+"""
+#: The same for another schema's table (multi-schema uploads): the session needs SELECT on it anyway.
+OWNER_PK_SQL = """
+    SELECT cc.column_name
+      FROM all_constraints c
+      JOIN all_cons_columns cc ON cc.owner = c.owner AND cc.constraint_name = c.constraint_name
+     WHERE c.owner = :o AND c.table_name = :t AND c.constraint_type = 'P'
      ORDER BY cc.position
 """
 
@@ -65,10 +74,14 @@ def _routine_name(obj: IRObject) -> str:
 
 
 def _snapshot(cur, table: str) -> tuple[list[str], list[dict]]:
-    name = check_identifier(table).upper()
-    cur.execute(PK_SQL, t=name)
+    """Table ``table`` (a key: EMPLOYEES of the session's schema, or HR.EMPLOYEES)."""
+    owner, name = split_key(table)
+    if owner is None:
+        cur.execute(PK_SQL, t=name.upper())
+    else:
+        cur.execute(OWNER_PK_SQL, o=owner.upper(), t=name.upper())
     key_columns = [r[0].lower() for r in cur.fetchall()]
-    cur.execute(f"SELECT * FROM {name}")
+    cur.execute(f"SELECT * FROM {oracle_table(table)}")
     cols = [d[0].lower() for d in cur.description]
     return key_columns, [dict(zip(cols, row, strict=True)) for row in cur.fetchall()]
 

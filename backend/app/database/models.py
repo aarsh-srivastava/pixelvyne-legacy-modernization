@@ -23,6 +23,10 @@ class Project(Base):
     """One legacy system being migrated."""
 
     __tablename__ = "projects"
+    __table_args__ = (
+        CheckConstraint("schema_map_state IN ('established', 'unverified')", name="ck_projects_schema_map_state"),
+        CheckConstraint("(schema_map IS NULL) = (schema_map_state IS NULL)", name="ck_projects_schema_map_state_set"),
+    )
 
     id: Mapped[uuid.UUID] = mapped_column(Uuid, primary_key=True, default=uuid.uuid4)
     name: Mapped[str] = mapped_column(String(120))
@@ -30,6 +34,14 @@ class Project(Base):
     target_dialect: Mapped[str] = mapped_column(String(30), default="postgresql")
     status: Mapped[str] = mapped_column(String(30), default="created")
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), server_default=func.now())
+    #: Oracle schema -> PostgreSQL schema (app/schema/schema_map.py); every run takes a snapshot of it.
+    #: NULL: no established mapping (migration 0007). There is no default, in Python or in the database:
+    #: project creation decides (schema/map_state.new_project_map), and nothing reads NULL as a map.
+    schema_map: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    #: "established" or "unverified"; NULL exactly when schema_map is NULL (schema/map_state.py).
+    schema_map_state: Mapped[str | None] = mapped_column(String(20), nullable=True)
+    #: Bumped by every change of schema_map: a change based on an older version is refused (409).
+    schema_map_version: Mapped[int] = mapped_column(Integer, default=1, server_default="1")
 
     files: Mapped[list[SourceFile]] = relationship(
         back_populates="project", cascade="all, delete-orphan", order_by="SourceFile.path"
@@ -123,6 +135,13 @@ class MigrationRunRecord(Base):
     #: finish the run, and ``heartbeat_at`` is its last sign of life.
     lease: Mapped[uuid.UUID | None] = mapped_column(Uuid, nullable=True)
     heartbeat_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    #: The project's schema map when the run was created: the only one the run uses. NULL for runs
+    #: created before schema maps existed, by code that did not know them, or whose snapshot was lost:
+    #: such a run is never run or fix-checked again (schema/map_state.py).
+    schema_map: Mapped[dict[str, str] | None] = mapped_column(JSONB(none_as_null=True), nullable=True)
+    #: True when the snapshot was taken from an established map (every run created since migration 0007);
+    #: NULL for older runs, which are never rewritten. A record only: every run passes the same check.
+    schema_map_established: Mapped[bool | None] = mapped_column(nullable=True)
 
 
 FIX_STATES = ("queued", "running", "done", "failed")

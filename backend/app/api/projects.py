@@ -4,15 +4,18 @@ import uuid
 from collections import Counter
 
 from fastapi import APIRouter, Depends, File, HTTPException, Request, UploadFile, status
-from sqlalchemy import func, select
+from sqlalchemy import func, select, update
 from sqlalchemy.orm import Session, undefer
 
-from app.api.schemas import ProjectCreate, ProjectOut, SourceFileDetail, SourceFileOut
+from app.api.schemas import (ProjectCreate, ProjectOut, SchemaMapConfirm, SchemaMapOut, SchemaMapUpdate, SourceFileDetail,
+                             SourceFileOut)
 from app.config import settings
 from app.database.models import Project, SourceFile
 from app.database.session import get_db
 from app.ingestion.upload import MAX_FILES, UploadError, extract_files
-from app.security.auth import Actor, audit, current_actor
+from app.schema import map_state
+from app.schema.schema_map import SchemaMapError, upload_schema, validate_schema_map
+from app.security.auth import Actor, audit, audit_event, current_actor
 
 router = APIRouter(prefix="/api/v1/projects", tags=["projects"])
 
@@ -28,18 +31,24 @@ def _with_count(db: Session, project: Project) -> ProjectOut:
     count = db.scalar(select(func.count()).where(SourceFile.project_id == project.id))
     out = ProjectOut.model_validate(project)
     out.file_count = count or 0
+    out.schema_map_state = map_state.state_of(project)
+    out.schema_map_blocked_reason = map_state.blocked_reason(project)
     return out
 
 
 @router.post("", response_model=ProjectOut, status_code=status.HTTP_201_CREATED)
 def create_project(body: ProjectCreate, request: Request, db: Session = Depends(get_db),
                    actor: Actor = Depends(current_actor)) -> ProjectOut:
-    project = Project(**body.model_dump())
+    schema_map, state, source = map_state.new_project_map()      # never a default for a missing schema
+    project = Project(**body.model_dump(), schema_map=schema_map, schema_map_state=state, schema_map_version=1)
     db.add(project)
+    db.flush()
+    # In the same transaction: a later migration restores the map and state from this record (0007).
+    db.add(audit_event(actor, "project_created", target_type="project", target_id=project.id, request=request,
+                       detail={"name": project.name, "schema_map": schema_map, "state": map_state.state_of(project),
+                               "version": 1, "source": source}))
     db.commit()
     db.refresh(project)
-    audit(db, actor, "project_created", target_type="project", target_id=project.id,
-          detail={"name": project.name}, request=request)
     return _with_count(db, project)
 
 
@@ -52,6 +61,95 @@ def list_projects(db: Session = Depends(get_db)) -> list[ProjectOut]:
 @router.get("/{project_id}", response_model=ProjectOut)
 def get_project(project_id: uuid.UUID, db: Session = Depends(get_db)) -> ProjectOut:
     return _with_count(db, _project_or_404(db, project_id))
+
+
+def _schema_map_out(project: Project) -> SchemaMapOut:
+    return SchemaMapOut(schema_map=project.schema_map, version=project.schema_map_version,
+                        state=map_state.state_of(project), blocked_reason=map_state.blocked_reason(project),
+                        upload_schema=upload_schema())
+
+
+@router.get("/{project_id}/schema-map", response_model=SchemaMapOut)
+def get_schema_map(project_id: uuid.UUID, db: Session = Depends(get_db)) -> SchemaMapOut:
+    """The project's schema map: which PostgreSQL schema each Oracle schema becomes, and its state.
+    Viewers may read it. Reading never establishes a map."""
+    return _schema_map_out(_project_or_404(db, project_id))
+
+
+@router.put("/{project_id}/schema-map", response_model=SchemaMapOut)
+def put_schema_map(project_id: uuid.UUID, body: SchemaMapUpdate, request: Request, db: Session = Depends(get_db),
+                   actor: Actor = Depends(current_actor)) -> SchemaMapOut:
+    """Replace the map (engineers; the router's rule). A valid map is established: runs may use it.
+    422 lists every problem; 409 if the map changed since ``version`` was read. A run
+    already queued with another map is refused by the worker; a finished one keeps its snapshot."""
+    project = _project_or_404(db, project_id)
+    try:
+        new_map = validate_schema_map(body.schema_map)
+    except SchemaMapError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, {"problems": exc.problems}) from None
+    _changed(db, project, body.version, new_map, record=lambda before, previous_state, version: audit_event(
+        actor, "schema_map_changed", target_type="project", target_id=project.id, request=request,
+        detail={"before": before, "after": new_map, "previous_state": previous_state, "state": map_state.ESTABLISHED,
+                "version": version, "reason": body.reason}))
+    return _schema_map_out(project)
+
+
+def _changed(db: Session, project: Project, version: int, new_map: dict[str, str], *, record,
+             expected: dict[str, str] | None = None) -> None:
+    """Store ``new_map`` as established with one conditional UPDATE: of two concurrent changes one wins,
+    the other gets 409. With ``expected``, the stored map must also still be exactly that one. The audit
+    event ``record(before, previous_state, new_version)`` is committed with the change, never apart: a
+    later migration restores the map and state from it (0007)."""
+    before = dict(project.schema_map) if project.schema_map is not None else None
+    previous_state = map_state.state_of(project)
+    if project.schema_map_version != version:      # so ``before`` is what the UPDATE below replaces
+        raise _changed_meanwhile(project, version)
+    where = [Project.id == project.id, Project.schema_map_version == version]
+    if expected is not None:
+        where.append(Project.schema_map == expected)
+    changed = db.execute(
+        update(Project).where(*where)
+        .values(schema_map=new_map, schema_map_state=map_state.ESTABLISHED,
+                schema_map_version=Project.schema_map_version + 1)
+        .execution_options(synchronize_session=False)
+    ).rowcount
+    if not changed:
+        db.rollback()
+        db.refresh(project)
+        raise _changed_meanwhile(project, version)
+    db.add(record(before, previous_state, version + 1))
+    db.commit()
+    db.refresh(project)
+
+
+def _changed_meanwhile(project: Project, version: int) -> HTTPException:
+    return HTTPException(status.HTTP_409_CONFLICT,
+                         f"The schema map changed since version {version} was read (it is now version "
+                         f"{project.schema_map_version}). Reload it and apply your change again.")
+
+
+@router.post("/{project_id}/schema-map/confirm", response_model=SchemaMapOut)
+def confirm_schema_map(project_id: uuid.UUID, body: SchemaMapConfirm, request: Request, db: Session = Depends(get_db),
+                       actor: Actor = Depends(current_actor)) -> SchemaMapOut:
+    """Confirm the stored map as it is (engineers; the router's rule), with a reason: it becomes
+    established, so runs may use it. 409 if it changed since ``version`` or there is no map to confirm
+    (set one with PUT); 422 if it is not valid under today's rules."""
+    project = _project_or_404(db, project_id)
+    if project.schema_map is None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "This project has no schema map to confirm: set one instead.")
+    if project.schema_map_version != body.version:         # before judging a map the caller never saw
+        raise _changed_meanwhile(project, body.version)
+    stored = dict(project.schema_map)
+    try:
+        checked = validate_schema_map(stored)
+    except SchemaMapError as exc:
+        raise HTTPException(status.HTTP_422_UNPROCESSABLE_CONTENT, {"problems": exc.problems}) from None
+    _changed(db, project, body.version, checked, expected=stored,
+             record=lambda before, previous_state, version: audit_event(
+                 actor, "schema_map_confirmed", target_type="project", target_id=project.id, request=request,
+                 detail={"before": before, "after": checked, "previous_state": previous_state,
+                         "state": map_state.ESTABLISHED, "version": version, "reason": body.reason}))
+    return _schema_map_out(project)
 
 
 @router.post(

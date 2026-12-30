@@ -42,6 +42,7 @@ sys.path.insert(0, str(ROOT / "backend"))
 
 from app.contracts import ObjectType, TestCase  # noqa: E402
 from app.contracts.models import ExecutionError, ExecutionResult  # noqa: E402
+from app.orchestration.stages import _tables as watched_tables  # noqa: E402
 from app.parsers.oracle_parser import parse_sources  # noqa: E402
 from app.validation import edge_corpus  # noqa: E402
 from app.validation.comparator import compare  # noqa: E402
@@ -133,7 +134,7 @@ def main(argv=None) -> int:
     sources = {p.name: p.read_text() for p in sorted(SAMPLES.glob("*.sql"))}
     objects = parse_sources(sources)
     by_id = {o.object_id: o for o in objects}
-    tables = sorted(o.name.lower() for o in objects if o.type == ObjectType.TABLE)
+    tables = watched_tables(objects)     # by key (employees, hr.employees), mapped schemas only (F3)
 
     try:
         all_cases = generate(args.seed, args.budget)
@@ -266,4 +267,8 @@ def report(cases, triaged, relations, by_id, run_dir) -> None:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from app.schema.active import schema_map_in_use
+    from app.schema.cli import load_schema_map
+
+    with schema_map_in_use(load_schema_map(None)):     # the sample's map, said here: no default behind it
+        sys.exit(main())

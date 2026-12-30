@@ -141,8 +141,10 @@ SOURCES = {
 
 def test_column_types_come_from_the_uploaded_tables():
     objects = parse_sources_detailed(SOURCES).objects
-    assert column_types(objects) == {"products.product_id": "NUMBER(6)", "products.sku": "CHAR(10)",
-                                     "products.product_name": "VARCHAR2(60)"}
+    types = {"product_id": "NUMBER(6)", "sku": "CHAR(10)", "product_name": "VARCHAR2(60)"}
+    # table.column, and schema.table.column so tables of two schemas never collide (multi-schema uploads)
+    assert column_types(objects) == {**{f"products.{c}": t for c, t in types.items()},
+                                     **{f"legacy.products.{c}": t for c, t in types.items()}}
 
 
 def test_routing_and_triage_give_the_char_reason():

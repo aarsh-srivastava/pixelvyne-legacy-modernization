@@ -87,13 +87,19 @@ def test_a_type_without_a_rule_refuses_the_table_with_the_reason():
 
 @pytest.mark.parametrize("ddl, words", [
     ("CREATE TABLE orders (id NUMBER, \"order\" NUMBER);", "column order: the name is reserved"),
-    ("CREATE TABLE \"user\" (id NUMBER);", "table user: the name is reserved"),
+    ("CREATE TABLE \"USER\" (id NUMBER);", "table user: the name is reserved"),
     ("CREATE TABLE t (cost$ NUMBER);", "column cost$: not a plain lower-case name"),
 ])
 def test_reserved_or_unusual_names_are_refused_d6(ddl, words):
-    table = "table:legacy." + ("user" if '"user"' in ddl else ("orders" if "orders" in ddl else "t"))
+    table = "table:legacy." + ("user" if '"USER"' in ddl else ("orders" if "orders" in ddl else "t"))
     plan = _plan(ddl, [table])
     assert words in plan.refused[table]
+
+
+def test_a_quoted_lower_case_name_is_refused_as_case_sensitive_before_the_reserved_word_check():
+    # "user" (quoted, lower case) is not USER in Oracle: it is refused as a quoted name (17 Dec review)
+    plan = _plan('CREATE TABLE "user" (id NUMBER);', ["table:legacy.user"])
+    assert 'declared as "user", a quoted, case-sensitive name' in plan.refused["table:legacy.user"]
 
 
 def test_a_default_without_a_rule_refuses_and_known_ones_translate():
@@ -118,9 +124,11 @@ def test_a_reference_to_a_refused_table_refuses_the_chain():
     assert set(plan.refused) == {"table:legacy.a", "table:legacy.b", "table:legacy.c"} and not plan.statements
 
 
-def test_a_reference_to_another_oracle_schema_waits_for_the_schema_map():
+def test_a_reference_to_an_unmapped_oracle_schema_is_refused():
+    # The default map has the upload schema only (schema map, part C2: a mapped one is planned).
     plan = _plan("CREATE TABLE t (id NUMBER, h_id NUMBER REFERENCES hr.people (id));", ["table:legacy.t"])
-    assert "another Oracle schema: it waits for the schema map" in plan.refused["table:legacy.t"]
+    assert ("references hr.people, in Oracle schema hr, which is not in the project's schema map"
+            in plan.refused["table:legacy.t"])
 
 
 def test_a_reference_without_columns_uses_the_primary_key_as_oracle_does():
@@ -245,7 +253,7 @@ def test_constraint_states_in_strings_or_comments_are_left_alone():
 @pytest.mark.parametrize("name", [
     "public; DROP TABLE x", 'public"', "x.y", "Public", "PUBLIC", "my schema", "", " public", "public\n",
     "1abc", "a" * 64, "t\u00e9st", "select", "user", "pg_catalog", "pg_temp", "pg_toast", "information_schema",
-    None, 42, ["public"],
+    42, ["public"],          # None now means "the schema map's target" (part C2)
 ])
 def test_an_unsafe_target_schema_is_refused_before_any_statement(name):
     with pytest.raises(UnsafeTargetSchema):

@@ -102,6 +102,11 @@ def submit_fix(db: Session, run_id: uuid.UUID, object_id: str, code: str,
     ticket = next((t for t in run.result.get("tickets", []) if t.get("object_id") == object_id), None)
     if ticket is None:
         raise FixNotAccepted(404, f"This run has no ticket for {object_id}.")
+    from app.orchestration.migration_runs import run_schema_map
+
+    _, refusal = run_schema_map(db, run, for_fix=True)      # missing, unverified or stale: never queued
+    if refusal:
+        raise FixNotAccepted(409, refusal)
     if not code.strip():
         raise FixNotAccepted(422, "The fix is empty.")
     if len(code) > MAX_FIX_CHARS:
@@ -173,24 +178,34 @@ def execute_fix(fix_id: str | uuid.UUID, verify: Callable | None = None, *,
         if fix.status != "queued":          # done or failed
             return fix.status
         code = fix.code or ""
+        from app.orchestration.migration_runs import frozen_sources, run_schema_map
+        from app.schema.active import schema_map_in_use
+
+        run = db.get(MigrationRunRecord, fix.run_id)
+        schema_map, refusal = run_schema_map(db, run, for_fix=True) if run is not None else \
+            ({}, "The run this fix belongs to no longer exists.")
+        if refusal:                         # before the lease (D5), on every delivery and retry
+            _finish(db, fix, [F.status == "queued"], status="failed", error=refusal)
+            return fix.status
         lease = leases.claim(db, fix)
         if lease is None:
             return fix.status
         if fix.job_id:
             sync_job(fix.job_id, status="running", stage="checking the fix", progress=10)
-        run = db.get(MigrationRunRecord, fix.run_id)
         if is_live(run):     # queued before the refusal existed, or another way in: never replayed live
             _finish(db, fix, [F.status == "running", F.lease == lease], status="failed", error=LIVE_FIX_REFUSED)
             return fix.status
-        from app.orchestration.migration_runs import frozen_sources
-
         sources, unusable = frozen_sources(run.inputs)
         if unusable:
             _finish(db, fix, [F.status == "running", F.lease == lease], status="failed",
                     error=f"The run's input cannot be used: {unusable}")
             return fix.status
+        schema_map, refusal = run_schema_map(db, run, for_fix=True)   # again, and as the run was made
+        if refusal:
+            _finish(db, fix, [F.status == "running", F.lease == lease], status="failed", error=refusal)
+            return fix.status
         outcome: dict[str, Any]
-        with leases.Heartbeat(F, fix.id, lease, SessionLocal):
+        with schema_map_in_use(schema_map), leases.Heartbeat(F, fix.id, lease, SessionLocal):
             try:
                 checked = verify(sources, run_id=f"pv-{run.id.hex}", ticket_id=fix.ticket_id, fixed_code=code,
                                  admin_url=admin_url or settings.TARGET_DATABASE_URL,

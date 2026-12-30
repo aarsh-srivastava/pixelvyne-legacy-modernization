@@ -25,8 +25,10 @@ def test_the_samples_ddl_gives_exactly_the_old_hand_written_list():
 
 def test_another_upload_allows_its_own_tables_and_only_those():
     allowed = allowed_columns(parse_sources(OTHER))
-    assert allowed == {"orders": frozenset({"order_id", "total", "placed"}),
-                       "lines": frozenset({"line_id", "order_id"})}
+    # "Lines" (quoted, case-sensitive) is left out: its rows would go to LINES / lines, not "Lines" (17 Dec).
+    assert allowed == {"orders": frozenset({"order_id", "total", "placed"})}
+    with pytest.raises(UnsafeFixture, match="table 'lines' is not allowed"):
+        checked_fixtures(_case({"lines": [{"line_id": 1}]}), allowed)
     assert checked_fixtures(_case({"orders": [{"order_id": 1, "total": None}]}), allowed) == [
         ("orders", ["order_id", "total"], [1, None])]
     with pytest.raises(UnsafeFixture, match="table 'employees' is not allowed"):

@@ -39,6 +39,7 @@ from app.migration.target_roles import RUNNER_ROLE
 from app.validation.actions import checked_action
 from app.validation.fixtures import allowed_columns, checked_fixtures
 from app.validation.harness_errors import OBJECT, SETUP, SNAPSHOT_AFTER, SNAPSHOT_BEFORE, setup_failed
+from app.validation.table_names import postgres_identifier, postgres_text
 from app.validation.table_diff import check_identifier, diff_snapshots
 
 PK_SQL = """
@@ -66,10 +67,10 @@ def _setup_object(object_id: str, objects: Mapping[str, IRObject] | None) -> IRO
 
 
 def _snapshot(cur, table: str) -> tuple[list[str], list[dict]]:
-    name = check_identifier(table).lower()
-    cur.execute(PK_SQL, [name])
+    """Table ``table`` (a key: employees, or hr.employees, in the schema the map gives it)."""
+    cur.execute(PK_SQL, [postgres_text(table.lower())])
     key_columns = [r["attname"] for r in cur.fetchall()]
-    cur.execute(sql.SQL("SELECT * FROM {}").format(sql.Identifier(name)))
+    cur.execute(sql.SQL("SELECT * FROM {}").format(postgres_identifier(table.lower())))
     return key_columns, [dict(r) for r in cur.fetchall()]
 
 
@@ -128,7 +129,7 @@ def _insert_fixtures(cur, inserts: list[tuple[str, list[str], list]]) -> None:
     _require_runner(cur, "fixture rows")
     for table, columns, values in inserts:
         cur.execute(sql.SQL("INSERT INTO {} ({}) VALUES ({})").format(
-            sql.Identifier(table), sql.SQL(", ").join(sql.Identifier(c) for c in columns),
+            postgres_identifier(table), sql.SQL(", ").join(sql.Identifier(c) for c in columns),
             sql.SQL(", ").join(sql.Placeholder() for _ in columns)), values)
 
 
