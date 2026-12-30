@@ -102,62 +102,13 @@ class Statement:
             self.problems.append(f"its unique index {self.index} is also dropped: PixelVyne cannot tell which of the two comes last")
 
 
-#: The SQL*Plus commands that can stand between two statements. SET ROLE, CONSTRAINTS and TRANSACTION are SQL.
-_COMMAND = re.compile(
-    r"(?:(?P<line>REM(?:ARK)?|PRO(?:MPT)?|PAU(?:SE)?|HO(?:ST)?|STA(?:RT)?)|SHO(?:W)?|SPO(?:OL)?|WHENEVER|EXIT|QUIT|COL(?:UMN)?"
-    r"|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|BRE(?:AK)?|COMP(?:UTE)?|TIMI(?:NG)?|DESC(?:RIBE)?|DEF(?:INE)?|UNDEF(?:INE)?|ACC(?:EPT)?"
-    r"|EXEC(?:UTE)?|CONN(?:ECT)?|DISC(?:ONNECT)?|VAR(?:IABLE)?|PRINT|RUN|GET|COPY|SAVE|STORE|ED(?:IT)?|SET(?!\s+(?:ROLE|CONSTRAINTS?|TRANSACTION)\b))(?![\w$#])"
-    r"|(?P<sign>[@!])", re.I)
-_TO_SEMICOLON = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*'|[^;\n])*""")
-_GAP = re.compile(r"(?:[\s\ufeff]+|--[^\n]*|/\*.*?\*/|;|/(?=[ \t]*(?:\n|\Z)))*", re.S)
-_UNIT = re.compile(r"(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:PACKAGE|FUNCTION|PROCEDURE|TRIGGER|TYPE|LIBRARY|JAVA)"
-                   r"|DECLARE|BEGIN|<<)(?![\w$#])", re.I)
-_SPACE = re.compile(r"\s*")
-_SQL_STARTS = re.compile(r"\s*(?:CREATE|ALTER|DROP|COMMENT|GRANT|REVOKE|INSERT|UPDATE|DELETE|MERGE|SELECT|WITH|TRUNCATE|BEGIN|DECLARE"
-                         r"|COMMIT|ROLLBACK)(?![\w$#])", re.I)
-_LEXEME = re.compile(r"--[^\n]*|/\*.*?(?:\*/|\Z)|(?<![\w$#])[nN]?[qQ]'(?P<q>\S)|'[^']*(?:'|\Z)|\"[^\"]*(?:\"|\Z)"
-                     r"|(?P<slash>^[ \t]*/[ \t]*$)|(?P<end>;)", re.S | re.M)
-
-
-def _statement_end(source: str, at: int) -> int:
-    """Where the statement at ``at`` ends: at its semicolon, or at a line with only a slash; a PL/SQL unit only there."""
-    unit = _UNIT.match(source, at) is not None
-    while token := _LEXEME.search(source, at):
-        at = token.end()
-        if token.group("q"):
-            close = source.find({"[": "]", "{": "}", "(": ")", "<": ">"}.get(token.group("q"), token.group("q")) + "'", at)
-            at = len(source) if close < 0 else close + 2
-        elif token.group("slash") or token.group("end") and not unit:
-            return at
-    return len(source)
-
 
 def sql_text(source: str) -> str:
     """``source`` with every SQL*Plus command between its statements blanked in place: PROMPT don't opens no string, and
     REM ALTER TABLE ... changes nothing. Inside a statement such a word is a name (a column rem)."""
-    if "\n" not in source:                                  # a file with the line ends of old Macs
-        source = source.replace("\r", "\n")
-    source = source.replace("\r\n", " \n")
-    out, at = list(source), 0
-    while (at := _GAP.match(source, at).end()) < len(source):
-        command = _COMMAND.match(source, at)
-        if command is None:
-            at = _statement_end(source, at)
-            continue
-        whole_line = command.group("line") or command.group("sign")
-        while True:
-            end = source.find("\n", at)
-            end = len(source) if end < 0 else end
-            stop = end if whole_line else _TO_SEMICOLON.match(source, at, end).end()
-            out[at:stop] = " " * (stop - at)
-            goes_on = stop == end and source[at:end].rstrip().endswith("-")
-            at = stop
-            if not goes_on or _SQL_STARTS.match(source, end) or _COMMAND.match(source, _SPACE.match(source, end).end()):
-                break
-            at = min(end + 1, len(source))
-            if at == len(source):
-                break
-    return "".join(out)
+    from app.parsers.statements import scan
+
+    return scan(source.replace("\r\n", " \n"))[1]
 
 
 def without_comments(source: str) -> str:

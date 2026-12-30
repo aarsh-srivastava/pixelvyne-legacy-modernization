@@ -478,7 +478,8 @@ def _distinct(unique: Iterable[tuple[str, ...]], primary_key: Iterable[str]) -> 
     return found
 
 
-_SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE\s+(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\"?([^;]*);", re.I)
+_SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE(?:\s+|(?=\"))(?:IF\s+NOT\s+EXISTS(?:\s+|(?=\")))?"
+                       r"(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\"?([^;]*);", re.I)
 
 
 def oracle_sequences(sources: Iterable[str]) -> dict[str, OracleSequence]:

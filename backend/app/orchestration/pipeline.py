@@ -32,8 +32,8 @@ import hashlib
 import logging
 import uuid
 from collections import defaultdict, deque
-from collections.abc import Callable, Iterator
-from dataclasses import dataclass
+from collections.abc import Callable, Iterator, Mapping
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 
 from app.safe_errors import describe
@@ -59,7 +59,7 @@ from app.contracts import (
 )
 from app.orchestration.dialect import SourceDialect
 from app.orchestration.oracle_dialect import ORACLE
-from app.orchestration.readiness import build_tickets
+from app.orchestration.readiness import build_tickets, listed
 from app.orchestration.repair_loop import RepairDeps, run_repair_loop
 from app.orchestration.run_order import every_object, in_test_order, needs, needs_first
 from app.orchestration.run_result import build_migration_run, gemini_calls
@@ -153,13 +153,15 @@ def plan_order(objects, graph, tests_for: Callable[[str], list]) -> list:
     """
     by_id = {o.object_id: o for o in objects}
     plan = [o for o in in_test_order(objects, tests_for) if o.type in CONVERTIBLE]
+    planned = {o.object_id for o in plan}
     for object_id in every_object(graph):
         obj = by_id.get(object_id)
-        if obj is None or obj.type not in CONVERTIBLE or obj in plan:
+        if obj is None or obj.type not in CONVERTIBLE or object_id in planned:
             continue
-        uses = {d for d in obj.depends_on if d in by_id}
-        after = max((i for i, placed in enumerate(plan) if placed.object_id in uses), default=-1)
+        uses = planned.intersection(obj.depends_on)    # the last of them is looked for from the end
+        after = next(i for i in reversed(range(len(plan))) if plan[i].object_id in uses) if uses else -1
         plan.insert(after + 1, obj)
+        planned.add(object_id)
     needed = needs(graph)
     for obj in plan:                                   # a test's setup calls these: they must be there first
         needed[obj.object_id] |= {step.object_id for case in tests_for(obj.object_id) for step in case.setup_steps()}
@@ -176,6 +178,8 @@ class Analysis:
     readiness: ReadinessReport
     routes: dict = None          # object_id -> Route, from the dialect's detect
     reach: object = None         # the graph that decides what a failure blocks (dialect.Detection)
+    changed: dict = field(default_factory=dict)   # Detection.changed
+    later_keys: tuple = ()                        # Detection.later_keys
 
     @property
     def objects(self) -> list:
@@ -192,10 +196,75 @@ def analyse(sources: list[SourceFile], dialect: SourceDialect = ORACLE) -> Analy
     graph = analyze_dependencies(parsed.objects)
     found = dialect.detect(parsed, graph)
     return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes,
-                    graph if found.reach is None else found.reach)
+                    graph if found.reach is None else found.reach, dict(found.changed), found.later_keys)
 
 
-def failure_paths(graph, root: str) -> dict[str, list[str]]:
+def sign_offs(analysis: Analysis) -> dict[str, str]:
+    """{object_id: why it may not end plain passed}: what an unread statement can change, and what depends on it
+    in any way that would block it (failure_paths), had the statement's object failed."""
+    from app.migration.unverified import dependant_reason, own_reason
+
+    changed = analysis.changed
+    # a table that is in no file can hold a key to one that is: it is a root too
+    roots_said = {key.table: said for key, said in analysis.later_keys} | changed
+    if not roots_said:
+        return {}
+    kinds = {o.object_id: o.type.value for o in analysis.objects}
+    found = {i: own_reason(said, kinds[i]) for i, said in changed.items()}
+    rest = kinds.keys() - changed.keys()
+    if rest:
+        roots: dict[str, set[str]] = defaultdict(set)
+        for root in roots_said:
+            for user in rest & failure_paths(analysis.reach, root).keys():
+                roots[user].add(root)
+        found |= {i: dependant_reason(r, roots_said) for i, r in roots.items()}
+    return found
+
+
+def with_sign_off(run: RepairRun, why: str | None) -> RepairRun:
+    """The repair run, ending passed_needs_review where it would have passed."""
+    if why is None or run.outcome is RepairOutcome.NEEDS_HUMAN:
+        return run
+    return run.model_copy(update={"outcome": RepairOutcome.PASSED_NEEDS_REVIEW, "reason": f"{why}. {run.reason}"})
+
+
+def _schema_sign_offs(result: SchemaMigrationResult, why: Mapping[str, str], own) -> SchemaMigrationResult:
+    """The schema result, saying of each ready table or sequence that needs a sign-off why it does. Its own reason
+    says that it is as the Oracle DDL defines it, which nobody knows of one that an unread statement changed."""
+    return result.model_copy(update={"objects": [
+        o if not o.ready or o.object_id not in why else o.model_copy(update={
+            "reason": why[o.object_id] if o.object_id in own else f"{why[o.object_id]}. {o.reason}"})
+        for o in result.objects]})
+
+
+class _Paths(Mapping):
+    """{object id: the path from the root to it}. It keeps one step per object and joins a path only when it
+    is read: along a chain of n objects the paths written out would hold n * n / 2 names."""
+
+    def __init__(self, came_from: Mapping[tuple[str, bool], tuple[str, bool] | None], root: str):
+        self._came_from, self._root = came_from, root
+        self._ids = [node for node, via_fires in came_from if not via_fires and node != root]
+
+    def __contains__(self, object_id: object) -> bool:
+        return object_id != self._root and (object_id, False) in self._came_from
+
+    def __getitem__(self, object_id: str) -> list[str]:
+        if object_id not in self:
+            raise KeyError(object_id)
+        path, step = [], (object_id, False)
+        while step is not None:
+            path.append(step[0])
+            step = self._came_from[step]
+        return path[::-1]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._ids)
+
+    def __len__(self) -> int:
+        return len(self._ids)
+
+
+def failure_paths(graph, root: str) -> Mapping[str, list[str]]:
     """Everything that depends on ``root``, each with the path from root to it (root first).
 
     The same reach as DependencyGraph.downstream (G5): uses links followed backwards, and a
@@ -212,21 +281,18 @@ def failure_paths(graph, root: str) -> dict[str, list[str]]:
     fired_by: dict[str, set[str]] = defaultdict(set)
     for link in graph.fires:
         fired_by[link.target].add(link.source)
-    paths: dict[str, list[str]] = {}
-    queue: deque[tuple[str, bool, list[str]]] = deque([(root, False, [root])])
-    seen = {(root, False)}
+    came_from: dict[tuple[str, bool], tuple[str, bool] | None] = {(root, False): None}
+    queue: deque[tuple[str, bool]] = deque([(root, False)])
     while queue:
-        node, via_fires, path = queue.popleft()
+        node, via_fires = queue.popleft()
         nexts = [(t, True) for t in sorted(fired_by[node])]
         nexts += [(u, False) for u in sorted(writers[node] if via_fires else users[node])]
         for nxt, flag in nexts:
-            if nxt == root or (nxt, flag) in seen:
+            if nxt == root or (nxt, flag) in came_from:
                 continue
-            seen.add((nxt, flag))
-            if not flag:
-                paths.setdefault(nxt, [*path, nxt])
-            queue.append((nxt, flag, [*path, nxt]))
-    return paths
+            came_from[nxt, flag] = (node, via_fires)
+            queue.append((nxt, flag))
+    return _Paths(came_from, root)
 
 
 def _not_kept(repair: RepairRun, roots: list[str], failed: dict[str, tuple[ObjectStatus, dict]]) -> RepairRun:
@@ -255,12 +321,12 @@ def status_before_withdrawal(outcome: ObjectOutcome) -> ObjectStatus | None:
 
 
 def blocked_reason(object_id: str, roots: list[str], failed: dict[str, tuple[ObjectStatus, dict]]) -> str:
-    """'Not attempted: depends on <root> (<status>) through <path>.' for each root."""
+    """'Not attempted: depends on <root> (<status>) through <path>.' for each root (a long path shortened)."""
     parts = []
     for root in roots:
         status, paths = failed[root]
         between = paths[object_id][1:-1]
-        through = f" through {', '.join(between)}" if between else ""
+        through = f" through {listed(between, ', ')}" if between else ""
         parts.append(f"depends on {root} ({status.value}){through}")
     return "Not attempted: " + "; ".join(parts) + "."
 
@@ -366,6 +432,9 @@ class PipelineEngine:
         # What fails also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades to a
         # table with a failed trigger. The order uses the same links, so that what is blocked comes later.
         reach = analysis.reach
+        # An unread statement can have changed an object: neither it nor what uses it may end plain passed (30 Dec)
+        needs_sign_off = sign_offs(analysis)
+        schema_result = _schema_sign_offs(schema_result, needs_sign_off, analysis.changed)
         for object_id in sorted(set_aside):
             failed[object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(reach, object_id))
         stand_in = False
@@ -413,6 +482,7 @@ class PipelineEngine:
                     not_converted[object_id] = blocked_reason(object_id, roots, failed)
                     blocked_by[object_id] = roots
 
+        repairs = {i: with_sign_off(r, needs_sign_off.get(i)) for i, r in repairs.items()}
         # 7, 8: tickets and the run
         run = build_migration_run(
             run_id=run_id, started_at=started, finished_at=datetime.now(timezone.utc), engine=self.label,
@@ -420,6 +490,7 @@ class PipelineEngine:
             objects=objects, routes=analysis.routes, schema_result=schema_result, repairs=repairs, calls=calls,
             not_converted=not_converted, blocked_by=blocked_by, errors=errors, problems=problems,
             status=RunStatus.NOT_RUN if problems else RunStatus.COMPLETED, readiness=readiness,
+            needs_sign_off=needs_sign_off.keys(),
             make_tickets=lambda outcomes: build_tickets(
                 run_id=run_id, outcomes=outcomes, objects=objects, readiness=readiness, graph=graph,
                 references=references, tests_for=lambda object_id: tests.get(object_id, []),

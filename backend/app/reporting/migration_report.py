@@ -27,6 +27,7 @@ from app.contracts import (
     RepairRun,
     TestStatus,
 )
+from app.contracts.statuses import SIGN_OFF
 
 STAND_IN_MARKER = "Scripted stand-in"
 
@@ -103,8 +104,13 @@ def verdict(run: RepairRun) -> tuple[str, str]:
 def shown_reason(run: RepairRun) -> str:
     """The reason the report shows: for an untested object, from the evidence (M1)."""
     if run.outcome is not RepairOutcome.NEEDS_HUMAN and not has_tests(run):
-        return NOT_TESTED_REASON
+        return untested_reason(run.reason)
     return run.reason
+
+
+def untested_reason(reason: str | None) -> str:
+    """NOT_TESTED_REASON, after the reason when that says what PixelVyne did not read (unverified.py)."""
+    return f"{reason} {NOT_TESTED_REASON}" if (reason or "").startswith(SIGN_OFF) else NOT_TESTED_REASON
 
 
 def _used_stand_in(run: RepairRun) -> bool:

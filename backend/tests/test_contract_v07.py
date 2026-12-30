@@ -826,7 +826,7 @@ def test_parity_is_verified_only_when_every_table_matches_in_rows_and_checksum()
 # --- Aarsh's v0.7 review, 19 Nov: exact version, and parity needs checksum evidence ------
 
 
-@pytest.mark.parametrize("version", ["0.7", "0.6", "0.9", "99.99", "1.0"])   # 0.8 is read; 0.9 is PR 79's
+@pytest.mark.parametrize("version", ["0.7", "0.6", "0.11", "99.99", "1.0"])   # 0.8 and 0.9 are read
 def test_a_run_for_another_contract_version_is_refused(version):
     data = sample()
     data["contract_version"] = version

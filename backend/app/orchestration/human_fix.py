@@ -112,7 +112,8 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
 
     ``engine``: the PipelineEngine the run came from (its dialect, stages and tests). Gemini
     is never used here. Raises FixRefused when the fix cannot be checked at all."""
-    from app.orchestration.pipeline import analyse, failure_paths, plan_order, status_before_withdrawal
+    from app.orchestration.pipeline import (
+        analyse, failure_paths, plan_order, sign_offs, status_before_withdrawal, with_sign_off)
 
     options = options or run.options.model_copy(update={"gemini": False, "gemini_request_budget": 0})
     ticket = next((t for t in run.tickets if t.ticket_id == ticket_id), None)
@@ -140,6 +141,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
     if fixed_object_cases is not None:   # the fix itself is judged by more than the run used (Option C);
         tests[obj.object_id] = fixed_object_cases(obj.object_id)   # objects re-tested keep the run's tests
+    needs_sign_off = sign_offs(analysis)
     reach = analysis.reach                             # as the run blocks: also what fires a trigger indirectly
     connected = failure_paths(reach, obj.object_id)
     plan = [o for o in plan_order(objects, reach, lambda i: tests[i]) if o.object_id in connected]
@@ -156,6 +158,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
             raise FixRefused("this engine's converter cannot deploy a human fix (no target_for / deployer)")
         fix = engine.repair_loop(RepairDeps(converter=HumanFix(stages.converter, obj, fixed_code),
                                             validate=stages.validate, max_attempts=1), obj, tests[obj.object_id])
+        fix = with_sign_off(fix, needs_sign_off.get(obj.object_id))
         fixed = status_for_repair(fix)
         if fixed in _WORKED:
             broken: set[str] = set()          # connected objects that fail now: what they block stays blocked
@@ -183,6 +186,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                     version = (was.repair.last_deployed_version or 1) if was and was.repair else 1
                     validation = stages.validate(other, tests[other.object_id], version)
                     now = (ObjectStatus.PASSED if validation.status.value == "passed" and had is ObjectStatus.PASSED
+                           and other.object_id not in needs_sign_off
                            else ObjectStatus.PASSED_NEEDS_REVIEW if validation.status.value == "passed"
                            else ObjectStatus.NEEDS_HUMAN)
                     how = (f"tested again: the run withdrew its pass because {obj.object_id} failed"
@@ -199,7 +203,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                     repair = engine.repair_loop(RepairDeps(converter=stages.converter, validate=stages.validate,
                                                            max_attempts=options.max_repair_attempts),
                                                 other, tests[other.object_id])
-                    now = status_for_repair(repair)
+                    now = status_for_repair(with_sign_off(repair, needs_sign_off.get(other.object_id)))
                     retested.append(Retest(other.object_id, was_status.value, now.value, "converted and tested"))
                 else:
                     retested.append(Retest(other.object_id, _value(was_status), None,
@@ -217,6 +221,9 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
 
         status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE
         reason = f"{reason}; needs sign-off: {INVOKER_RIGHTS_REVIEW}"
+    if status is not TicketStatus.STILL_NEEDS_INTERVENTION and obj.object_id in needs_sign_off:
+        status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE      # tested against a definition that was not read completely
+        reason = f"{reason}; {needs_sign_off[obj.object_id]}"
     # The record is shown and stored: no credential from the human's code in it (as for the run).
     from app.orchestration.run_result import _redact_strings
 
