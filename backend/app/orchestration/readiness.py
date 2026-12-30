@@ -73,6 +73,19 @@ def _file_line(location, object_line: int | None) -> int | None:
     return location.line + object_line - 1
 
 
+#: A path or cycle of more names than this is shortened in a message; ``blocked_by`` and the findings are not.
+LISTED = 20
+
+
+def listed(names: list[str], separator: str) -> str:
+    """The names joined; of a long list the first and last ones, and how many are left out. Each object of a
+    long chain or cycle gets such a message, so naming all of them in each would be n * n names."""
+    if len(names) <= LISTED:
+        return separator.join(names)
+    half = LISTED // 2
+    return separator.join([*names[:half], f"... ({len(names) - 2 * half} more) ...", *names[-half:]])
+
+
 def _finding(code: FindingCode, obj: IRObject, location, object_line: int | None, text: str | None,
              detail: str, blocks: list[str] | None = None) -> ReadinessFinding:
     line = _file_line(location, object_line)
@@ -135,13 +148,16 @@ def _stopped_with(graph: DependencyGraph, root: str, tables: frozenset[str]) -> 
     stop the table too."""
     reached = set(graph.downstream(root)) - {root}
     waiting, stopped = reached & tables, reached - tables
-    uses: dict[str, set[str]] = {t: set() for t in waiting}
+    users: dict[str, list[str]] = {}                   # each link is looked at once, however long the chain
     for link in graph.links if waiting else ():
-        if link.source in uses:
-            uses[link.source].add(link.target)
-    while by_use := {t for t in waiting if uses[t] & (stopped | {root})}:
+        if link.source in waiting:
+            users.setdefault(link.target, []).append(link.source)
+    queue = [root, *stopped]
+    while queue:
+        by_use = waiting.intersection(users.get(queue.pop(), ()))
         stopped |= by_use
         waiting -= by_use
+        queue.extend(by_use)
     return sorted(stopped)
 
 
@@ -293,10 +309,11 @@ def build_readiness(
             f"{', '.join(s.upper() for s in schemas)}. PixelVyne does not treat another schema as the upload "
             "schema: check ORACLE_USER, or map those schemas in the project's schema map"))
 
-    for cycle in graph.cycles:
+    for cycle in graph.cycles:                 # each member has its own finding, so a long cycle names them all
+        detail = "in a dependency cycle: " + listed([*cycle, cycle[0]], " -> ")
         for object_id in cycle:
             findings.append(_finding(FindingCode.DEPENDENCY_CYCLE, by_id[object_id], locations.get(object_id),
-                                     None, None, "in a dependency cycle: " + " -> ".join([*cycle, cycle[0]])))
+                                     None, None, detail))
 
     entries = []
     for obj in objects:
