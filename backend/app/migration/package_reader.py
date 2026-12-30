@@ -169,6 +169,7 @@ class World:
         self.schemas: dict[str, dict[str, list[IRObject]]] = defaultdict(lambda: defaultdict(list))
         self.package_specs: dict[str, tuple[str, str] | None] = {}      # package id -> (source, masked) of the spec
         self._read: dict[str, object] = {}
+        self.tables: dict[str, object] = {}                             # package_ddl's, by object id
         for obj in objects:
             if obj.package is None and obj.type is not ObjectType.TRIGGER:
                 self.schemas[parse_object_id(obj.object_id).schema.upper()][_declared_name(obj)].append(obj)
@@ -1479,7 +1480,7 @@ class Reader(_Tokens):
             self.fail(f"{self.word()} is not a sequence PixelVyne can find")
         from app.migration.package_ddl import check_sequence
 
-        self.world.once(found.object_id, self.at[self.i], f"sequence {found.name}", lambda: check_sequence(found))
+        self.world.once(found.object_id, self.at[self.i], f"sequence {found.name}", lambda: check_sequence(self.world, found))
         self.i += k + 1
         return True
 

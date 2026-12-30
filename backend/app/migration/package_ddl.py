@@ -9,20 +9,37 @@ from __future__ import annotations
 
 import re
 from collections.abc import Iterable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass, field
 
 from app.contracts import IRObject, ObjectType, default_schema, parse_object_id
 from app.config import settings
 from app.migration.features import mask_oracle
-from app.migration.package_reader import NotUnderstood, World, _declared_name, _Tokens, canonical
+from app.migration.package_reader import (
+    FLAG,
+    PLAIN,
+    NotUnderstood,
+    Query,
+    Reader,
+    Source,
+    Type,
+    World,
+    _declared_name,
+    _finished,
+    _Tokens,
+    canonical,
+)
 
 _NAME = r'(?:"[^"]+"|[\w$#]+)'
 _PATH = rf"(?P<name>{_NAME}(?:\s*\.\s*{_NAME})?)"
 _CHANGE = re.compile(
-    rf"(?:^|;)[ \t]*(?P<what>DROP\s+(?P<kind>TABLE|SEQUENCE|(?:MATERIALIZED\s+)?VIEW|FUNCTION|PROCEDURE|"
+    rf"(?:^|;)[ \t]*(?P<what>DROP\s+(?P<kind>USER|TABLE|SEQUENCE|(?:MATERIALIZED\s+)?VIEW|FUNCTION|PROCEDURE|"
     rf"PACKAGE(?:\s+BODY)?)\s+(?:IF\s+EXISTS\s+)?|ALTER\s+TABLE\s+(?:IF\s+EXISTS\s+)?|RENAME\s+)(?<=[\s]){_PATH}"
     r"(?P<rest>[^;]*?)(?=;|^[ \t]*/[ \t]*$|\Z)", re.I | re.M)
-_COMMAND_LINE = re.compile(r"^[ \t]*(?:REM(?:ARK)?|PRO(?:M(?:P(?:T)?)?)?)(?=[ \t]|$)[^\n]*", re.I | re.M)
+#: A comment or string, in which such a line is none, or a line that SQL*Plus only shows or skips.
+_COMMAND_LINE = re.compile(
+    r"/\*.*?\*/|--[^\n]*|(?<![\w$#])n?q'(?:\[.*?\]|\{.*?\}|\(.*?\)|<.*?>|(?P<mark>[^\s\[{(<]).*?(?P=mark))'|'[^']*'|"
+    r"(?P<line>^[ \t]*(?:REM(?:ARK)?|PRO(?:M(?:P(?:T)?)?)?)(?=[ \t]|$)[^\n]*)", re.I | re.M | re.S)
 _CREATE = re.compile(r"^[ \t]*CREATE\b", re.I | re.M)
 
 #: Words SQL takes for itself: no column can have one as its name without quotes.
@@ -34,16 +51,29 @@ _SQL_RESERVED = frozenset("""
     OPTION OR ORDER PCTFREE PRIOR PUBLIC RAW RENAME RESOURCE REVOKE ROW ROWID ROWNUM ROWS SELECT SESSION SET SHARE SIZE
     SMALLINT START SUCCESSFUL SYNONYM SYSDATE TABLE THEN TO TRIGGER UID UNION UNIQUE UPDATE USER VALIDATE VALUES VARCHAR
     VARCHAR2 VIEW WHENEVER WHERE WITH""".split())
-#: Column types: name -> (a size is needed, the largest size or None when it takes none).
-_TYPES = {"NUMBER": (False, 38), "NUMERIC": (False, 38), "DECIMAL": (False, 38), "DEC": (False, 38), "FLOAT": (False, 126),
-          "INTEGER": (False, None), "INT": (False, None), "SMALLINT": (False, None), "REAL": (False, None),
-          "VARCHAR2": (True, 4000), "VARCHAR": (True, 4000), "NVARCHAR2": (True, 2000), "CHAR": (False, 2000),
-          "NCHAR": (False, 1000), "RAW": (True, 2000), "DATE": (False, None), "TIMESTAMP": (False, 9), "CLOB": (False, None),
-          "NCLOB": (False, None), "BLOB": (False, None), "BINARY_FLOAT": (False, None), "BINARY_DOUBLE": (False, None),
-          "ROWID": (False, None), "UROWID": (False, 4000), "XMLTYPE": (False, None)}
-_AFTER_TYPE = frozenset("DEFAULT NOT NULL CONSTRAINT PRIMARY UNIQUE CHECK REFERENCES GENERATED AS ENABLE DISABLE VISIBLE "
-                        "SORT COLLATE ENCRYPT".split())
+#: Column types: name -> (a size is needed, the largest size or None when it takes none, what a key compares).
+_TYPES = {**dict.fromkeys(("NUMBER", "NUMERIC", "DECIMAL", "DEC"), (False, 38, "number")), "FLOAT": (False, 126, "number"),
+          **dict.fromkeys(("INTEGER", "INT", "SMALLINT", "REAL"), (False, None, "number")),
+          "VARCHAR2": (True, 4000, "varchar2"), "VARCHAR": (True, 4000, "varchar2"), "NVARCHAR2": (True, 2000, "nvarchar2"),
+          "CHAR": (False, 2000, "char"), "CHARACTER": (False, 2000, "char"), "NCHAR": (False, 1000, "nchar"),
+          "RAW": (True, 2000, "raw"), "DATE": (False, None, "date"), "TIMESTAMP": (False, 9, "timestamp"),
+          "BINARY_FLOAT": (False, None, "binary_float"), "BINARY_DOUBLE": (False, None, "binary_double"),
+          "ROWID": (False, None, "rowid"), "UROWID": (False, 4000, "rowid"),
+          **dict.fromkeys(("CLOB", "NCLOB", "BLOB", "XMLTYPE"), (False, None, "none"))}
 _CONSTRAINT = frozenset("CONSTRAINT PRIMARY FOREIGN UNIQUE CHECK SUPPLEMENTAL".split())
+#: More functions of a CHECK, a DEFAULT or a virtual column than package code is read with: (fewest, most arguments).
+_FUNCTIONS = {"REGEXP_SUBSTR": (2, 6), "REGEXP_REPLACE": (2, 6), "REGEXP_INSTR": (2, 7), "REGEXP_COUNT": (2, 4), "LENGTHB": (1, 1),
+              "BITAND": (2, 2), "RAWTOHEX": (1, 1), "HEXTORAW": (1, 1), "ORA_HASH": (1, 3), "STANDARD_HASH": (1, 2),
+              "NUMTODSINTERVAL": (2, 2), "NUMTOYMINTERVAL": (2, 2)}
+#: They change from call to call, so only a DEFAULT can have them. None: written without brackets.
+_ONLY_DEFAULT = {"SYS_GUID": (0, 0), "EMPTY_CLOB": (0, 0), "EMPTY_BLOB": (0, 0), "SYS_CONTEXT": (2, 3), "USERENV": (1, 1),
+                 **dict.fromkeys(("SYSDATE", "SYSTIMESTAMP", "USER", "UID", "CURRENT_DATE", "CURRENT_TIMESTAMP", "LOCALTIMESTAMP",
+                                  "SESSIONTIMEZONE", "DBTIMEZONE"), None)}
+#: Options of a table or index that say where and how it is stored, by how they go on.
+_NUMBER_AFTER = frozenset("PCTFREE PCTUSED INITRANS MAXTRANS".split())
+_ALONE = frozenset("LOGGING NOLOGGING NOCOMPRESS CACHE NOCACHE NOPARALLEL MONITORING NOMONITORING ROWDEPENDENCIES "
+                   "NOROWDEPENDENCIES REVERSE NOSORT SORT ONLINE".split())
+_LARGEST = 10 ** 28 - 1                                                     # of a sequence
 
 
 @dataclass
@@ -51,8 +81,8 @@ class Changes:
     """What the scripts do to uploaded objects after their CREATE."""
 
     lost: dict[str, str] = field(default_factory=dict)                      # object id -> the statement, for people
-    columns: dict[str, list[str]] = field(default_factory=dict)             # table id -> columns added, in order
-    keys: dict[str, list[tuple[bool, tuple[str, ...]]]] = field(default_factory=dict)      # (primary?, its columns)
+    added: dict[str, list[tuple[str, str]]] = field(default_factory=dict)   # table id -> (what follows ALTER TABLE t, the statement)
+    modified: set[str] = field(default_factory=set)                         # tables with a column of another type now
 
 
 def changes(sources: Mapping[str, str], objects: Iterable[IRObject], locations: Mapping[str, object]) -> Changes:
@@ -64,7 +94,7 @@ def changes(sources: Mapping[str, str], objects: Iterable[IRObject], locations: 
             named.setdefault(_declared_name(obj), []).append(obj)
     own = default_schema(settings.ORACLE_USER)
     for file, content in sources.items():
-        text = _COMMAND_LINE.sub(lambda m: " " * len(m.group()), content)
+        text = _COMMAND_LINE.sub(lambda m: " " * len(m.group()) if m["line"] else m.group(), content)
         try:
             masked = mask_oracle(text, keep_positions=True)
         except ValueError as exc:                             # nobody can say what it changes
@@ -74,12 +104,18 @@ def changes(sources: Mapping[str, str], objects: Iterable[IRObject], locations: 
             path = [canonical(p) for p in re.findall(_NAME, match["name"])]
             what = " ".join(match["what"].upper().split())
             kind = (match["kind"] or "TABLE").upper().split()
+            line = masked.count("\n", 0, match.start("what")) + 1
+            if kind == ["USER"]:
+                for obj in (o for same in named.values() for o in same if parse_object_id(o.object_id).schema == path[-1].lower()):
+                    place = locations.get(obj.object_id)
+                    if place is None or place.file != file or line >= place.line:
+                        found.lost.setdefault(obj.object_id, f"{file} line {line} has {what} {match['name']}")
+                continue
             wanted = {ObjectType.PACKAGE if "PACKAGE" in kind else ObjectType(kind[-1].lower())}
             if what == "RENAME":
                 if not re.match(r"\s+TO\b", match["rest"], re.I):
                     continue
                 wanted |= {ObjectType.VIEW, ObjectType.SEQUENCE}
-            line = masked.count("\n", 0, match.start("what")) + 1
             candidates = [o for o in named.get(path[-1], ()) if o.type in wanted]
             schema = path[0].lower() if len(path) == 2 else own
             exact = [o for o in candidates if parse_object_id(o.object_id).schema == schema]
@@ -88,20 +124,18 @@ def changes(sources: Mapping[str, str], objects: Iterable[IRObject], locations: 
                 if place is not None and place.file == file and line < place.line:
                     continue
                 said = f"{file} line {line} has {what} {match['name']}"
-                if not what.startswith("ALTER"):
+                rest = text[match.start("rest"):match.end("rest")]
+                said = f"{said} {' '.join(match['rest'].split())[:60]}" if what.startswith("ALTER") else said
+                if not what.startswith("ALTER") or not _altered(rest, match["rest"], said, obj.object_id, found):
                     found.lost.setdefault(obj.object_id, said)
-                elif not _altered(match["rest"], obj.object_id, found):
-                    found.lost.setdefault(obj.object_id, f"{said} {' '.join(match['rest'].split())[:60]}")
     return found
 
 
-def _altered(rest: str, table: str, found: Changes) -> bool:
-    """Notes the columns and keys an ALTER TABLE adds; False when it takes a column away or is not understood."""
-    words = _Tokens(rest, rest)
-    up, depth = words.up, 0
-    for i, word in enumerate(up):
+def _altered(source: str, masked: str, said: str, table: str, found: Changes) -> bool:
+    """Notes an ALTER TABLE that adds or modifies something; False when it takes a column away."""
+    up, depth = _Tokens(source, masked).up, 0
+    for word, following in zip(up, [*up[1:], ""], strict=True):
         depth += (word == "(") - (word == ")")
-        following = up[i + 1] if i + 1 < len(up) else ""
         if word in ("UNUSED", "INVISIBLE", "VISIBLE"):
             return False
         if depth:
@@ -110,219 +144,648 @@ def _altered(rest: str, table: str, found: Changes) -> bool:
             return False
         if word == "DROP" and following not in ("CONSTRAINT", "PRIMARY", "UNIQUE", "PARTITION", "SUBPARTITION", "SUPPLEMENTAL"):
             return False
-        if word == "ADD" and following not in ("PARTITION", "SUBPARTITION", "SUPPLEMENTAL"):
-            for first, last in _parts(up, i + 1):
-                key = _key(words, first, last)
-                if key is not None:
-                    found.keys.setdefault(table, []).append(key)
-                if up[first] in _CONSTRAINT:
-                    continue
-                name = words.raw[first]
-                if name.upper() in _SQL_RESERVED or not re.fullmatch(_NAME, name) or last - first < 2:
-                    return False
-                found.columns.setdefault(table, []).append(canonical(name))
+        if word == "MODIFY" and following not in ("CONSTRAINT", "PRIMARY", "UNIQUE", "PARTITION", "SUBPARTITION"):
+            found.modified.add(table)
+        if word == "ADD" and following not in ("PARTITION", "SUBPARTITION", "SUPPLEMENTAL") and \
+                (source, said) not in found.added.setdefault(table, []):
+            found.added[table].append((source, said))
     return True
 
 
-def _parts(up: list[str], i: int) -> list[tuple[int, int]]:
-    """The comma-separated parts of the brackets at ``i``, or the one part that starts there."""
-    if i >= len(up):
-        return []
-    if up[i] != "(":
-        depth, k = 0, i
-        while k < len(up) and (depth or k == i or up[k] not in ("ADD", "DROP", "RENAME", "/")):
-            depth += (up[k] == "(") - (up[k] == ")")
-            k += 1
-        return [(i, k)]
-    depth, start, found = 0, i + 1, []
+# ---------------------------------------------------------------- one table
+
+
+@dataclass
+class Table:
+    columns: list[str] = field(default_factory=list)
+    types: dict[str, str | None] = field(default_factory=dict)              # what a key compares; None: not known
+    virtual: set[str] = field(default_factory=set)
+    keys: list[tuple[bool, tuple[str, ...], bool]] = field(default_factory=list)      # (primary?, its columns, enabled?)
+    names: set[str] = field(default_factory=set)                            # of its constraints
+    identity: bool = False
+    foreign: list[tuple[tuple[str, ...], list[str], tuple[str, ...] | None]] = field(default_factory=list)
+
+
+class _Definition(Reader):
+    """Reads the columns, constraints and options of a table. Each place has a list of what may stand there."""
+
+    def __init__(self, world: World, obj: IRObject, source: str, table: Table):
+        try:
+            masked = mask_oracle(source, keep_positions=True)
+        except ValueError as exc:
+            raise NotUnderstood(0, f"it cannot be read ({exc})") from None
+        super().__init__(world, parse_object_id(obj.object_id).schema.upper(), source, masked)
+        self.table_read = table
+        self.default = False                                   # reading a DEFAULT
+
+    def one_of(self, *words: str) -> bool:
+        return any(self.accept(*w.split()) for w in words)
+
+    def free_name(self, what: str = "a name") -> str:
+        """The name of a column, constraint, tablespace, ...: Oracle's own rule, without the 30 characters of the reader."""
+        word = self.raw[self.i] if self.i < len(self.raw) else ""
+        if not re.fullmatch(_NAME, word) or word[0] != '"' and (not word[0].isalpha() or word.upper() in _SQL_RESERVED):
+            self.expected(what)
+        if len(canonical(word).encode()) > 128:
+            self.fail(f"{word[:20]}... is too long for a name")
+        self.i += 1
+        return canonical(word)
+
+    def path(self) -> list[str]:
+        found = [self.free_name()]
+        if self.accept("."):
+            found.append(self.free_name())
+        return found
+
+    def listed(self) -> tuple[str, ...]:
+        """The names in brackets, each once."""
+        self.expect("(")
+        found = [self.free_name("a column")]
+        while self.accept(","):
+            found.append(self.free_name("a column"))
+        self.expect(")")
+        if len(set(found)) != len(found):
+            self.fail("a column is listed twice")
+        return tuple(found)
+
+    def brackets(self, first: str = "") -> None:
+        """Skips what stands in brackets; ``first`` must start every item of it."""
+        self.expect("(")
+        depth, item = 1, True
+        while depth:
+            if not self.word():
+                self.expected(")")
+            if item and first and self.word() != first:
+                self.expected(first)
+            depth += (self.word() == "(") - (self.word() == ")")
+            item = depth == 1 and self.word() == ","
+            self.i += 1
+
+    # -- columns and constraints
+
+    def items(self) -> int:
+        """The columns and constraints in brackets, or the one that stands here; the number of columns among them."""
+        table, inside = self.table_read, self.accept("(")
+        starts = [first for first, last in _parts(self.up, self.i, inside) if first < last]
+        added = [canonical(self.raw[i]) for i in starts if self.up[i] not in _CONSTRAINT]
+        if not set(added).isdisjoint(table.columns) or len(set(added)) != len(added):
+            self.fail("it has two columns of one name")
+        table.columns += added
+        table.virtual |= {canonical(self.raw[first]) for first, last in _parts(self.up, self.i, inside)
+                          if self.up[first] not in _CONSTRAINT and _is_virtual(self.up[first:last])}
+        while True:
+            if self.word() in _CONSTRAINT:
+                self.constraint(None)
+            else:
+                self.column_definition()
+            if not inside or not self.accept(","):
+                break
+        if inside:
+            self.expect(")")
+        return len(added)
+
+    def column_definition(self) -> None:
+        table = self.table_read
+        name = self.free_name("the name of a column")
+        virtual = name in table.virtual
+        table.types[name] = None if self.word() in ("AS", "GENERATED") and virtual else self.column_type(name)
+        value, null = None, None
+        while self.word() not in (",", ")", ""):
+            if self.word() == "DEFAULT" or self.word() == "GENERATED" or self.word() == "AS":
+                if value is not None:
+                    self.expected("one value")
+                value = self.word()
+                self.column_value(name)
+            elif self.word() == "NULL" or self.up[self.i:self.i + 2] == ["NOT", "NULL"]:
+                null = self.nullable(null)
+            elif self.word() in _CONSTRAINT or self.word() == "REFERENCES":
+                if self.up[self.i:self.i + 1] == ["CONSTRAINT"] and (self.word(2) == "NULL" or self.word(2) == "NOT"):
+                    self.i += 1
+                    self.constraint_name()
+                    null = self.nullable(null)
+                else:
+                    self.constraint(name)
+            elif self.accept("COLLATE"):
+                self.free_name()
+            elif self.accept("ENCRYPT"):
+                if self.accept("USING"):
+                    self.a_text()
+                self.one_of("NO SALT", "SALT")
+            elif not self.one_of("SORT", "VISIBLE"):
+                if self.word() in ("ADD", "MODIFY", "DROP", "LOB"):       # the next clause of ALTER TABLE t ADD c ...
+                    return
+                self.expected(f"nothing more about column {name}")
+
+    def a_text(self) -> None:
+        if not self.word().startswith("'"):
+            self.expected("a text")
+        self.i += 1
+
+    def nullable(self, before: bool | None) -> bool:
+        if before is not None:
+            self.fail("NULL or NOT NULL stands twice")
+        found = not self.accept("NOT")
+        self.expect("NULL")
+        self.state()
+        return found
+
+    def column_type(self, name: str) -> str:
+        first, word = self.i, self.word()
+        if self.accept("INTERVAL"):
+            if self.accept("YEAR"):
+                self.size(0, 9)
+                self.expect("TO", "MONTH")
+                return "interval year"
+            self.expect("DAY")
+            self.size(0, 9)
+            self.expect("TO", "SECOND")
+            self.size(0, 9)
+            return "interval day"
+        if self.accept("DOUBLE", "PRECISION"):
+            return "number"
+        if word in ("SYS", '"SYS"') and self.word(1) == "." and canonical(self.raw[self.i + 2]) == "XMLTYPE":
+            self.i += 3
+            return "none"
+        if word not in _TYPES:
+            self.fail(f"the type of column {name} is not understood")
+        needed, most, group = _TYPES[word]
+        self.i += 1
+        if group == "char" and self.accept("VARYING"):
+            needed, most, group = _TYPES["VARCHAR2"]
+        if self.word() == "(" and most is None or self.word() != "(" and needed:
+            self.fail(f"column {name} " + ("needs a length" if needed else "cannot have a size"), first)
+        if self.accept("("):
+            decimals = word in ("NUMBER", "NUMERIC", "DECIMAL", "DEC")
+            if not (decimals and self.accept("*")):
+                self.whole_number(0 if word == "TIMESTAMP" else 1, most)
+            if decimals and self.accept(","):
+                self.whole_number(-84, 127)
+            if group in ("char", "varchar2"):
+                self.one_of("CHAR", "BYTE")
+            self.expect(")")
+        if word == "TIMESTAMP" and self.accept("WITH"):
+            local = self.accept("LOCAL")
+            self.expect("TIME", "ZONE")
+            return "timestamp local" if local else "none"
+        return group
+
+    def size(self, least: int, most: int) -> None:
+        if self.accept("("):
+            self.whole_number(least, most)
+            self.expect(")")
+
+    def column_value(self, name: str) -> None:
+        """DEFAULT ..., GENERATED ... AS IDENTITY, or AS (...) of a virtual column."""
+        table = self.table_read
+        if self.accept("DEFAULT"):
+            if self.accept("ON", "NULL") and self.accept("FOR", "INSERT") and not self.accept("ONLY"):
+                self.expect("AND", "UPDATE")
+            self.default = True
+            self.queries = [Query([], clause="DEFAULT")]
+            if not self.sequence_value(",", ")", "", "NOT", "NULL", "CONSTRAINT", "PRIMARY", "UNIQUE", "CHECK", "REFERENCES"):
+                self.plain()
+            self.queries, self.default = [], False
+            return
+        generated = self.accept("GENERATED")
+        always = generated and not self.accept("BY", "DEFAULT")
+        if always:
+            self.accept("ALWAYS")
+        elif generated:
+            self.accept("ON", "NULL")
+        self.expect("AS")
+        if generated and self.accept("IDENTITY"):
+            if table.identity or table.types[name] != "number":
+                self.fail("only one column, and that a number, can be an identity")
+            table.identity = True
+            inside = self.accept("(")
+            _sequence_options(self, identity=True)
+            if inside:
+                self.expect(")")
+            return
+        if generated and not always:
+            self.expected("IDENTITY")
+        self.rule([c for c in table.columns if c not in table.virtual], self.plain)
+        self.accept("VIRTUAL")
+
+    def rule(self, columns: Iterable[str], read) -> None:
+        """An expression in brackets that sees these columns only."""
+        self.expect("(")
+        self.queries = [Query([Source(None, None, tuple(columns))], clause="CHECK")]
+        read()
+        self.queries = []
+        self.expect(")")
+
+    def constraint_name(self) -> None:
+        name = self.free_name("the name of a constraint")
+        if name in self.table_read.names:
+            self.fail(f"two constraints are called {name}")
+        self.table_read.names.add(name)
+
+    def constraint(self, column: str | None) -> None:
+        """A constraint of ``column``, or of the table."""
+        table = self.table_read
+        if self.accept("SUPPLEMENTAL"):
+            self.expect("LOG")
+            if self.accept("DATA"):
+                self.brackets()
+                self.expect("COLUMNS")
+            else:
+                self.expect("GROUP")
+                self.free_name()
+                self.brackets()
+                self.accept("ALWAYS")
+            return
+        if self.accept("CONSTRAINT"):
+            self.constraint_name()
+        if self.accept("CHECK"):
+            self.rule(table.columns if column is None else [column], self.condition)
+            self.state()
+            return
+        primary = self.accept("PRIMARY", "KEY")
+        if primary or self.accept("UNIQUE"):
+            used = self.known(self.listed()) if column is None else (column,)
+            if any(table.types.get(c) == "none" for c in used):
+                self.fail("a key cannot have a column of this type")
+            if primary and any(k[0] for k in table.keys):
+                self.fail("it has two primary keys")
+            if any(k[1] == used for k in table.keys):
+                self.fail("it has two keys of the same columns")
+            table.keys.append((primary, used, self.state()))
+            return
+        if column is None:
+            self.expect("FOREIGN", "KEY")
+        used = self.known(self.listed()) if column is None else (column,)
+        self.expect("REFERENCES")
+        path = self.path()
+        table.foreign.append((used, path, self.listed() if self.word() == "(" else None))
+        if self.accept("ON", "DELETE") and not self.one_of("CASCADE", "SET NULL"):
+            self.expected("CASCADE or SET NULL")
+        self.state()
+
+    def known(self, used: tuple[str, ...]) -> tuple[str, ...]:
+        if not set(used) <= set(self.table_read.columns):
+            self.fail("a key names a column that the table does not have")
+        return used
+
+    def state(self) -> bool:
+        """What can follow a constraint. False when it is disabled."""
+        enabled, seen = True, set()
+        while True:
+            word = self.word()
+            if self.one_of("NOT DEFERRABLE", "DEFERRABLE"):
+                kind = "deferrable"
+            elif self.one_of("INITIALLY IMMEDIATE", "INITIALLY DEFERRED"):
+                kind = "initially"
+            elif self.one_of("RELY", "NORELY"):
+                kind = "rely"
+            elif self.one_of("ENABLE", "DISABLE"):
+                kind, enabled = "enable", word == "ENABLE"
+            elif self.one_of("VALIDATE", "NOVALIDATE"):
+                kind = "validate"
+            elif self.accept("USING", "INDEX"):
+                kind = "index"
+                if self.word() == "(":
+                    self.brackets("CREATE")
+                elif not self.stored() and self.word() not in (",", ")", "", ";", "/", "ENABLE", "DISABLE", "RELY", "NORELY"):
+                    self.path()
+                while self.stored():
+                    pass
+            else:
+                return enabled
+            if kind in seen:
+                self.fail(f"{word} stands twice")
+            seen.add(kind)
+
+    # -- expressions: no query, no function of the upload
+
+    def subquery(self) -> None:
+        self.fail("a query cannot stand here")
+
+    def routines(self, parts: list[str], written: str, i: int):
+        self.fail(f"{written} is no column of the table and no function PixelVyne knows here", i)
+
+    def predicate(self) -> Type:
+        first = self.i
+        if self.accept("REGEXP_LIKE"):
+            self.plain_arguments("REGEXP_LIKE", 2, 3, first)
+            return FLAG
+        if self.word(1) == "IS" and "JSON" in (self.word(2), self.word(3)) and self.column():
+            self.i += 1
+            self.accept("NOT")
+            self.expect("JSON")
+            self.one_of("STRICT", "LAX", "( STRICT )", "( LAX )")
+            if self.accept("WITH") or self.accept("WITHOUT"):
+                self.expect("UNIQUE", "KEYS")
+            return FLAG
+        return super().predicate()
+
+    def builtin(self, word: str, first: int) -> Type | None:
+        if word in _ONLY_DEFAULT or word == "ROWNUM":
+            if not self.default or word == "ROWNUM":
+                self.fail(f"{word} is not allowed here")
+            self.i += 1
+            counts = _ONLY_DEFAULT[word]
+            if counts == (0, 0):
+                self.expect("(", ")")
+            elif counts:
+                self.plain_arguments(word, *counts, first)
+            elif self.word() == "(":
+                self.expected(f"no brackets after {word}")
+            return PLAIN
+        if word in _FUNCTIONS and self.word(1) == "(":
+            self.i += 1
+            self.plain_arguments(word, *_FUNCTIONS[word], first)
+            return PLAIN
+        return super().builtin(word, first)
+
+    # -- what follows the columns
+
+    def stored(self) -> bool:
+        """One option that says where and how a table or index is stored."""
+        word = self.word()
+        if word in _NUMBER_AFTER:
+            self.i += 1
+            self.whole_number(0, 255)
+        elif word in _ALONE:
+            self.i += 1
+        elif self.accept("TABLESPACE"):
+            self.free_name("a tablespace")
+        elif self.accept("STORAGE"):
+            self.brackets()
+        elif self.accept("PARALLEL"):
+            if self.word().isdigit():
+                self.i += 1
+        elif self.accept("COMPRESS"):
+            if self.word().isdigit():
+                self.i += 1
+            elif self.accept("FOR") and not self.one_of("OLTP", "ALL OPERATIONS", "DIRECT_LOAD OPERATIONS", "QUERY LOW",
+                                                        "QUERY HIGH", "ARCHIVE LOW", "ARCHIVE HIGH"):
+                self.expected("a kind of compression")
+            else:
+                self.accept("BASIC")
+        else:
+            return self.one_of("COMPUTE STATISTICS", "LOCAL")
+        return True
+
+    def options(self) -> None:
+        """What may follow the closing bracket of the columns, up to the end of the statement."""
+        table = self.table_read
+        while self.word() not in ("", ";", "/"):
+            if self.one_of("SEGMENT CREATION IMMEDIATE", "SEGMENT CREATION DEFERRED", "ENABLE ROW MOVEMENT",
+                           "DISABLE ROW MOVEMENT", "ORGANIZATION HEAP", "READ WRITE", "NO INMEMORY", "INMEMORY", "INDEXING ON",
+                           "INDEXING OFF", "NO FLASHBACK ARCHIVE", "ROW STORE COMPRESS ADVANCED", "ROW STORE COMPRESS BASIC",
+                           "ROW STORE COMPRESS", "ON COMMIT DELETE ROWS", "ON COMMIT PRESERVE ROWS"):
+                continue
+            if self.accept("ORGANIZATION", "INDEX"):
+                if not any(primary for primary, *_ in table.keys):
+                    self.fail("ORGANIZATION INDEX needs a primary key")
+            elif self.accept("DEFAULT", "COLLATION"):
+                self.free_name()
+            elif self.accept("LOB"):
+                self.known(self.listed())
+                self.expect("STORE", "AS")
+                self.stored_as()
+            elif self.accept("XMLTYPE"):
+                self.accept("COLUMN")
+                self.known((self.free_name("a column"),))
+                self.expect("STORE", "AS")
+                self.stored_as()
+            elif self.accept("PARTITION", "BY"):
+                self.partitions()
+            elif not self.stored():
+                self.expected("the end of the statement")
+
+    def stored_as(self) -> None:
+        kind = self.one_of("SECUREFILE", "BASICFILE")
+        kind = self.one_of("BINARY XML", "CLOB", "OBJECT RELATIONAL") or kind
+        if self.word() != "(" and (not kind or self.word(1) == "("):
+            self.free_name("the name of a segment")
+        if self.word() == "(":
+            self.brackets()
+        while self.one_of("ALLOW NONSCHEMA", "DISALLOW NONSCHEMA", "ALLOW ANYSCHEMA", "DISALLOW ANYSCHEMA"):
+            pass
+
+    def partitions(self) -> None:
+        """How the rows are divided. What each partition says of itself is not read."""
+        self.partition_columns()
+        if self.accept("INTERVAL"):
+            self.brackets()
+        if self.accept("SUBPARTITION", "BY"):
+            self.partition_columns()
+            if self.accept("SUBPARTITION", "TEMPLATE"):
+                self.brackets("SUBPARTITION")
+            elif self.accept("SUBPARTITIONS"):
+                self.whole_number(1, 1048575)
+        if self.accept("PARTITIONS"):
+            self.whole_number(1, 1048575)
+        else:
+            self.brackets("PARTITION")
+
+    def partition_columns(self) -> None:
+        if not self.one_of("RANGE", "LIST", "HASH"):
+            self.expected("RANGE, LIST or HASH")
+        self.known(self.listed())
+
+
+def _is_virtual(part: list[str]) -> bool:
+    depth = 0
+    for word, following in zip(part, part[1:], strict=False):
+        depth += (word == "(") - (word == ")")
+        if word == "AS" and not depth:
+            return following != "IDENTITY"
+    return False
+
+
+def _parts(up: list[str], i: int, inside: bool) -> list[tuple[int, int]]:
+    """The parts between commas from ``i`` to the end of the open bracket, or the one part that starts there."""
+    depth, start, found = 0, i, []
     for k in range(i, len(up)):
-        depth += (up[k] == "(") - (up[k] == ")")
-        if depth == 0 or depth == 1 and up[k] == ",":
+        if not depth and (up[k] == ")" or inside and up[k] == ","):
             found.append((start, k))
             start = k + 1
-        if depth == 0:
-            break
-    return found
+            if up[k] == ")":
+                return found
+        depth += (up[k] == "(") - (up[k] == ")")
+    return [*found, (start, len(up))] if start < len(up) else found
 
 
-def _listed(words: _Tokens, i: int) -> tuple[str, ...]:
-    """The names in the brackets at ``i``."""
-    if words.word(i) != "(":
-        raise NotUnderstood(0, "a key without its columns")
-    end = words.up.index(")", i) if ")" in words.up[i:] else i
-    names = words.raw[i + 1:end:2]
-    if not names or any(w != "," for w in words.up[i + 2:end:2]) or not all(re.fullmatch(_NAME, n) for n in names):
-        raise NotUnderstood(0, "the columns of a key cannot be read")
-    return tuple(canonical(n) for n in names)
-
-
-def _key(words: _Tokens, first: int, last: int) -> tuple[bool, tuple[str, ...]] | None:
-    """The primary or unique key a part of a CREATE or ALTER TABLE declares."""
-    at = first + 2 if words.up[first:first + 1] == ["CONSTRAINT"] else first
-    table_level = words.word(at) == "PRIMARY" or words.word(at) == "UNIQUE" or words.up[first] in _CONSTRAINT
-    if table_level:
-        if words.word(at) not in ("PRIMARY", "UNIQUE"):
-            return None
-        primary = words.word(at) == "PRIMARY"
-        try:
-            return primary, _listed(words, at + 1 + primary)
-        except NotUnderstood:
-            return None
-    marks = _outside(words, first + 1, last)
-    if "PRIMARY" in marks or "UNIQUE" in marks:
-        return "PRIMARY" in marks, (canonical(words.raw[first]),)
-    return None
-
-
-def _outside(words: _Tokens, first: int, last: int) -> list[str]:
-    """The words of a part that stand in no brackets."""
-    found, depth = [], 0
-    for k in range(first, last):
-        depth += (words.up[k] == "(") - (words.up[k] == ")")
-        if not depth:
-            found.append(words.up[k])
-    return found
-
-
-def _read(source: str) -> _Tokens:
+def _read(source: str) -> str:
     """The statement without the SQL*Plus lines that can stand before it."""
     start = _CREATE.search(source)
-    text = source[start.start():] if start else source
-    try:
-        return _Tokens(text, mask_oracle(text, keep_positions=True))
-    except ValueError as exc:
-        raise NotUnderstood(0, f"it cannot be read ({exc})") from None
+    return source[start.start():] if start else source
 
 
-def _definition(obj: IRObject) -> tuple[_Tokens, list[tuple[int, int]]]:
-    words = _read(obj.source_code)
-    if "(" not in words.up or "AS" in words.up[:words.up.index("(")]:
-        raise NotUnderstood(0, "its columns are not listed")
-    parts = _parts(words.up, words.up.index("("))
-    if any(first >= last for first, last in parts):
-        raise NotUnderstood(0, "a column is missing after a comma")
-    return words, parts
+def _table(world: World, obj: IRObject) -> Table:
+    """The table after its CREATE and every ALTER TABLE ... ADD. Its foreign keys are only noted."""
+    known = world.tables.get(obj.object_id)
+    if known is None:
+        try:
+            known = _table_of(world, obj)
+        except NotUnderstood as exc:
+            known = exc
+        world.tables[obj.object_id] = known
+    if isinstance(known, NotUnderstood):
+        raise known
+    return known
+
+
+def _table_of(world: World, obj: IRObject) -> Table:
+    table = Table()
+    reader = _Definition(world, obj, _read(obj.source_code), table)
+    reader.expect("CREATE")
+    reader.accept("GLOBAL", "TEMPORARY")
+    reader.expect("TABLE")
+    reader.path()
+    if reader.accept("SHARING", "="):
+        reader.one_of("METADATA", "NONE")
+    if reader.accept("DEFAULT", "COLLATION"):
+        reader.free_name()
+    if reader.word() != "(":
+        reader.fail("its columns are not listed")
+    reader.items()
+    reader.options()
+    reader.accept(";")
+    _finished(reader)
+    if not table.columns:
+        raise NotUnderstood(0, "it has no columns")
+    changes = world.changes
+    if changes is not None and obj.object_id in changes.modified:
+        table.types = dict.fromkeys(table.types)
+    for rest, said in changes.added.get(obj.object_id, []) if changes is not None else []:
+        after = deepcopy(table)
+        try:
+            columns = _add(_Definition(world, obj, rest, after))
+        except NotUnderstood as exc:
+            if _adds_columns(rest):
+                raise NotUnderstood(0, f"{said}: {exc.why}") from None
+            continue                                           # the table stays as it was, without the constraint
+        if not columns:
+            after.foreign = table.foreign
+        table = after
+    return table
+
+
+def _add(reader: _Definition) -> int:
+    """Reads the ADD clauses of an ALTER TABLE; the number of columns they add."""
+    columns, only = 0, True
+    while reader.word():
+        if reader.accept("ADD"):
+            columns += reader.items()
+            while reader.accept("LOB"):
+                reader.known(reader.listed())
+                reader.expect("STORE", "AS")
+                reader.stored_as()
+            if reader.word() not in ("", "ADD", "MODIFY", "DROP", "ENABLE", "DISABLE"):
+                reader.expected("the end of the statement")
+        else:
+            only = False
+            depth = 0
+            while reader.word() and (depth or reader.word() != "ADD"):
+                depth += (reader.word() == "(") - (reader.word() == ")")
+                reader.i += 1
+    if columns and not only:
+        reader.fail("only ADD is understood in a statement that adds a column")
+    return columns
+
+
+def _adds_columns(rest: str) -> bool:
+    """Whether an ALTER TABLE that is not understood may add a column."""
+    up = _Tokens(rest, mask_oracle(rest, keep_positions=True)).up
+    for i, word in enumerate(up):
+        if word == "ADD":
+            inside = up[i + 1:i + 2] == ["("]
+            if any(up[first] not in _CONSTRAINT for first, last in _parts(up, i + 1 + inside, inside) if first < last):
+                return True
+    return False
 
 
 def read_table(world: World, obj: IRObject) -> tuple[tuple[str, ...], frozenset[str]]:
     """(columns in order, the virtual ones) of a table that Oracle would create, as far as PixelVyne can tell."""
-    words, parts = _definition(obj)
-    names, virtual, primary = [], set(), 0
-    for first, last in parts:
-        key = _key(words, first, last)
-        primary += key is not None and key[0]
-        if words.up[first] in _CONSTRAINT:
-            continue
-        name = words.raw[first]
-        if not re.fullmatch(_NAME, name) or not (name[0] == '"' or name[0].isalpha()) or name.upper() in _SQL_RESERVED:
-            raise NotUnderstood(0, f"{name} cannot be the name of a column")
-        names.append(canonical(name))
-        if "AS" in words.up[first:last]:
-            virtual.add(canonical(name))
-        _column(words, first + 1, last)
-    added = world.changes.columns.get(obj.object_id, []) if world.changes else []
-    names += added
-    if len(names) == len(added) or len(set(names)) != len(names):
-        raise NotUnderstood(0, "its columns cannot be read")
-    if primary > 1:
-        raise NotUnderstood(0, "it has two primary keys")
-    for first, last in parts:
-        _constraint(world, obj, words, first, last, names)
-    return tuple(names), frozenset(virtual)
-
-
-def _column(words: _Tokens, i: int, last: int) -> None:
-    """The type of a column, and that only known words follow it."""
-    word = words.up[i] if i < last else ""
-    name = words.raw[i - 1]
-    if word in ("AS", "GENERATED"):
-        return
-    if word == "INTERVAL":
-        while i < last and words.up[i] not in _AFTER_TYPE:
-            if words.up[i] not in ("INTERVAL", "YEAR", "MONTH", "DAY", "SECOND", "TO", "(", ")") and not words.up[i].isdigit():
-                raise NotUnderstood(0, f"the type of column {name} is not understood")
-            i += 1
-    elif word == "DOUBLE" and i + 1 < last and words.up[i + 1] == "PRECISION":
-        i += 2
-    elif word in _TYPES:
-        needed, most = _TYPES[word]
-        i += 1
-        if i < last and words.up[i] == "(":
-            end = words.up.index(")", i)
-            size = " ".join(words.up[i + 1:end])
-            match = re.fullmatch(r"(\d+|\*)(?: , (- )?(\d+))?(?: (?:CHAR|BYTE))?", size)
-            number = word in ("NUMBER", "NUMERIC", "DECIMAL", "DEC")
-            if most is None or match is None or (match[1] == "*" or match[3]) and not number or \
-                    match[1] != "*" and not (0 if word == "TIMESTAMP" else 1) <= int(match[1]) <= most or \
-                    match[3] and not (-84 if match[2] else 0) <= int(match[3]) * (-1 if match[2] else 1) <= 127 or \
-                    size.endswith(("CHAR", "BYTE")) and word not in ("VARCHAR2", "VARCHAR", "CHAR"):
-                raise NotUnderstood(0, f"the size of column {name} is not understood")
-            i = end + 1
-        elif needed:
-            raise NotUnderstood(0, f"column {name} needs a length")
-        if word == "TIMESTAMP" and words.up[i:i + 1] == ["WITH"]:
-            i += 1 + (words.up[i + 1:i + 2] == ["LOCAL"])
-            if words.up[i:i + 2] != ["TIME", "ZONE"]:
-                raise NotUnderstood(0, f"the type of column {name} is not understood")
-            i += 2
-    else:
-        raise NotUnderstood(0, f"the type of column {name} is not understood")
-    if i < last and words.up[i] not in _AFTER_TYPE or "INVISIBLE" in _outside(words, i, last):
-        raise NotUnderstood(0, f"the definition of column {name} is not understood")
-
-
-def _constraint(world: World, obj: IRObject, words: _Tokens, first: int, last: int, names: list[str]) -> None:
-    """The keys of one part use columns of the table, and a foreign key another table's key."""
-    table_level = words.up[first] in _CONSTRAINT
-    at = first + 2 if words.up[first] == "CONSTRAINT" else first
-    used = (canonical(words.raw[first]),)
-    if table_level:
-        if words.word(at) not in ("PRIMARY", "UNIQUE", "FOREIGN"):
-            return
-        used = _listed(words, at + (1 if words.word(at) == "UNIQUE" else 2))
-        if len(set(used)) != len(used) or not set(used) <= set(names):
-            raise NotUnderstood(0, "a key names a column that the table does not have")
-    depth = 0
-    for k in range(first, last):
-        depth += (words.up[k] == "(") - (words.up[k] == ")")
-        if depth or words.up[k] != "REFERENCES" or k == first:
-            continue
-        path, k = [canonical(words.raw[k + 1])] if k + 1 < last else [""], k + 2
-        if k + 1 < last and words.up[k] == ".":
-            path, k = [*path, canonical(words.raw[k + 1])], k + 2
+    table = _table(world, obj)
+    for used, path, wanted in table.foreign:
+        written = ".".join(path).lower()
         schema = path[0] if len(path) == 2 else parse_object_id(obj.object_id).schema.upper()
         found = [o for o in world.find(schema, path[-1]) if o.type is ObjectType.TABLE]
         if len(found) != 1:
-            raise NotUnderstood(0, f"its foreign key uses table {'.'.join(path).lower()}, which the upload does not have")
-        keys = _keys(world, found[0])
-        wanted = _listed(words, k) if k < last and words.up[k] == "(" else None
-        if wanted is None:
-            fits = any(primary and len(columns) == len(used) for primary, columns in keys)
-        else:
-            fits = len(wanted) == len(used) and any(set(columns) == set(wanted) for _, columns in keys)
-        if not fits:
-            raise NotUnderstood(0, f"its foreign key fits no primary or unique key of table {'.'.join(path).lower()}")
+            raise NotUnderstood(0, f"its foreign key uses table {written}, which the upload does not have")
+        parent = _table(world, found[0])
+        keys = [columns for primary, columns, enabled in parent.keys if enabled and (primary or wanted is not None)]
+        columns = wanted if wanted is not None else keys[0] if keys else ()
+        if len(columns) != len(used) or not any(set(columns) == set(k) for k in keys):
+            raise NotUnderstood(0, f"its foreign key fits no primary or unique key of table {written}")
+        for mine, theirs in zip(used, columns, strict=True):
+            a, b = table.types.get(mine), parent.types.get(theirs)
+            if a is not None and b is not None and a != b:
+                raise NotUnderstood(0, f"its foreign key compares {mine.lower()} with a column of another type in table {written}")
+    return tuple(table.columns), frozenset(table.virtual)
 
 
-def _keys(world: World, obj: IRObject) -> list[tuple[bool, tuple[str, ...]]]:
-    words, parts = _definition(obj)
-    found = [key for first, last in parts if (key := _key(words, first, last)) is not None]
-    return found + (world.changes.keys.get(obj.object_id, []) if world.changes else [])
+# ---------------------------------------------------------------- one sequence
 
 
-def check_sequence(obj: IRObject) -> bool:
+def check_sequence(world: World, obj: IRObject) -> bool:
     """That Oracle would create the sequence: only known options, with values it takes."""
-    text = " ".join(_read(obj.source_code).up)
-    head = re.match(rf"CREATE SEQUENCE (?:IF NOT EXISTS )?{_NAME}(?: \. {_NAME})?", text)
-    options = text[head.end():] if head else "?"
-    seen = set()
-    while options.strip(" ;/"):
-        match = re.match(r" (?:(START WITH|INCREMENT BY|MAXVALUE|MINVALUE|CACHE) (- )?(\d+)|(NOMAXVALUE|NOMINVALUE|CYCLE|NOCYCLE"
-                         r"|NOCACHE|ORDER|NOORDER|KEEP|NOKEEP|GLOBAL|SESSION))(?= |$)", options)
-        name = (match[1] or match[4]).removeprefix("NO") if match else None
-        if match is None or name in seen or len((match[3] or "").lstrip("0")) > 27 or \
-                name == "INCREMENT BY" and int(match[3]) == 0 or match[1] == "CACHE" and (match[2] or int(match[3]) < 2):
-            raise NotUnderstood(0, "its options are not understood")
-        seen.add(name)
-        options = options[match.end():]
+    reader = _Definition(world, obj, _read(obj.source_code), Table())
+    reader.expect("CREATE", "SEQUENCE")
+    reader.path()
+    if reader.accept("SHARING", "=") and not reader.one_of("METADATA", "DATA", "NONE"):
+        reader.expected("METADATA, DATA or NONE")
+    _sequence_options(reader)
+    reader.accept(";")
+    _finished(reader)
     return True
+
+
+def _sequence_options(reader: _Definition, identity: bool = False) -> None:
+    """The options of a sequence or an identity column, and that their values fit together."""
+    given: dict[str, int | None] = {}
+
+    def once(name: str, value: int | None = None) -> None:
+        if name in given:
+            reader.fail(f"{name} stands twice")
+        given[name] = value
+
+    def number() -> int:
+        reader.accept("+")
+        return reader.whole_number(-_LARGEST, _LARGEST)
+
+    first = reader.i
+    while True:
+        if reader.accept("START", "WITH"):
+            once("START", None if identity and reader.accept("LIMIT", "VALUE") else number())
+        elif reader.accept("INCREMENT", "BY"):
+            once("INCREMENT", number())
+        elif reader.word() in ("MAXVALUE", "MINVALUE", "CACHE"):
+            reader.i += 1
+            once(reader.word(-1), number())
+        elif reader.word() in ("NOMAXVALUE", "NOMINVALUE", "NOCACHE"):
+            reader.i += 1
+            once(reader.word(-1)[2:])
+        elif reader.word() in ("CYCLE", "NOCYCLE", "ORDER", "NOORDER", "KEEP", "NOKEEP"):
+            reader.i += 1
+            once(reader.word(-1).removeprefix("NO"), int(not reader.word(-1).startswith("NO")))
+        elif not identity and reader.word() in ("GLOBAL", "SESSION"):
+            reader.i += 1
+            once("GLOBAL or SESSION")
+        elif reader.accept("NOSCALE") or reader.accept("SCALE"):
+            if reader.word(-1) == "SCALE":
+                reader.one_of("EXTEND", "NOEXTEND")
+            once("SCALE")
+        elif reader.accept("NOPARTITION"):
+            once("PARTITION")
+        else:
+            break
+    step = given.get("INCREMENT", 1)
+    low, high = given.get("MINVALUE"), given.get("MAXVALUE")
+    least = low if low is not None else 1 if step > 0 else 1 - 10 ** 27
+    most = high if high is not None else _LARGEST if step > 0 else -1
+    start = given.get("START")
+    cache = given.get("CACHE", 20)
+    if step == 0 or least >= most or abs(step) >= most - least or start is not None and not least <= start <= most or \
+            cache is not None and cache < 2:
+        reader.fail("its values do not fit together", first)
+    if given.get("CYCLE"):
+        if (high if step > 0 else low) is None:
+            reader.fail("CYCLE needs a last value", first)
+        if cache is not None and cache > -((least - most) // abs(step)):
+            reader.fail("it keeps more values than one cycle has", first)
