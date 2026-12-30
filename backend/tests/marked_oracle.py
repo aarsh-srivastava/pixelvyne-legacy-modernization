@@ -8,7 +8,7 @@ class MarkerCursor:
         self.marked = marked
 
     def execute(self, sql, **binds):
-        assert "user_tables" in sql and binds == {"t": "PV_DISPOSABLE_COPY"}, sql
+        assert "user_tables" in sql and "'CURRENT_SCHEMA') = USER" in sql and binds == {"t": "PV_DISPOSABLE_COPY"}, sql
 
     def fetchone(self):
         return (1 if self.marked else 0,)
