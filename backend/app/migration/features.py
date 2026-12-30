@@ -706,12 +706,13 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
 
 
 #: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
-#: cursor FOR a string or a variable (_opens_for_text). The parser deletes a one-line block comment without
-#: leaving a space (remove_comments), so "EXECUTE/*c*/IMMEDIATE" reaches us as "EXECUTEIMMEDIATE",
-#: "BEGIN/*c*/OPEN" as "BEGINOPEN" and "FOR/*c*/v_sql" as "FORv_sql": all are matched (28 Dec).
+#: cursor FOR a string or a variable (_opens_for_text). The parser used to delete a one-line block comment
+#: without leaving a space, so "EXECUTE/*c*/IMMEDIATE" reached us as "EXECUTEIMMEDIATE", "BEGIN/*c*/OPEN" as
+#: "BEGINOPEN" and "FOR/*c*/v_sql" as "FORv_sql". remove_comments now leaves a space there, and the glued
+#: forms are still matched, so source text glued that way (hand-built, or kept from before) still counts.
 _DYNAMIC_SQL = re.compile(r"EXECUTE\s*IMMEDIATE", re.I)
 
-#: Where a statement can start: after a non-word character, or glued to a keyword a removed comment left
+#: Where a statement can start: after a non-word character, or glued to a keyword a removed comment once left
 #: in front of it (BEGIN/*c*/OPEN, THEN/*c*/DBMS_SQL.PARSE, RETURN/*c*/DBMS_XMLGEN.GETXML).
 _STATEMENT_START = (r"(?:(?<![\w$#])|(?<=BEGIN)|(?<=THEN)|(?<=ELSE)|(?<=LOOP)|(?<=RETURN)|(?<=WHEN)|(?<=AND)"
                     r"|(?<=OR)|(?<=NOT)|(?<=IF))")
@@ -729,7 +730,7 @@ _LOOKAHEAD = 400            # a cursor reference is short: FOR is looked for onl
 def _opens_for_text(masked: str) -> bool:
     """Whether ``masked`` has OPEN cursor FOR something other than a static SELECT / WITH: a string, a
     variable or an expression, with any spacing (FOR v_sql, FOR(v_sql), FOR'...', FOR"V", across line
-    breaks and comments, also where a removed comment glued words: "FORv_sql", "rcFOR v_sql",
+    breaks and comments, also where a removed comment once glued words: "FORv_sql", "rcFOR v_sql",
     "OPENrc FOR", "BEGINOPEN rc FOR"). A FOR standing on its own decides; only without one is a FOR glued
     to a neighbour tried. A FOR inside one word (OPEN c_forecast) and a word that starts with OPEN and holds
     FOR (opened_for) do not count; each would need two removed comments. Linear: each OPEN looks only
@@ -756,7 +757,7 @@ def _opens_for_text(masked: str) -> bool:
 
 #: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
 #: (PL/SQL Web Toolkit), CTX_ (Oracle Text), HTMLDB_ and WWV_ (older APEX); also SYS. and quoted, with the
-#: member called; a letter may be glued in front, which a removed comment leaves after a keyword
+#: member called; a letter may be glued in front, which a removed comment once left after a keyword
 #: (SELECT/*c*/DBMS_XMLGEN..., WHILE/*c*/DBMS_SQL..., DEFAULT/*c*/DBMS_SQL...). Many run SQL text (DBMS_SQL,
 #: DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC, OWA_UTIL.CELLSPRINT,
 #: DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted

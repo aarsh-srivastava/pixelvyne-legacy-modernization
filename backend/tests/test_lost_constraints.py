@@ -126,7 +126,7 @@ def test_db_what_says_the_same_twice_is_no_difference():
 
 NO_RULE = {
     "disable": (with_item("FOREIGN KEY (d) REFERENCES hr.dept (id) DISABLE"), "is DISABLE"),
-    "novalidate": (with_item("CONSTRAINT k FOREIGN KEY (d) REFERENCES hr.dept (id) ENABLE NOVALIDATE"), "is NOVALIDATE"),
+    "novalidate": (with_item("CONSTRAINT k UNIQUE (d) ENABLE NOVALIDATE"), "is NOVALIDATE"),
     "deferrable": (with_item("CONSTRAINT p PRIMARY KEY (id) DEFERRABLE"), "is DEFERRABLE"),
     "deferred": (with_item("UNIQUE (d) INITIALLY DEFERRED"), "INITIALLY DEFERRED"),
     "alter-disable": (PLAIN + "ALTER TABLE emp ADD CONSTRAINT k UNIQUE (d) DISABLE;\n", "is DISABLE"),
@@ -135,11 +135,9 @@ NO_RULE = {
                                 "MODIFY CONSTRAINT k"),
     "alter-drop": (with_item("CONSTRAINT k UNIQUE (d)") + "ALTER TABLE emp DROP CONSTRAINT k;\n", "DROP CONSTRAINT k"),
     "alter-drop-key": (with_item("PRIMARY KEY (id)") + "ALTER TABLE emp DROP PRIMARY KEY CASCADE;\n", "DROP PRIMARY KEY"),
-    "alter-new-column": (PLAIN + "ALTER TABLE emp ADD e NUMBER(4) REFERENCES hr.dept (id);\n", "e NUMBER(4) REFERENCES"),
-    "alter-new-columns": (PLAIN + "ALTER TABLE emp ADD (e NUMBER(4), f NUMBER(4) UNIQUE);\n", "f NUMBER(4) UNIQUE"),
     "alter-null": (PLAIN + "ALTER TABLE emp MODIFY id NULL;\n", "MODIFY id NULL"),
     "alter-odd": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) SOMETHING;\n", "SOMETHING"),
-    "unknown-column": (PLAIN + "ALTER TABLE emp ADD e NUMBER(4);\nALTER TABLE emp ADD UNIQUE (e);\n", "names e"),
+    "unknown-column": (PLAIN + "ALTER TABLE emp ADD UNIQUE (e);\n", "names e"),
     "two-primary": (with_item("PRIMARY KEY (id)") + "ALTER TABLE emp ADD PRIMARY KEY (d);\n", "two primary keys"),
     "function-index": (PLAIN + "CREATE UNIQUE INDEX i ON emp (UPPER(v));\n", "not on plain columns"),
     "check-function": (with_item("CHECK (MOD(d, 2) = 0)"), "CHECK (MOD(d, 2) = 0) has no rule"),
@@ -152,13 +150,8 @@ NO_RULE = {
     "negative-scale": ("CREATE TABLE emp (id NUMBER(5,-2), d NUMBER(4));\n", "NUMBER(5,-2)"),
     "long-raw": ("CREATE TABLE emp (id NUMBER(4), d LONG RAW);\n", "LONG RAW"),
     "invisible": ("CREATE TABLE emp (id NUMBER(4), d NUMBER(4) INVISIBLE);\n", "INVISIBLE"),
-    "alter-key-and-column": (PLAIN + "ALTER TABLE emp ADD (c NUMBER, CONSTRAINT k UNIQUE (d));\n", "ADD c NUMBER"),
-    "alter-key-then-modify": (PLAIN + "ALTER TABLE emp ADD CONSTRAINT k UNIQUE (d) MODIFY (v VARCHAR2(20));\n", "MODIFY"),
-    "alter-key-then-add": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) ADD (c NUMBER);\n", "ADD c NUMBER"),
     "alter-key-then-drop": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) DROP COLUMN v;\n", "DROP COLUMN v"),
     "alter-key-then-rename": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) RENAME COLUMN v TO u;\n", "RENAME COLUMN v TO u"),
-    "alter-not-null-then-modify": (PLAIN + "ALTER TABLE emp MODIFY (d NOT NULL) MODIFY (v VARCHAR2(20));\n", "MODIFY"),
-    "alter-column-then-key": (PLAIN + "ALTER TABLE emp MODIFY (v VARCHAR2(20)) ADD UNIQUE (d);\n", "does not read"),
     "alter-enable-then-drop": (PLAIN + "ALTER TABLE emp ADD UNIQUE (d) ENABLE CONSTRAINT x DROP COLUMN v;\n", "DROP COLUMN v"),
     "index-dropped": (PLAIN + "CREATE UNIQUE INDEX i ON emp (d);\nDROP INDEX legacy.i;\n", "also dropped"),
     "partition-system": ("CREATE TABLE emp (id NUMBER(4)) PARTITION BY SYSTEM;\n", "PARTITION BY SYSTEM"),
@@ -284,8 +277,8 @@ def test_only_a_statement_read_to_its_end_is_complete():
     """What the list of unread statements must ask before it leaves one out."""
     read = "ALTER TABLE emp ENABLE CONSTRAINT k ADD UNIQUE (d) ADD CHECK (d > 0) RENAME CONSTRAINT a TO b;"
     assert statements(read)[0].complete
-    for text in ["ALTER TABLE emp ADD c NUMBER;", "ALTER TABLE emp ADD UNIQUE (d) CACHE;", "ALTER TABLE emp DROP CONSTRAINT k;",
-                 "ALTER TABLE emp ENABLE ROW MOVEMENT;", "ALTER TABLE emp MODIFY (v VARCHAR2(20));"]:
+    for text in ["ALTER TABLE emp ADD PARTITION p;", "ALTER TABLE emp ADD UNIQUE (d) CACHE;", "ALTER TABLE emp DROP CONSTRAINT k;",
+                 "ALTER TABLE emp ENABLE ROW MOVEMENT;", "ALTER TABLE emp MODIFY (v VARCHAR2(20)) CACHE;"]:
         assert not statements(text)[0].complete
     assert statements("ALTER TABLE IF EXISTS emp ADD UNIQUE (d);")[0].table == ("emp",)
 
@@ -335,8 +328,7 @@ def test_the_planned_target_holds_every_constraint_and_passes_its_own_check():
 
 def test_the_plan_refuses_what_has_no_rule():
     for ddl, reason in NO_RULE.values():
-        if "NOVALIDATE" not in ddl:              # D8: a foreign key is created NOT VALID
-            assert reason in planned(DEPT + LONE + ddl).refused[EMP]
+        assert reason in planned(DEPT + LONE + ddl).refused[EMP]
 
 
 # ================================================================== CHECK rules on both sides

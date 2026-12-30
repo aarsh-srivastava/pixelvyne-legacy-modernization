@@ -81,7 +81,7 @@ def test_a_table_that_references_it_is_named_as_a_dependant():
 
 
 def test_an_unread_statement_is_named_as_well():
-    result = result_of(table("UNIQUE (a, b)", "ALTER TABLE t ADD note VARCHAR2(9);\n"))
+    result = result_of(table("UNIQUE (a, b)", "ALTER TABLE t DROP COLUMN note;\n"))
     for object_id in (T, CNT):
         said = reason(result, object_id)
         assert "ALTER TABLE (1.sql line 3)" in said and "unique key (a, b)" in said and said.count(SIGN_OFF) == 1

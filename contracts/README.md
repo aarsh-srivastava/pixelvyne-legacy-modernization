@@ -109,7 +109,10 @@ other's modules, only these contracts.
 
 `CONTRACT_VERSION` stands for the fields **and** for the rules above, since a run that breaks a rule does not
 load. A run is read under the rules of the version that wrote it (`READABLE_VERSIONS`), and its stored version
-and results are never rewritten. 0.9 reads 0.8 runs. 0.8 code refuses a 0.9 run, and says so.
+and results are never rewritten. Older code refuses a newer run, and says so.
+
+0.9: a table or sequence may end `passed_needs_review`. 0.10: `ForeignKeyDef` says how the key works
+(`on_update`, `deferrable`, `initially_deferred`, `validated`); these are `None` in an older run, which did not record them.
 
 ## Stand-ins
 

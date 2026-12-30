@@ -251,6 +251,19 @@ def test_an_unprepared_target_deploys_nothing(api, app_db, monkeypatch, target):
 
 # ------------------------------------------------------------------ one live run per target
 
+def _wait_for_the_ended_session_to_release_the_lock(target):
+    """Return once a session that has just ended has released the live-run lock.
+
+    Closing or terminating a session returns before its PostgreSQL process has exited, and only that
+    exit releases the lock. PostgreSQL wakes this blocking request when it happens. A lock that is
+    never released still fails the test (LockNotAvailable).
+    """
+    with psycopg.connect(target.deployer_url.get_secret_value(), autocommit=True) as waiter:
+        waiter.execute("SET lock_timeout = '30s'")
+        waiter.execute("SELECT pg_advisory_lock(%s)", (LIVE_LOCK_KEY,))
+        assert waiter.execute("SELECT pg_advisory_unlock(%s)", (LIVE_LOCK_KEY,)).fetchone()[0]
+
+
 def test_a_second_live_run_on_the_same_target_fails_fast(api, app_db, monkeypatch, target):
     _live(monkeypatch, target)
     with psycopg.connect(target.deployer_url.get_secret_value(), autocommit=True) as other:
@@ -258,6 +271,7 @@ def test_a_second_live_run_on_the_same_target_fails_fast(api, app_db, monkeypatc
         run_id = _start(api)
         assert _execute(run_id) == "failed"
         assert _row(app_db, run_id).error == BUSY
+    _wait_for_the_ended_session_to_release_the_lock(target)
     with live_target_lock(target):      # the other run's session ended: free again
         pass
 
@@ -272,6 +286,7 @@ def test_the_lock_is_released_when_the_run_fails(api, app_db, monkeypatch, targe
     assert _execute(run_id) == "failed"
     with psycopg.connect(target.deployer_url.get_secret_value(), autocommit=True) as probe:
         assert probe.execute("SELECT pg_try_advisory_lock(%s)", (LIVE_LOCK_KEY,)).fetchone()[0]
+        probe.execute("SELECT pg_advisory_unlock(%s)", (LIVE_LOCK_KEY,))    # free now, for the next test
 
 
 def test_the_lock_is_released_when_the_worker_dies(target):
@@ -288,6 +303,7 @@ def test_the_lock_is_released_when_the_worker_dies(target):
         admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
     with contextlib.suppress(psycopg.Error):
         holder.close()
+    _wait_for_the_ended_session_to_release_the_lock(target)
     with live_target_lock(target):
         pass
 

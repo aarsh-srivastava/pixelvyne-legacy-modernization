@@ -3,7 +3,7 @@
 Reads every .sql file in the folder, prints the readiness report (what can proceed, what
 stops and why, with file and line) before anything is converted, then runs the engine:
 schema check, then convert, deploy, test and repair each object against live Oracle.
-Writes the run as JSON (contract 0.9, every object with its final status) and the HTML
+Writes the run as JSON (contract 0.10, every object with its final status) and the HTML
 report next to it.
 
 Safety (P0, the same rules as the worker's live engine):
@@ -83,6 +83,7 @@ from app.orchestration.stages import live_stages  # noqa: E402
 from app.schema.active import schema_map_in_use  # noqa: E402
 from app.schema.cli import SchemaMapFileError, add_schema_map_argument, load_schema_map  # noqa: E402
 from app.safe_errors import describe  # noqa: E402
+from app.upload_schema import require_oracle_user_name  # noqa: E402
 
 EXIT_ALL_PASSED, EXIT_NEEDS_HUMAN, EXIT_NOT_RUN, EXIT_NEEDS_SIGN_OFF, EXIT_FAILED = 0, 1, 2, 3, 4
 NOT_SELECTED = "Not converted: not selected for this run (options.objects)."
@@ -123,6 +124,7 @@ def environment(gemini: bool) -> TargetEnvironment:
     def get(name: str) -> str:
         return os.getenv(name, HOST_DEFAULTS[name])
 
+    require_oracle_user_name(get("ORACLE_USER"))        # live Oracle, whatever PV_ENV says
     return TargetEnvironment(
         oracle_dsn=get("ORACLE_DSN"), oracle_user=get("ORACLE_USER"), oracle_password=get("ORACLE_PASSWORD"),
         deployer_url=get("TARGET_DEPLOYER_URL"), runner_url=get("TARGET_RUNNER_URL"),
@@ -263,6 +265,7 @@ def _migrate(args, dialect) -> int:
         options = MigrationOptions(objects=args.objects, gemini=args.gemini,
                                    gemini_request_budget=args.gemini_budget if args.gemini else 0,
                                    with_edge_cases=args.with_edge_cases)
+        require_oracle_user_name(settings.ORACLE_USER)      # the parser's, which may come from .env
         env = environment(args.gemini)
     except ValueError as exc:   # bad options (e.g. a budget with Gemini off), before anything runs
         print(f"{exc}\nNothing was run.")

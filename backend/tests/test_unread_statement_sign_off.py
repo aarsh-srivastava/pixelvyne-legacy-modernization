@@ -50,7 +50,7 @@ def count(name: str, table: str) -> str:
 
 
 CODE = count("cnt_t", "t") + count("cnt_lone", "lone")
-ADD_COLUMN = "ALTER TABLE t ADD note VARCHAR2(9);\n"
+ADD_COLUMN = "ALTER TABLE t DROP COLUMN note;\n"
 
 
 def result_of(ddl: str, code: str = CODE, **kwargs):
@@ -67,15 +67,15 @@ def reason(result, object_id: str) -> str:
 
 @pytest.mark.parametrize("statement, what", [
     (ADD_COLUMN, "ALTER TABLE"),
-    ("ALTER TABLE t MODIFY code VARCHAR2(20);\n", "ALTER TABLE"),
+    ("ALTER TABLE t RENAME COLUMN code TO c;\n", "ALTER TABLE"),
     ("ALTER TABLE t DROP COLUMN code;\n", "ALTER TABLE"),
-    ("alter table legacy.t add note varchar2(9);\n", "ALTER TABLE"),
-    ('ALTER TABLE "T" ADD note VARCHAR2(9);\n', "ALTER TABLE"),
+    ("alter table legacy.t DROP COLUMN note;\n", "ALTER TABLE"),
+    ('ALTER TABLE "T" DROP COLUMN note;\n', "ALTER TABLE"),
     ("CREATE INDEX t_ix ON t (UPPER(code));\n", "CREATE INDEX"),
     ("CREATE BITMAP INDEX t_ix ON t (code);\n", "CREATE BITMAP INDEX"),
     ("CREATE INDEX t_ix ON t (code) INDEXTYPE IS ctxsys.context;\n", "CREATE INDEX"),
-    ('ALTER TABLE"T"ADD note VARCHAR2(9);\n', "ALTER TABLE"),
-    ("ALTER TABLE t RENAME CONSTRAINT a TO b ADD x NUMBER;\n", "ALTER TABLE"),
+    ('ALTER TABLE"T" DROP COLUMN note;\n', "ALTER TABLE"),
+    ("ALTER TABLE t RENAME CONSTRAINT a TO b DROP COLUMN x;\n", "ALTER TABLE"),
     # the upload has nothing of the schema PROD, but it has a table of that name
     ("ALTER TABLE prod.t ADD CONSTRAINT t_pk PRIMARY KEY (id);\n", "ALTER TABLE"),
     ("CREATE UNIQUE INDEX prod.t_ux ON prod.t (code);\n", "CREATE UNIQUE INDEX"),
@@ -104,7 +104,7 @@ def test_a_constraint_that_was_read_in_full_asks_for_nothing(statement):
 
 
 @pytest.mark.parametrize("statement, status", [
-    ("ALTER TABLE t ADD x NUMBER ADD UNIQUE (code);\n", HUMAN), ("ALTER TABLE t ADD CONSTRAINT c UNIQUE (code) DISABLE;\n", HUMAN),
+    ("ALTER TABLE t DROP COLUMN x ADD UNIQUE (code);\n", HUMAN), ("ALTER TABLE t ADD CONSTRAINT c UNIQUE (code) DISABLE;\n", HUMAN),
     ("CREATE UNIQUE INDEX t_ux ON t (UPPER(code));\n", HUMAN), ("ALTER TABLE prod.t ADD UNIQUE (code);\n", REVIEW),
 ])
 def test_a_constraint_that_was_not_read_in_full_stays_listed(statement, status):
@@ -299,7 +299,7 @@ def test_a_change_whose_target_cannot_be_read_never_passes(statement):
 
 
 def test_a_name_that_may_be_a_synonym_can_mean_any_object():
-    result = result_of(TABLES + "CREATE SYNONYM s FOR t;\nALTER TABLE s ADD x NUMBER;\n")
+    result = result_of(TABLES + "CREATE SYNONYM s FOR t;\nALTER TABLE s DROP COLUMN x;\n")
     assert PASSED not in statuses(result).values()
 
 
@@ -317,7 +317,7 @@ def test_the_counts_the_json_and_the_exit_code_keep_the_sign_off_apart():
     result = result_of(TABLES + ADD_COLUMN)
     counts = result.metrics.objects
     assert (counts.total, counts.passed, counts.passed_needs_review) == (4, 2, 2)
-    assert result.contract_version == CONTRACT_VERSION == "0.9"
+    assert result.contract_version == CONTRACT_VERSION == "0.10"
     stored = result.model_dump(mode="json")
     assert MigrationRun.model_validate(stored) == result
     assert {o["object_id"]: o["status"] for o in stored["objects"]}[T] == REVIEW
@@ -331,7 +331,7 @@ def test_the_html_report_never_says_that_nothing_is_left():
     assert "ALTER TABLE (1.sql line 3)" in page and "passed, needs sign-off" in page
     assert "2 of 4 objects passed what could be checked but still need a person&#x27;s sign-off" in page \
         or "2 of 4 objects passed what could be checked but still need a person's sign-off" in page
-    assert "nothing needs a person" not in page and "Contract 0.9." in page
+    assert "nothing needs a person" not in page and "Contract 0.10." in page
     clean = render_run_report(result_of(TABLES))
     assert "nothing needs a person" in clean and "what could be checked" not in clean
 
@@ -354,7 +354,7 @@ def test_a_run_of_0_8_loads_and_renders_unchanged():
     loaded = MigrationRun.model_validate(stored)
     assert json.dumps(loaded.model_dump(mode="json"), sort_keys=True) == before        # its version too
     page = migration_runs.report_html(stored)
-    assert "Contract 0.8." in page and "Contract 0.9." not in page
+    assert "Contract 0.8." in page and "Contract 0.10." not in page
     assert json.dumps(stored, sort_keys=True) == before
 
 
@@ -389,7 +389,7 @@ def test_a_table_that_is_not_ready_can_never_be_said_to_pass():
         MigrationRun.model_validate(stored)
 
 
-@pytest.mark.parametrize("version", ["0.7", "0.10", "1.0", None])
+@pytest.mark.parametrize("version", ["0.7", "0.11", "1.0", None])
 def test_a_run_of_any_other_version_is_refused_with_a_message(version):
     with pytest.raises(migration_runs.UnreadableRun, match="cannot turn into a report.*JSON download still works"):
         migration_runs.report_html(stored_08() | {"contract_version": version})
@@ -406,7 +406,7 @@ def test_status_values_are_the_contracts():
 # ================================================================== on PostgreSQL, with the real check of the target
 
 EMPLOYEES, TRIGGER = "table:legacy.employees", human_fix.TRIGGER
-UNREAD = {"99_keys.sql": "ALTER TABLE employees ADD note VARCHAR2(9);\n"}
+UNREAD = {"99_keys.sql": "ALTER TABLE employees DROP COLUMN note;\n"}
 
 
 def on_postgres(env, stages):
