@@ -50,6 +50,7 @@ from app.contracts import (
     TargetEnvironment,
     parse_object_id,
 )
+from app.contracts.object_ids import IDENTIFIER_PATTERN
 from app.migration.compat import COMPAT_SCHEMA, HELPERS
 from app.migration.features import mask_oracle
 from app.migration.plsql_translator import translate_type
@@ -214,6 +215,22 @@ class OracleForeignKey:
     ref_table: str
     ref_columns: tuple[str, ...]
     on_delete: str
+    #: the reference as written when a part of it is a quoted name that is not the plain, upper-case one
+    #: ("Hr".dept, "MY DEPT"), which ref_schema and ref_table fold; else None
+    quoted: str | None = None
+
+    def unclear(self, schema: str) -> str | None:
+        """Why this key, of a table of ``schema``, cannot be tied to one table; None when it can. The rules
+        are table_support.unclear_keys', for code that has only the DDL."""
+        from app.schema.schema_map import upload_schema
+
+        if self.quoted:
+            return (f"references {self.quoted}, a quoted, case-sensitive name or one with other signs, which Oracle keeps "
+                    "apart from its folded form")
+        if self.ref_schema is None and schema != upload_schema():
+            return (f"references {self.ref_table} without a schema, which may mean {schema}.{self.ref_table} or "
+                    f"{upload_schema()}.{self.ref_table}")
+        return None
 
 
 @dataclass
@@ -223,7 +240,7 @@ class OracleTable:
     primary_key: list[str] = field(default_factory=list)
     unique: set[tuple[str, ...]] = field(default_factory=set)
     foreign_keys: set[OracleForeignKey] = field(default_factory=set)
-    #: declared with a quoted, case-sensitive name ("Emp"): its key folds case, so the test harness
+    #: declared with a quoted, case-sensitive name or schema ("Emp", "Hr".emp): its key folds case, so the test harness
     #: never samples, seeds or watches it (oracle_tables leaves it out)
     quoted_case: bool = False
 
@@ -247,8 +264,17 @@ def _foreign_key(columns: tuple[str, ...], reference: exp.Reference) -> OracleFo
     table = target.this if isinstance(target, exp.Schema) else target
     options = " ".join(str(o).upper() for o in reference.args.get("options") or [])
     on_delete = next((v for k, v in _ON_DELETE_ORACLE.items() if f"ON DELETE {k}" in options), "no_action")
+    parts = [part for part in (table.args.get("db"), table.this) if part is not None]
     return OracleForeignKey(columns, table.db.lower() or None, table.name.lower(),
-                            _names(target) if isinstance(target, exp.Schema) else (), on_delete)
+                            _names(target) if isinstance(target, exp.Schema) else (), on_delete,
+                            ".".join(p.sql(dialect="oracle") for p in parts) if any(map(_quoted_case, parts)) else None)
+
+
+def _quoted_case(identifier) -> bool:
+    """Whether a parsed name is quoted and not the plain, upper-case one ("Dept", "MY DEPT"): to Oracle not
+    the name its folded form is."""
+    return bool(getattr(identifier, "quoted", False)) and (
+        identifier.name != identifier.name.upper() or not IDENTIFIER_PATTERN.match(identifier.name.lower()))
 
 
 def _key(schema: str, name: str) -> str:
@@ -284,8 +310,7 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
                 continue
             owner = stmt.this.this.args.get("db")
             key = (owner.name.lower() if owner is not None else upload, stmt.this.this.name.lower())
-            ident = stmt.this.this.this
-            quoted_case = bool(getattr(ident, "quoted", False)) and ident.name != ident.name.upper()
+            quoted_case = _quoted_case(stmt.this.this.this) or _quoted_case(owner)
             table = tables.setdefault(key, OracleTable(key[1], quoted_case=quoted_case))
             for item in stmt.this.expressions:
                 if isinstance(item, exp.ColumnDef) and item.args.get("kind") is not None:
@@ -393,6 +418,35 @@ def _connect(url: str):
     import psycopg
 
     return psycopg.connect(url, connect_timeout=5)
+
+
+@dataclass(frozen=True)
+class _TargetKey:
+    """A foreign key as the target has it: every name exactly as PostgreSQL holds it."""
+
+    name: str
+    columns: tuple[str, ...]
+    place: tuple[str, str]       # the referenced table's (schema, name)
+    ref_columns: tuple[str, ...]
+    on_delete: str
+
+    def ref_table(self, tables: dict[tuple[str, str], str], oracle_all) -> str | None:
+        """The referenced table's object id. A table where the map puts no uploaded one keeps its PostgreSQL
+        schema's name. None when an id would name another table (PostgreSQL's hr.dept is not Oracle's) or
+        cannot hold the name ("Dept")."""
+        if self.place in tables:
+            return tables[self.place]
+        if self.place in oracle_all or not all(map(IDENTIFIER_PATTERN.match, self.place)):
+            return None
+        return f"table:{'.'.join(self.place)}"
+
+    def definition(self, tables: dict[tuple[str, str], str], oracle_all) -> ForeignKeyDef | None:
+        """None when no id can tell the table, or a column: the outcome's reason names such a key."""
+        ref_table = self.ref_table(tables, oracle_all)
+        if ref_table is None or not all(map(IDENTIFIER_PATTERN.match, self.ref_columns)):
+            return None
+        return ForeignKeyDef(name=self.name, columns=list(self.columns), ref_table=ref_table,
+                             ref_columns=list(self.ref_columns), on_delete=self.on_delete)
 
 
 class PreparedTargetSchema:
@@ -507,7 +561,7 @@ class PreparedTargetSchema:
         reasons = []
         primary = self._key_columns(conn, oid, "p")
         unique = self._key_columns(conn, oid, "u")
-        foreign_keys = self._foreign_keys(conn, oid, tables)
+        foreign_keys = self._foreign_keys(conn, oid)
         if not declared:
             reasons.append("no CREATE TABLE for it in the sources")
         else:
@@ -532,7 +586,7 @@ class PreparedTargetSchema:
                                    default=default) for c, t, nullable, default in columns],
                 primary_key=primary[0] if primary else [],
                 unique=unique,
-                foreign_keys=foreign_keys,
+                foreign_keys=[d for k in foreign_keys if (d := k.definition(tables, oracle_all))],
             )
         if reasons:
             return SchemaObjectOutcome(object_id=object_id, status=SchemaObjectStatus.MISMATCH,
@@ -572,7 +626,7 @@ class PreparedTargetSchema:
 
     @staticmethod
     def _key_differences(object_id: str, oracle: OracleTable, oracle_all: dict[tuple[str, str], OracleTable],
-                         primary: list[list[str]], unique: list[list[str]], foreign_keys: list[ForeignKeyDef],
+                         primary: list[list[str]], unique: list[list[str]], foreign_keys: list[_TargetKey],
                          tables: dict[tuple[str, str], str]) -> list[str]:
         reasons = []
         if (primary[0] if primary else []) != oracle.primary_key:
@@ -582,24 +636,36 @@ class PreparedTargetSchema:
             reasons.append(f"unique keys {sorted(map(list, (tuple(u) for u in unique)))} differ from the Oracle "
                            f"DDL's {sorted(map(list, oracle.unique))}")
         schema = parse_object_id(object_id).schema
+        places = {i: place for place, i in tables.items()}
         expected = set()
         for fk in oracle.foreign_keys:
+            if why := fk.unclear(schema):
+                reasons.append(f"foreign key ({', '.join(fk.columns)}) {why}")
+                continue
             ref = f"table:{(fk.ref_schema or schema)}.{fk.ref_table}"
-            if ref not in tables.values():
+            if ref not in places:
                 reasons.append(f"foreign key ({', '.join(fk.columns)}) references {fk.ref_schema or schema}."
                                f"{fk.ref_table}, which is not a table of the upload in the schema map")
+                continue
             # REFERENCES t without columns means t's primary key.
             referenced = oracle_all.get((fk.ref_schema or schema, fk.ref_table))
             ref_columns = fk.ref_columns or tuple(referenced.primary_key if referenced else ())
-            expected.add((fk.columns, ref, ref_columns, fk.on_delete))
-        actual = {(tuple(k.columns), k.ref_table, tuple(k.ref_columns), k.on_delete) for k in foreign_keys}
-        for ref in sorted(actual - expected):
-            reasons.append(f"foreign key ({', '.join(ref[0])}) -> {ref[1]} ({', '.join(ref[2])}) on delete {ref[3]} "
-                           "is not in the Oracle DDL")
-        for ref in sorted(expected - actual):
-            if ref[1] in tables.values():
-                reasons.append(f"foreign key ({', '.join(ref[0])}) -> {ref[1]} ({', '.join(ref[2])}) on delete "
-                               f"{ref[3]} of the Oracle DDL is missing")
+            expected.add((fk.columns, places[ref], ref_columns, fk.on_delete))
+        # Compared by where they lead in PostgreSQL, never by id: a PostgreSQL schema can be called like an
+        # Oracle one (hr, next to hr_target), and "Dept" is not dept there either.
+        actual = {(k.columns, k.place, k.ref_columns, k.on_delete) for k in foreign_keys}
+
+        ids = {k.place: k.ref_table(tables, oracle_all) for k in foreign_keys}
+
+        def shown(key) -> str:
+            columns, place, ref_columns, on_delete = key
+            table = (tables.get(place) or ids.get(place)
+                     or f"PostgreSQL's {'.'.join(place)}, where the schema map puts no uploaded table,")
+            return f"foreign key ({', '.join(columns)}) -> {table} ({', '.join(ref_columns)}) on delete {on_delete}"
+
+        reasons += [f"{shown(key)} is not in the Oracle DDL" for key in sorted(actual - expected)]
+        reasons += [f"{shown(key)} of the Oracle DDL is missing (it leads to {'.'.join(key[1])} in PostgreSQL)"
+                    for key in sorted(expected - actual)]
         return reasons
 
     @staticmethod
@@ -612,7 +678,7 @@ class PreparedTargetSchema:
         return [list(r[0]) for r in rows]
 
     @staticmethod
-    def _foreign_keys(conn, oid: int, tables: dict[tuple[str, str], str]) -> list[ForeignKeyDef]:
+    def _foreign_keys(conn, oid: int) -> list[_TargetKey]:
         rows = conn.execute(
             "SELECT c.conname, rn.nspname, r.relname, c.confdeltype, "
             "       (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(n, ord) "
@@ -622,17 +688,8 @@ class PreparedTargetSchema:
             "  FROM pg_constraint c JOIN pg_class r ON r.oid = c.confrelid "
             "  JOIN pg_namespace rn ON rn.oid = r.relnamespace "
             " WHERE c.conrelid = %s AND c.contype = 'f' ORDER BY c.conname", (oid,)).fetchall()
-        keys = []
-        for name, ref_schema, ref_name, on_delete, columns, ref_columns in rows:
-            # Only a table where the map puts an upload table maps to it; any other schema keeps
-            # its own name, so it never passes for a local table (Aarsh's v0.7 review, 19 Nov).
-            if (ref_schema, ref_name) in tables:
-                ref_table = tables[(ref_schema, ref_name)]
-            else:
-                ref_table = f"table:{ref_schema}.{ref_name}"
-            keys.append(ForeignKeyDef(name=name, columns=list(columns), ref_table=ref_table,
-                                      ref_columns=list(ref_columns), on_delete=_ON_DELETE[on_delete]))
-        return keys
+        return [_TargetKey(name, tuple(columns), (ref_schema, ref_name), tuple(ref_columns), _ON_DELETE[on_delete])
+                for name, ref_schema, ref_name, on_delete, columns, ref_columns in rows]
 
     # --- one sequence ---------------------------------------------------------------------
 

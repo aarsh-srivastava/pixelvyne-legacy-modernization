@@ -192,6 +192,9 @@ def _plan_table(plan: SchemaPlan, object_id: str, oracle_all: dict[tuple[str, st
                                  f"characters, so {pg_type} accepts some longer multi-byte values (D3)")
     foreign_keys = []
     for fk in sorted(oracle.foreign_keys, key=lambda f: (f.columns, f.ref_table)):
+        if why := fk.unclear(schema):
+            problems.append(f"foreign key ({', '.join(fk.columns)}) {why}")
+            continue
         ref_schema = fk.ref_schema or schema
         ref_object = tables.get((ref_schema, fk.ref_table))
         if ref_schema not in targets:

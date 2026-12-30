@@ -34,7 +34,7 @@ from collections.abc import Iterable
 from dataclasses import dataclass, replace
 
 from app.contracts import IRObject, ObjectType
-from app.contracts.object_ids import make_unresolved_id, parse_object_id
+from app.contracts.object_ids import IDENTIFIER_PATTERN, make_unresolved_id, parse_object_id
 from app.parsers.dependency_analyzer import DependencyGraph, Link
 
 _ID = r'(?:"[^"]+"|[\w$#]+)'
@@ -70,7 +70,7 @@ class ForeignKey:
     """One foreign key as a CREATE TABLE writes it. Empty ``ref_columns``: the referenced primary key."""
 
     columns: tuple[str, ...]
-    target: str                     # as written, spaces removed
+    target: str                     # as written, spaces around its parts removed
     ref_columns: tuple[str, ...]
     on_delete: str                  # "cascade" | "set_null" | "no_action"
 
@@ -84,14 +84,22 @@ class LaterKey:
     key: ForeignKey
 
 
-def _masked(source: str, names: frozenset[str] = frozenset(), joined: bool = True) -> str:
+def _masked(source: str, names: frozenset[str] = frozenset(), joined: bool = True,
+            written: dict[str, str] | None = None) -> str:
     """``source`` without strings and comments, made safe to read: quoted names hold only name characters,
     and, given ``names``, a keyword joined to another or to one of them is set apart again. Unless words were
-    ``joined`` by a removed comment, only a number can touch the keyword after it (1FROM)."""
+    ``joined`` by a removed comment, only a number can touch the keyword after it (1FROM). Given ``written``,
+    a quoted name that no id can hold ("MY DEPT") becomes "$0", "$1", ... and is kept there as written."""
     from app.parsers.oracle_parser import _blank_strings
 
-    code = re.sub(r'"([^"]+)"', lambda m: '"' + re.sub(r"[^\w$#]", "_", m.group(1)) + '"',
-                  re.sub(r"'[^']*'", "''", _blank_strings(source)))
+    def safe(match: re.Match) -> str:
+        name = match.group(1)
+        if written is None or IDENTIFIER_PATTERN.match(name.lower()):
+            return f'"{_name_characters(name)}"'
+        written[f"${len(written)}"] = name
+        return f'"${len(written) - 1}"'
+
+    code = re.sub(r'"([^"]+)"', safe, re.sub(r"'[^']*'", "''", _blank_strings(source)))
     if not names:
         return code
     seen: dict[str, str] = {}
@@ -105,6 +113,10 @@ def _masked(source: str, names: frozenset[str] = frozenset(), joined: bool = Tru
         return seen[word]
 
     return _WORD.sub(apart, code)
+
+
+def _name_characters(name: str) -> str:
+    return re.sub(r"[^\w$#]", "_", name)
 
 
 def _set_apart(word: str, names: frozenset[str]) -> list[str] | None:
@@ -151,18 +163,33 @@ def _first_name(item: str) -> tuple[str, ...]:
     return _columns(found.group(1)) if found else ()
 
 
+def _part_of_a_name(item: str, match: re.Match) -> bool:
+    """Whether REFERENCES is only how a name starts (a column references_id), not the keyword with the comment
+    after it removed (REFERENCES/*c*/dept reads REFERENCESdept)."""
+    if match.start(1) != match.start() + len("REFERENCES") or match.group(1)[0] == '"':
+        return False
+    before = item[:match.start()].rstrip('"').upper()
+    return not before.strip() or before.count("(") > before.count(")") or before.split()[-1] == "CONSTRAINT"
+
+
 def foreign_keys(table: IRObject) -> list[ForeignKey]:
     """Every foreign key inside the CREATE TABLE, named or not (ALTER TABLE keys are not read yet)."""
-    found = []
-    for item in _items(_masked(table.source_code)):
-        matches = list(_FOREIGN_KEY.finditer(item))
+    found, written = [], {}
+    code = _masked(table.source_code, written=written)
+
+    def columns(text: str | None) -> tuple[str, ...]:
+        return tuple(_name_characters(written.get(c, c)).lower() for c in _columns(text))
+
+    for item in _items(code):
+        matches = [m for m in _FOREIGN_KEY.finditer(item) if not _part_of_a_name(item, m)]
         for match, following in zip(matches, [*matches[1:], None]):
             listed = _KEY_COLUMNS.search(item)
             options = re.sub(r"\s+", "", item[match.end():following.start() if following else None]).upper()
             on_delete = ("cascade" if "ONDELETECASCADE" in options
                          else "set_null" if "ONDELETESETNULL" in options else "no_action")
-            found.append(ForeignKey(_columns(listed.group(1)) if listed else _first_name(item),
-                                    re.sub(r"\s+", "", match.group(1)), _columns(match.group(2)), on_delete))
+            target = re.sub(r'"(\$\d+)"', lambda m: f'"{written[m.group(1)]}"', re.sub(r"\s+", "", match.group(1)))
+            found.append(ForeignKey(columns(listed.group(1) if listed else ",".join(_first_name(item))),
+                                    target, columns(match.group(2)), on_delete))
     return found
 
 
@@ -178,7 +205,8 @@ def written_keys(code: str) -> list[ForeignKey]:
 
 
 def key_target(table: IRObject, key: ForeignKey) -> str | None:
-    """The id in ``table.depends_on`` (or the table itself) that the parser resolved the key's target to."""
+    """The id in ``table.depends_on`` (or the table itself) that the parser resolved the key's target to. When
+    another key folds to the same name ("Hr".dept beside hr.dept), the quoted one is the unresolved one."""
     from app.parsers.oracle_parser import _normalized, split_reference
 
     try:
@@ -186,10 +214,40 @@ def key_target(table: IRObject, key: ForeignKey) -> str | None:
                                         default_schema=parse_object_id(table.object_id).schema)
     except ValueError:                                 # a name no id can hold: the parser linked nothing
         return None
-    if unresolved in table.depends_on:
-        return unresolved
     name = unresolved.split(":", 1)[1]
-    return next((i for i in (f"table:{name}", f"view:{name}") if i in (*table.depends_on, table.object_id)), None)
+    candidates = [f"table:{name}", f"view:{name}", unresolved]
+    if quoted_target(key):
+        candidates = [unresolved, *candidates]
+    return next((i for i in candidates if i in (*table.depends_on, table.object_id)), None)
+
+
+def quoted_target(key: ForeignKey) -> bool:
+    """Whether the key names its table, or the table's schema, with a quoted name that is not the plain,
+    upper-case one: case-sensitive ("Dept"), or one no id can hold ("MY DEPT")."""
+    from app.parsers.oracle_parser import split_reference
+    from app.schema.schema_map import quoted_lookalike
+
+    return any(quoted_lookalike(part) or not nameable(part) for part in split_reference(key.target))
+
+
+def nameable(part: str) -> bool:
+    """Whether an object id can hold this part of a name."""
+    return IDENTIFIER_PATTERN.match((part[1:-1] if part[:1] == '"' else part).lower()) is not None
+
+
+def possible_targets(table: IRObject, key: ForeignKey) -> tuple[str, ...]:
+    """The two tables that REFERENCES dept, without a schema, may mean in a table of another schema than the
+    upload's: that schema's dept and the upload schema's, as ``schema.name``; () for a key that can be told.
+    Oracle's own answer is not verified here, so none is assumed (approved rule, 28 Dec)."""
+    from app.parsers.oracle_parser import split_reference
+    from app.schema.schema_map import upload_schema
+
+    own = parse_object_id(table.object_id).schema
+    name = split_reference(key.target)
+    if len(name) != 1 or own == upload_schema():
+        return ()
+    shown = name[0] if quoted_target(key) else _fold(name[0])
+    return (f"{own}.{shown}", f"{upload_schema()}.{shown}")
 
 
 def key_targets(tables: Iterable[IRObject]) -> dict[str, frozenset[str]]:
@@ -334,7 +392,7 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
 
         def place(name: str) -> str | None:
             try:
-                return relations.get(_place(re.sub(r"\s+", "", name), own))
+                return relations.get(_place(re.sub(r'("[^"]*")|\s+', lambda m: m.group(1) or "", name), own))
             except ValueError:                         # a name no id can hold is no uploaded object
                 return None
         return place
@@ -344,8 +402,11 @@ def with_unseen_uses(objects: Iterable[IRObject], graph: DependencyGraph,
     children: dict[str, list[tuple[str, ForeignKey, frozenset[str]]]] = defaultdict(list)
     for table in tables:
         for key in foreign_keys(table):
-            # a key the parser did not read (REFERENCES"LONE") still ties the two tables together here
-            if (parent := key_target(table, key) or placer(table)(key.target)) in primary:
+            # a key the parser did not read (REFERENCES"LONE") still ties the two tables together here, and one
+            # that may mean either of two tables ties its table to both; "Dept" is never dept
+            parents = {key_target(table, key) or (None if quoted_target(key) else placer(table)(key.target))}
+            parents |= {f"table:{name}" for name in possible_targets(table, key)}
+            for parent in parents & primary.keys():
                 children[parent].append((table.object_id, key, frozenset(key.ref_columns or primary[parent])))
     for later in later_keys:
         if later.parent in primary:
