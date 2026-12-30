@@ -16,14 +16,19 @@ from app.orchestration.live_engine import LiveRunRefused
 
 #: Oracle stores the name upper case.
 MARKER_TABLE = "PV_DISPOSABLE_COPY"
-NOT_DISPOSABLE = (f"The connected Oracle schema has no {MARKER_TABLE} table, so it is not known to be a throwaway "
-                  "copy. Live runs execute the original code on Oracle and never run against a real source "
-                  "database. Check ORACLE_DSN and ORACLE_USER. Nothing was run on Oracle.")
+NOT_DISPOSABLE = (f"The connected Oracle schema has no {MARKER_TABLE} table, or the session works in another "
+                  "schema, so it is not known to be a throwaway copy. Live runs execute the original code on Oracle "
+                  "and never run against a real source database. Check ORACLE_DSN and ORACLE_USER. Nothing was run "
+                  "on Oracle.")
 
 
 def is_disposable_copy(cursor) -> bool:
-    """Whether the connected schema owns the marker table (read-only check)."""
-    cursor.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t", t=MARKER_TABLE)
+    """Whether the connected schema owns the marker table (read-only check).
+
+    The session must also work in that schema: a logon trigger can set another CURRENT_SCHEMA, and then
+    the marker would speak for a schema whose code does not run."""
+    cursor.execute("SELECT COUNT(*) FROM user_tables WHERE table_name = :t "
+                   "AND SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') = USER", t=MARKER_TABLE)
     return cursor.fetchone()[0] > 0
 
 
