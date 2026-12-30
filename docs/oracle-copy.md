@@ -72,6 +72,39 @@ Both numbers must be equal. All of Oracle's tables are read in one READ ONLY tra
 moment. Oracle and PostgreSQL do not share a transaction: only PostgreSQL's side is rolled back when
 something differs, and nothing was written in Oracle.
 
+## The run
+
+`PV_TARGET_PREPARATION=migrate` with `PV_ENGINE=live`, or in the shell of `scripts/migrate.py`, turns this on.
+The default, `prepared`, only checks tables that somebody made before. Another word is refused, and `migrate`
+without `TARGET_SCHEMA_OWNER_URL` is refused; neither falls back to the other.
+
+1. **Checks before anything is created.** The Oracle schema is marked as a throwaway copy and is the only
+   schema in the upload. Everything above has a rule. No foreign key has a delete rule (PostgreSQL runs a
+   trigger that such a key fires as the owner of the table). The three roles are restricted and reach the same
+   database. The target is empty: apart from PostgreSQL's own objects it holds only the two helpers in
+   `pv_compat`, exactly as this version installs them. **Nothing in the target is ever dropped or emptied.**
+   A second run therefore needs another empty database.
+2. **One PostgreSQL transaction** as `pv_schema_owner`: tables, rows, foreign keys, next numbers, rights, and
+   then every check on this page. Any error or difference rolls all of it back.
+3. **Commit, then conversion** as `pv_deployer` and tests as `pv_runner`, as on a prepared target.
+
+| Result | Meaning |
+| --- | --- |
+| Run `not_run`, tables `not_run` | Refused in step 1. Nothing was created. |
+| Run `failed`, tables `failed` | Step 2 began and did not finish. It was rolled back. If only the answer to the commit was lost, the result says that the target has to be looked at. |
+| Table `created` | Committed, and every check passed. With a known difference it needs a sign-off. |
+
+**Sequences.** PostgreSQL goes on from Oracle's `LAST_NUMBER`, which is above every number Oracle gave out; numbers
+from Oracle's cache may be skipped. The run is refused when that number is outside the range, or not above
+every value in the columns the code fills from the sequence. If the code does not show such a column, the
+sequence needs a sign-off. This says that future numbers are safe, not which ones Oracle gave out before.
+
+**The tests afterwards** run the original code on the Oracle copy. Its changes to rows are rolled back, but
+sequence numbers it draws are used up, on both databases.
+
+**Not shown by a run:** that the code in the Oracle copy is the code that was uploaded (only the names and
+kinds of objects are compared), and anything about another schema than the one migrated.
+
 ## The role that owns the tables
 
 `pv_schema_owner` (`scripts/setup_target_roles.py --schema-owner`) creates and owns the tables and sequences.

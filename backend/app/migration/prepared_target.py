@@ -624,6 +624,27 @@ class PreparedTargetSchema:
         expected_tables: list[str],
         expected_sequences: list[str],
     ) -> SchemaMigrationResult:
+        with self._connect(env.deployer_url.get_secret_value()) as deployer, \
+                self._connect(env.runner_url.get_secret_value()) as runner:
+            try:
+                outcomes, tables, sequences = self.compare(deployer, sources, expected_tables=expected_tables,
+                                                           expected_sequences=expected_sequences)
+                problems = preflight(deployer, runner, database=env.database_name,
+                                     tables=sorted(tables), sequences=sorted(sequences))
+                foreign = foreign_routines(deployer)
+                if foreign:
+                    problems.append("the target holds objects pv_deployer does not own, so the converter cannot "
+                                    f"replace them: {', '.join(foreign)}: {RESET_HINT}")
+            finally:
+                deployer.rollback()
+                runner.rollback()
+        return SchemaMigrationResult(mode="prepared", migrator=self.name, database=env.database_name,
+                                     objects=outcomes, problems=problems)
+
+    def compare(self, conn, sources: list[SourceFile], *, expected_tables: list[str], expected_sequences: list[str],
+                ) -> tuple[list[SchemaObjectOutcome], dict[tuple[str, str], str], dict[tuple[str, str], str]]:
+        """The outcome of each table and sequence, read on ``conn`` from the target as it is there, and the
+        (PostgreSQL schema, name) -> object_id of the tables and of the sequences that were looked up."""
         from app.schema.active import active_schema_map
         from app.migration.table_support import unmapped_reason
         from app.schema.schema_map import target_for
@@ -664,29 +685,15 @@ class PreparedTargetSchema:
         sequences, unmapped_sequences = placed([i for i in expected_sequences if i not in unusable])
         oracle = oracle_tables_by_schema(s.text for s in sources)
         oracle_seqs = oracle_sequences_by_schema(s.text for s in sources)
-        with self._connect(env.deployer_url.get_secret_value()) as deployer, \
-                self._connect(env.runner_url.get_secret_value()) as runner:
-            try:
-                problems = preflight(deployer, runner, database=env.database_name,
-                                     tables=sorted(tables), sequences=sorted(sequences))
-                foreign = foreign_routines(deployer)
-                if foreign:
-                    problems.append("the target holds objects pv_deployer does not own, so the converter cannot "
-                                    f"replace them: {', '.join(foreign)}: {RESET_HINT}")
-                table_outcomes = [self._table(deployer, place, object_id, oracle, tables)
-                                  for place, object_id in tables.items()] + unmapped
-                table_outcomes += [o for o in not_checked if o.object_id in expected_tables]
-                sequence_outcomes = [self._sequence(deployer, place, object_id,
-                                                    oracle_seqs.get((parse_object_id(object_id).schema, place[1])))
-                                     for place, object_id in sequences.items()] + unmapped_sequences
-                sequence_outcomes += [o for o in not_checked if o.object_id in expected_sequences]
-                outcomes = (sorted(table_outcomes, key=lambda o: o.object_id)
-                            + sorted(sequence_outcomes, key=lambda o: o.object_id))
-            finally:
-                deployer.rollback()
-                runner.rollback()
-        return SchemaMigrationResult(mode="prepared", migrator=self.name, database=env.database_name,
-                                     objects=outcomes, problems=problems)
+        table_outcomes = [self._table(conn, place, object_id, oracle, tables)
+                          for place, object_id in tables.items()] + unmapped
+        table_outcomes += [o for o in not_checked if o.object_id in expected_tables]
+        sequence_outcomes = [self._sequence(conn, place, object_id,
+                                            oracle_seqs.get((parse_object_id(object_id).schema, place[1])))
+                             for place, object_id in sequences.items()] + unmapped_sequences
+        sequence_outcomes += [o for o in not_checked if o.object_id in expected_sequences]
+        return (sorted(table_outcomes, key=lambda o: o.object_id)
+                + sorted(sequence_outcomes, key=lambda o: o.object_id)), tables, sequences
 
     # --- one table ------------------------------------------------------------------------
 

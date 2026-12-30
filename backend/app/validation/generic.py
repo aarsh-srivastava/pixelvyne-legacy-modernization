@@ -655,29 +655,17 @@ def _table_columns(objects: list[IRObject]) -> dict[str, list[str]]:
     return {name.lower(): [c.name.lower() for c in t.columns.values()] for name, t in tables.items()}
 
 
-def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
-    """{table: columns whose values differ run to run}, from the upload itself (step B3).
-
-    A column is noise when the code fills it from a sequence (``seq.NEXTVAL``) or the clock
-    (SYSDATE and the like): in an INSERT (with or without a column list, ... VALUES or ...
-    SELECT), an UPDATE ... SET, a trigger's ``:NEW.col := ...`` or ``SELECT ... INTO :NEW.col``,
-    or the table's own DDL (a DEFAULT, an IDENTITY column). Sequences are not rolled back, and
-    the clock moves; the comparator leaves these columns out. Comments, strings, hints and
-    schema names are handled, and quoted names are unquoted.
-
-    Not supported (pattern matching, not a full Oracle parser): mixed-case quoted names (read
-    in lower case, as everywhere in the tool); the clock or a sequence reaching a column through
-    a variable (``v := SYSDATE; INSERT ... VALUES (v)``); MERGE; INSERT ALL; dynamic SQL. When
-    one of these makes a recording unstable, the recorder's two-pass check refuses it.
-    """
+def filled_columns(objects: Iterable[IRObject], pattern: re.Pattern[str]) -> list[tuple[str, str]]:
+    """(table, column) for each place where the code fills a column from a value that ``pattern`` finds, with
+    the forms and limits that noise_columns names. A column filled in two places is listed twice."""
     from app.migration.prepared_target import oracle_tables
 
     objects = list(objects)
     table_columns = _table_columns(objects)
-    found: dict[str, set[str]] = {}
+    found: list[tuple[str, str]] = []
 
     def mark(table: str, column: str) -> None:
-        found.setdefault(table.lower(), set()).add(column.strip().lower())
+        found.append((table.lower(), column.strip().lower()))
 
     for obj in objects:
         if obj.type == ObjectType.TABLE:
@@ -694,29 +682,55 @@ def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
                 stop = re.search(r"\bFROM\b|;", tail, re.I)
                 values = _select_items(tail[: stop.start() if stop else len(tail)])
             for column, value in zip(columns, values, strict=False):
-                if _NOISE.search(value):
+                if pattern.search(value):
                     mark(table, column)
         for match in _UPDATE_SET.finditer(code):
             for assignment in _split_top(match.group(2) + ")", 0):
                 column, _, value = assignment.partition("=")
-                if value and _NOISE.search(value):
+                if value and pattern.search(value):
                     mark(key_of_reference(match.group(1)), column)
         if obj.type == ObjectType.TRIGGER and obj.trigger is not None:
 
             table = key_of_object(obj.trigger.table)
             for column, value in _NEW_ASSIGN.findall(code):
-                if _NOISE.search(value):
+                if pattern.search(value):
                     mark(table, column)
             for items, targets in _SELECT_INTO_NEW.findall(code):
                 names = [t.split(".")[-1] for t in re.findall(r":\s*NEW\s*\.\s*\w+", targets, re.I)]
                 for column, value in zip(names, _select_items(items), strict=False):
-                    if _NOISE.search(value):
+                    if pattern.search(value):
                         mark(table, column)
     tables = oracle_tables([o.source_code for o in objects if o.type == ObjectType.TABLE])
     for name, table in tables.items():
         for column in table.columns.values():
-            if column.default and _NOISE.search(column.default):
+            if column.default and pattern.search(column.default):
                 mark(name, column.name)
+    return found
+
+
+def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
+    """{table: columns whose values differ run to run}, from the upload itself (step B3).
+
+    A column is noise when the code fills it from a sequence (``seq.NEXTVAL``) or the clock
+    (SYSDATE and the like): in an INSERT (with or without a column list, ... VALUES or ...
+    SELECT), an UPDATE ... SET, a trigger's ``:NEW.col := ...`` or ``SELECT ... INTO :NEW.col``,
+    or the table's own DDL (a DEFAULT, an IDENTITY column). Sequences are not rolled back, and
+    the clock moves; the comparator leaves these columns out. Comments, strings, hints and
+    schema names are handled, and quoted names are unquoted.
+
+    Not supported (pattern matching, not a full Oracle parser): mixed-case quoted names (read
+    in lower case, as everywhere in the tool); the clock or a sequence reaching a column through
+    a variable (``v := SYSDATE; INSERT ... VALUES (v)``); MERGE; INSERT ALL; dynamic SQL. When
+    one of these makes a recording unstable, the recorder's two-pass check refuses it.
+    """
+    objects = list(objects)
+    found: dict[str, set[str]] = {}
+
+    def mark(table: str, column: str) -> None:
+        found.setdefault(table.lower(), set()).add(column.strip().lower())
+
+    for table, column in filled_columns(objects, _NOISE):
+        mark(table, column)
     for obj in objects:   # IDENTITY columns, from each CREATE TABLE's column list
         if obj.type != ObjectType.TABLE:
             continue

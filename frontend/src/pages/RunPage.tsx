@@ -82,6 +82,10 @@ function Result({ run, result, tab }: { run: Run; result: MigrationRun; tab: str
         <div className="card"><h2>The target was not ready: nothing was converted</h2>
           <ul>{result.problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
       ) : null}
+      {result.status === 'failed' ? (
+        <div className="card"><h2>The migration of the tables failed: nothing was converted</h2>
+          <ul>{result.problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
+      ) : null}
       <div className="tiles">
         {STATUS_ORDER.map((s) => (
           <div key={s} className={`tile tone-${s}`}>

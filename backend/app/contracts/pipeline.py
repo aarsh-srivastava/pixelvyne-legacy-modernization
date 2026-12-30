@@ -79,7 +79,7 @@ from app.contracts.object_ids import (
     parse_object_id,
 )
 from app.contracts.readiness import SECRET, ReadinessReport, RepairTicket, TicketStatus
-from app.contracts.schema_defs import SchemaMigrationResult, SchemaObjectOutcome
+from app.contracts.schema_defs import SchemaMigrationResult, SchemaObjectOutcome, SchemaObjectStatus
 from app.contracts.statuses import ObjectStatus, Route
 
 _STRICT = ConfigDict(extra="forbid", frozen=True)
@@ -259,6 +259,8 @@ def status_for_repair(run: RepairRun) -> ObjectStatus:
 
 def status_for_schema(outcome: SchemaObjectOutcome) -> ObjectStatus:
     """The best status a table or sequence can end in; one that is ready may still need a sign-off (0.9)."""
+    if outcome.status is SchemaObjectStatus.NOT_RUN:
+        return ObjectStatus.NOT_CONVERTED
     return ObjectStatus.PASSED if outcome.ready else ObjectStatus.NEEDS_HUMAN
 
 
@@ -410,11 +412,12 @@ class RunMetrics(BaseModel):
 class RunStatus(str, Enum):
     COMPLETED = "completed"   # every object was taken as far as it could go
     NOT_RUN = "not_run"       # the target was not ready (see problems): nothing was converted
+    FAILED = "failed"         # 0.11: creating the tables or copying the rows began and was rolled back: nothing converted
 
 
 #: The contracts whose stored runs this one still reads, each by the rules it was written under (the one rule
 #: that differs is in _schema_agrees). What a later one added to the fields is None in them: not recorded.
-READABLE_VERSIONS = ("0.8", "0.9", CONTRACT_VERSION)
+READABLE_VERSIONS = ("0.8", "0.9", "0.10", CONTRACT_VERSION)
 
 
 class MigrationRun(BaseModel):
@@ -473,7 +476,15 @@ class MigrationRun(BaseModel):
                 raise ValueError(f"{outcome.object_id} took more than {self.options.max_repair_attempts} attempts")
         self._schema_agrees()
         self._gemini_within_limits()
-        if self.status is RunStatus.NOT_RUN:
+        before_0_11 = self.contract_version in ("0.8", "0.9", "0.10")
+        if before_0_11 and self.status is RunStatus.FAILED:
+            raise ValueError(f"a run of contract {self.contract_version} cannot end failed")
+        if before_0_11 and any(o.status is SchemaObjectStatus.NOT_RUN or o.known_differences
+                               for o in self.schema_result.objects):
+            raise ValueError(f"contract {self.contract_version} has no table that is not_run or has known differences")
+        if not before_0_11 and self.schema_result.rolled_back is not (self.status is RunStatus.FAILED):
+            raise ValueError("a run is failed exactly when creating its tables began and was rolled back")
+        if self.status in (RunStatus.NOT_RUN, RunStatus.FAILED):
             if not self.problems:
                 raise ValueError("a run that did not start says why (problems)")
             started = [o.object_id for o in self.objects
@@ -627,6 +638,9 @@ class MigrationRun(BaseModel):
                 # One way only: what is ready may ask for a sign-off, what is not never passes. 0.8 had no such status.
                 signed_off = (self.contract_version != "0.8" and expected is ObjectStatus.PASSED
                               and outcome.status is ObjectStatus.PASSED_NEEDS_REVIEW)
+                known = self.schema_result.outcome(outcome.object_id).known_differences
+                if known and outcome.status is ObjectStatus.PASSED:
+                    raise ValueError(f"{outcome.object_id} has known differences, so it needs a sign-off")
                 if outcome.status is not expected and not signed_off:
                     raise ValueError(f"{outcome.object_id}: the schema result makes it {expected.value}, "
                                      f"not {outcome.status.value}")

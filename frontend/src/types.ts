@@ -146,7 +146,7 @@ export interface Ticket {
 export interface MigrationRun {
   contract_version: string
   run_id: string
-  status: 'completed' | 'not_run'
+  status: 'completed' | 'not_run' | 'failed'     // failed: since contract 0.11
   oracle_answers: 'live' | 'recorded'
   engine: string
   objects: ObjectOutcome[]

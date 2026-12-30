@@ -109,6 +109,47 @@ def coverage_html(run) -> str:
     return f"<section class='coverage'><h2>Evidence coverage</h2><p>{escape(line)}</p>{warning}</section>"
 
 
+def evidence_lines(run) -> list[tuple[str, str]]:
+    """What this run shows, one line for each kind of evidence, so that none stands in for another (0.11)."""
+    schema = run.schema_result
+    kinds = {"table": [], "sequence": []}
+    for o in schema.objects:
+        kinds[o.object_id.split(":")[0]].append(o)
+    ready = sum(o.ready for o in schema.objects)
+    code = [o for o in run.objects if o.route.value != "schema" and o.type.value != "package"]
+    converted = sum(1 for o in code if o.repair and o.repair.final_conversion)
+    if schema.mode == "prepared":
+        lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} were in the target before the run, as the uploaded DDL "
+                                          "defines them. They were not compared with Oracle itself."),
+                 ("Rows", "Not compared. The target was prepared before the run, and this run copied nothing."),
+                 ("Next sequence numbers", "Not compared with Oracle.")]
+    elif ready < len(schema.objects):
+        lines = [(name, "Not in the target.") for name in ("Tables and sequences", "Rows", "Next sequence numbers")]
+    else:
+        rows = sum(o.rows_copied or 0 for o in kinds["table"])
+        same = {"verified": "The number of rows and the checksum are the same on both databases for every table.",
+                "rows_only": "Only the number of rows was compared, not the content."}.get(schema.parity, "They were not compared.")
+        known = sum(bool(o.known_differences) for o in schema.objects)
+        note = f" {known} have a known difference that needs a sign-off." if known else ""
+        lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} created, and equal to Oracle's own dictionary and "
+                                          f"the uploaded DDL.{note}"),
+                 ("Rows", f"{rows} copied into {len(kinds['table'])} table(s). {same}"),
+                 ("Next sequence numbers", f"{len(kinds['sequence'])} sequence(s) go on after Oracle's last number. Some numbers "
+                                           "may be skipped.")]
+    return lines + [
+        ("Conversion", f"{converted} of {len(code)} views, routines and triggers have converted code."),
+        ("Deployment", f"{run.metrics.deployed} of {len(code)} were accepted by PostgreSQL."),
+        ("Tests", f"{run.metrics.validated} of {run.metrics.deployed} deployed objects were tested against Oracle's "
+                  f"{'recorded' if run.oracle_answers == 'recorded' else 'live'} answers. The status of each one is below."
+         if run.metrics.deployed else "None ran.")]
+
+
+def evidence_html(run) -> str:
+    rows = "".join(f"<tr><th scope='row'>{escape(name)}</th><td>{escape(text)}</td></tr>" for name, text in evidence_lines(run))
+    return (f"<section><h2>What this run shows</h2><p>Each line stands for itself: copied rows do not show that the code works. "
+            f"All of it holds for this upload only.</p><div class='scroll'><table>{rows}</table></div></section>")
+
+
 def _untested(o) -> bool:
     """Deployed, and its final version ran no test (M1): never shown as passed."""
     return o.deployed and not o.validated and o.status.value in ("passed", "passed_needs_review")
@@ -153,17 +194,19 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
     if repairs:
         page = render_report(repairs, descriptions=descriptions, generated_at=generated_at,
                              contract_version=run.contract_version)
-        return _insert_before_footer(_insert_after_header(page, coverage_html(run)), extra)
+        return _insert_before_footer(_insert_after_header(page, evidence_html(run) + coverage_html(run)), extra)
     when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
     problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
+    stopped = ("The tables could not be migrated, so nothing was converted:" if run.status.value == "failed"
+               else "The run did not start:")
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>PixelVyne migration report</title><style>{_CSS}</style></head><body><main>"
         f'<header><span class="eyebrow">generated {escape(when)}</span><h1>PixelVyne migration report</h1>'
         f"<p class='muted'>No object was converted in this run.</p></header>"
-        f"{'<div class=banner><b>The run did not start:</b><ul>' + problems + '</ul></div>' if problems else ''}"
-        f"{extra}<footer>Contract {escape(run.contract_version)}.</footer></main></body></html>")
+        f"{f'<div class=banner><b>{stopped}</b><ul>' + problems + '</ul></div>' if problems else ''}"
+        f"{evidence_html(run)}{extra}<footer>Contract {escape(run.contract_version)}.</footer></main></body></html>")
 
 
 def _insert_after_header(page: str, section: str) -> str:

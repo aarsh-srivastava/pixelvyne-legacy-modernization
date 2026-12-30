@@ -1,4 +1,4 @@
-"""Assemble a MigrationRun (contract 0.9) from what the engine's stages produced.
+"""Assemble a MigrationRun (contract 0.11) from what the engine's stages produced.
 
 The engine's own side of the contract: it knows each object's route and turns repair runs,
 schema outcomes and Gemini call records into ObjectOutcomes. ``build_migration_run`` gives
@@ -158,9 +158,10 @@ def build_migration_run(
             if ends is ObjectStatus.PASSED and obj.object_id in needs_sign_off:
                 ends = ObjectStatus.PASSED_NEEDS_REVIEW
             outcomes.append(ObjectOutcome(**base, route=route, status=ends, reason=schema.reason))
-        elif status is RunStatus.NOT_RUN:
+        elif status in (RunStatus.NOT_RUN, RunStatus.FAILED):
             outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.NOT_CONVERTED,
-                                          reason="Not converted: the run did not start. " + "; ".join(problems or [])))
+                                          reason=("Not converted: the run did not start. " if status is RunStatus.NOT_RUN else
+                                                  "Not converted: the tables could not be migrated. ") + "; ".join(problems or [])))
         elif obj.object_id in errors:   # the engine failed on it outside the repair loop (always unexplained, A16)
             outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.ERROR, reason=errors[obj.object_id],
                                           gemini_calls=calls.get(obj.object_id, [])))   # sent before it failed

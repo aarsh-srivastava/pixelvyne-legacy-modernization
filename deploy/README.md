@@ -64,15 +64,18 @@ The worker can run the real pipeline instead of the demo: `PV_ENGINE=live` in `d
   sample. On another copy, create it by hand as that user, after checking that it really is a copy:
   `CREATE TABLE pv_disposable_copy (note VARCHAR2(200))`. Never create it in a production database.
 * **Prepare the target first.** Create `pv_deployer` and `pv_runner` with
-  `scripts/setup_target_roles.py`, and the tables the code needs (until M3 creates them). Set
+  `scripts/setup_target_roles.py`, and the tables the code needs (or see the next point). Set
   `TARGET_DEPLOYER_URL`, `TARGET_RUNNER_URL` and `TARGET_DATABASE_NAME`. If tables are missing,
   the run reports them and deploys nothing.
+* **Or let the run create the tables** in an empty target database, with the rows of the Oracle copy:
+  `PV_TARGET_PREPARATION=migrate`, and `TARGET_SCHEMA_OWNER_URL` for the role that
+  `scripts/setup_target_roles.py --schema-owner` creates. The rules are in `docs/oracle-copy.md`.
+  Every such run needs a new, empty database.
 * **One live run at a time per target database.** A second one is refused at once; start it again
   when the first has finished. The lock is released when a run ends, fails or its worker stops.
 * **Time limits.** Oracle: 10 s to connect, 60 s per call (a stuck call fails that test, and the
   object needs a person). PostgreSQL roles: 30 s per statement. A whole run: 15 minutes.
-* **Not yet:** fix checks on live runs (refused with an explanation), Gemini (off), creating
-  tables or copying data (M3).
+* **Not yet:** fix checks on live runs (refused with an explanation), Gemini (off).
 
 ## What this stack is not (yet)
 

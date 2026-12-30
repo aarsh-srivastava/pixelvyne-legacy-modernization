@@ -73,7 +73,7 @@ def stop(data: dict, object_id: str, code: str = "UNRESOLVED_REFERENCE", blocks=
 
 def test_this_is_contract_0_8_and_the_fixture_round_trips():
     run = load_sample_run()
-    assert CONTRACT_VERSION == run.contract_version == "0.10"
+    assert CONTRACT_VERSION == run.contract_version == "0.11"
     assert MigrationRun.model_validate_json(run.model_dump_json()) == run
 
 
