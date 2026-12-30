@@ -152,6 +152,27 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   its `target_schemas` and its foreign-key `references` (the dependency graph across schemas).
 * **The run** treats a table or sequence of an unmapped schema as *needs a person* and blocks what uses
   it (G5), but no longer stops the whole run: the mapped schemas are converted and tested.
+  The same goes for a table that cannot be migrated because of **where its foreign keys lead** (directly or
+  through other tables): to a table of an unmapped schema, to one the upload does not define (also when it is
+  named like one of Oracle's own, such as `user_errors`), to a view, or to one with a column type PixelVyne has
+  no rule for. Each ends `needs_human` with every bad reference named, whatever
+  the target holds, and is not watched by the test harness. Every other table must still be in the target
+  exactly as its DDL says: a supported table that is missing or different stops the run, as before.
+* **Readiness** stops a table whose foreign key references a table of an unmapped schema, and everything that
+  uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table.
+  A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
+  (`UNSUPPORTED_TABLE`). A table is not stopped only because its trigger is: the trigger and the code that
+  fires it are.
+* **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
+  routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
+  changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
+  CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma,
+  in brackets, with no space before a quoted name); and everything that uses those. A `FROM` clause is not
+  parsed form by form: a name in it that could be the table counts, and when it cannot be told which column a
+  statement changes, the routine is blocked. Only this blocking uses these links: the conversion order and the
+  impact analysis keep the parser's.
+* These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
+  yet, so it is neither checked nor reported. A run checks foreign keys in a prepared target; it creates none.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a

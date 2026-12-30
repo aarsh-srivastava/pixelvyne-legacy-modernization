@@ -414,6 +414,7 @@ class PreparedTargetSchema:
         expected_sequences: list[str],
     ) -> SchemaMigrationResult:
         from app.schema.active import active_schema_map
+        from app.migration.table_support import unmapped_reason
         from app.schema.schema_map import target_for
 
         schema_map = active_schema_map()
@@ -428,8 +429,7 @@ class PreparedTargetSchema:
                 if target is None:
                     unmapped.append(SchemaObjectOutcome(
                         object_id=object_id, status=SchemaObjectStatus.MISSING,
-                        reason=f"Oracle schema {ref.schema} is not in the project's schema map, so it has no "
-                               "PostgreSQL schema to be checked in"))
+                        reason=unmapped_reason(object_id)))
                 else:
                     found[(target, ref.name)] = object_id
             return found, unmapped
@@ -437,22 +437,20 @@ class PreparedTargetSchema:
         # A table or sequence declared with a quoted, case-sensitive name ("Emp"): looking for it by its
         # folded name could find another table, and a missing one would stop the whole run. Neither: it is
         # missing with the reason, without looking, and blocks only what uses it (17 Dec review).
-        # A table whose foreign keys lead to one is refused by the plan and could only be checked against
-        # the folded name, so it is the same: missing with the reason, never a stop (21 Dec validation).
-        from app.migration.features import quoted_case_names, quoted_case_referrers, quoted_name_reason
+        # The same for every other table that cannot be migrated: one with an unsupported column type, or
+        # whose foreign keys lead to such a table, to an unmapped schema or to a table not in the upload
+        # (table_support, 28 Dec audit). Preparing the target again could not help any of them.
+        from app.migration.features import quoted_case_names, quoted_name_reason
+        from app.migration.table_support import tables_that_cannot_migrate
         from app.parsers.oracle_parser import parse_sources
 
         parsed = parse_sources({s.name: s.text for s in sources})
-        quoted = quoted_case_names(parsed)
-        referrers = quoted_case_referrers(parsed, quoted)
-        not_checked = [SchemaObjectOutcome(object_id=i, status=SchemaObjectStatus.MISSING,
-                                           reason=quoted_name_reason(i, quoted[i], own=True) if i in quoted else
-                                           quoted_name_reason(referrers[i], quoted[referrers[i]], own=False,
-                                                              how="references"))
-                       for i in [*expected_tables, *expected_sequences] if i in quoted or i in referrers]
-        quoted = {**quoted, **dict.fromkeys(referrers, "")}     # neither is looked up below
-        tables, unmapped = placed([i for i in expected_tables if i not in quoted])
-        sequences, unmapped_sequences = placed([i for i in expected_sequences if i not in quoted])
+        unusable = {i: quoted_name_reason(i, name, own=True) for i, name in quoted_case_names(parsed).items()}
+        unusable |= tables_that_cannot_migrate(parsed)
+        not_checked = [SchemaObjectOutcome(object_id=i, status=SchemaObjectStatus.MISSING, reason=unusable[i])
+                       for i in [*expected_tables, *expected_sequences] if i in unusable]
+        tables, unmapped = placed([i for i in expected_tables if i not in unusable])
+        sequences, unmapped_sequences = placed([i for i in expected_sequences if i not in unusable])
         oracle = oracle_tables_by_schema(s.text for s in sources)
         oracle_seqs = oracle_sequences_by_schema(s.text for s in sources)
         with self._connect(env.deployer_url.get_secret_value()) as deployer, \
