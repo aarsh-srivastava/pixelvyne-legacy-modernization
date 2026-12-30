@@ -44,6 +44,9 @@ _INTO = re.compile(rf"(?<![\w$#])(?:INSERT|MERGE)\s+INTO(?![\w$#])\s*({_PATH})?"
                    r"(\s*\([^()]*\)(?=\s*(?:\(|(?:VALUES|SELECT|WITH)(?![\w$#]))))?",
                    re.I)
 _WRITES = re.compile(r"\s*(?:INSERT\s+INTO\s|INSERT\s*\(|INSERT\s+VALUES|UPDATE\s|MERGE\s+INTO\s)", re.I)
+_UPDATE = re.compile(rf"(?<![\w$#])UPDATE(?![\w$#])\s*({_PATH})?(?=.*?(?<![\w$#])SET(?![\w$#]))", re.I | re.S)
+_SET_DEFAULT = re.compile(rf"({_NAME})\s*=\s*DEFAULT(?![\w$#])", re.I)
+_TRIGGER_UPDATES = re.compile(r"(?<![\w$#])TRIGGER\s(?:(?!\sON\s).)*?(?<![\w$#])UPDATE(?![\w$#])", re.I | re.S)
 _RETURNING = re.compile(r"(?<![\w$#])RETURN(?:ING)?(?![\w$#])(.*?)(?<![\w$#])INTO(?![\w$#])", re.I | re.S)
 _TRIGGER_ON = re.compile(rf"(?<![\w$#])TRIGGER\s.*?(?<![\w$#])ON\s+({_PATH})", re.I | re.S)
 _NEW_AS = re.compile(rf"(?<![\w$#])REFERENCING\s(?:(?!\sFOR\s|;).)*?(?<![\w$#])NEW\s+(?:AS\s+)?({_NAME})", re.I | re.S)
@@ -53,9 +56,11 @@ _SELECTED_INTO = re.compile(r"\.\s*(?:NEXTVAL|CURRVAL)(?![\w$#])[^;]*?(?<![\w$#]
 
 
 class Generated(dict):
-    """{table key: its columns that a sequence fills}; ``defaults``: {table key: [(column, sequence)]} from its DEFAULTs."""
+    """{table key: its columns that a sequence fills}; ``defaults``: {table key: [(column, sequence)]} from its DEFAULTs;
+    ``on_update``: {table key: the columns that a trigger fills when a row is updated}."""
 
     defaults: dict[str, list[tuple[str, str]]]
+    on_update: dict[str, set[str]]
 
 
 def _unquoted(masked: str) -> str:
@@ -74,7 +79,7 @@ def generated_columns(objects: Iterable) -> Generated:
     objects = list(objects)
     tables = [o for o in objects if o.type == ObjectType.TABLE]
     found = Generated({key_of_object(o.object_id): set() for o in tables})
-    found.defaults = {}
+    found.defaults, found.on_update = {}, {}
     if not tables:
         return found
 
@@ -90,12 +95,17 @@ def generated_columns(objects: Iterable) -> Generated:
         if obj.type == ObjectType.TABLE:
             continue
         code = readable(obj)
+        own = filled_columns([obj, *(t for t in tables if t in usable)], _NEXTVAL) if obj.type == ObjectType.TRIGGER else []
         kept = {m.group(1) for m in _KEPT_IN.finditer(code)}
         kept |= {name for m in _SELECTED_INTO.finditer(code) for name in re.findall(rf"(?<![\w$#:.]){_NAME}", m.group(1))}
         if kept:
             names = "|".join(map(re.escape, sorted(kept)))
             pattern = re.compile(rf"(?<![\w$#:.])(?:{names})(?![\w$#])", re.I)
-            filled += [f for f in filled_columns([obj, *(t for t in tables if t in usable)], pattern)]
+            own += filled_columns([obj, *(t for t in tables if t in usable)], pattern)
+            filled += own
+        if obj.type == ObjectType.TRIGGER and obj.trigger is not None and _TRIGGER_UPDATES.search(_unquoted(code)):
+            table = key_of_object(obj.trigger.table)
+            found.on_update.setdefault(table, set()).update(column for name, column in own if name == table)
     for name, table in oracle_tables([o.source_code for o in tables if o in usable]).items():
         found.defaults[name] = [(c.name.lower(), s.lower()) for c in table.columns.values()
                                 for s in _SEQUENCE.findall(_unquoted(c.default or ""))]
@@ -104,12 +114,24 @@ def generated_columns(objects: Iterable) -> Generated:
     return found
 
 
-def _columns_of(table: str | None, generated: Mapping[str, set[str]]) -> set[str]:
-    """The generated columns of ``table``; those of every table when it is not an uploaded table (a view, say)."""
+def _key(table: str | None) -> str | None:
     from app.validation.table_names import key_of_reference
 
-    key = key_of_reference(re.sub(r"\s", "", table)) if table else None
+    return key_of_reference(re.sub(r"\s", "", table)) if table else None
+
+
+def _columns_of(table: str | None, generated: Mapping[str, set[str]]) -> set[str]:
+    """The generated columns of ``table``; those of every table when it is not an uploaded table (a view, say)."""
+    key = _key(table)
     return generated[key] if key in generated else set().union(*generated.values())
+
+
+def _changed_columns(text: str, table: str | None, generated: Mapping[str, set[str]]) -> set[str]:
+    """The columns that a sequence fills when the UPDATE in ``text`` runs, by a trigger or with SET column = DEFAULT.
+    Any other column still holds what it held before: a number that is read back."""
+    key, on_update = _key(table), getattr(generated, "on_update", {})
+    by_trigger = on_update.get(key, set()) if key in generated else set().union(*on_update.values())
+    return by_trigger | ({c.lower() for c in _SET_DEFAULT.findall(text)} & _columns_of(table, generated))
 
 
 def _argument_of(masked: str, start: int, position: int) -> str | None:
@@ -133,14 +155,16 @@ def _argument_of(masked: str, start: int, position: int) -> str | None:
 
 def _used_twice(text: str, generated: Mapping[str, set[str]]) -> str | None:
     """The sequence that the statement in ``text`` uses more than once, counting the DEFAULTs of the table it fills."""
-    from app.validation.table_names import key_of_reference
-
     used = [name.lower() for name in _SEQUENCE.findall(text)]
     defaults = getattr(generated, "defaults", {})
-    into = _INTO.search(text)
+    into, update = _INTO.search(text), list(_UPDATE.finditer(text))
     filled: list[list[str]] = [[]]
-    if into and any(defaults.values()):
-        key = key_of_reference(re.sub(r"\s", "", into.group(1))) if into.group(1) else None
+    if update and not into and any(defaults.values()):
+        key, changed = _key(update[-1].group(1)), {c.lower() for c in _SET_DEFAULT.findall(text)}
+        filled = [[s for column, s in rows if column in changed]
+                  for name, rows in defaults.items() if name == key or key not in generated] or [[]]
+    elif into and any(defaults.values()):
+        key = _key(into.group(1))
         listed = {c.split(".")[-1].strip().lower() for c in (into.group(2) or "").strip(" \t\r\n()").split(",")}
         word = re.search(r"(?<![\w$#])DEFAULT(?![\w$#])", text, re.I)
         # without a column list every column gets a value, unless it is the word DEFAULT; a view or a MERGE: not known
@@ -193,10 +217,10 @@ def passed_on(masked: str, generated: Mapping[str, set[str]]) -> tuple[str, int]
                 return "NEXTVAL is kept in a variable or passed on", use.start()
             assigned += [(name.lower(), at + start, piece.end()) for name in names]
         for returning in _RETURNING.finditer(text):
-            into = list(_INTO.finditer(text, 0, returning.start()))
-            if not into:
-                continue                                   # RETURN of a function, not of a statement that fills a row
-            fresh = _columns_of(into[-1].group(1), generated)
+            into, update = (list(p.finditer(text, 0, returning.start())) for p in (_INTO, _UPDATE))
+            fresh = _columns_of(into[-1].group(1), generated) if into else set()       # neither: RETURN of a function
+            if update:
+                fresh = fresh | _changed_columns(text, update[-1].group(1), generated)
             hit = sorted(fresh & {w.lower() for w in re.findall(_NAME, returning.group(1))})
             if hit:
                 return f"RETURNING {hit[0]} INTO, a number from a sequence", at + returning.start()

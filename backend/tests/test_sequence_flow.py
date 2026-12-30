@@ -115,6 +115,28 @@ def test_returning_a_column_that_a_trigger_fills_stops():
     assert "RETURNING id" in _found(TRIGGER % ":NEW.id := s.NEXTVAL;", PROC % "INSERT INTO a (n) VALUES (1) RETURNING id INTO v;")["p"]
 
 
+VERSION = "CREATE TRIGGER g BEFORE %s ON a FOR EACH ROW %s END;\n/\n"
+
+
+@pytest.mark.parametrize("trigger", ["BEGIN :NEW.n := s.NEXTVAL;", "DECLARE w NUMBER; BEGIN w := s.NEXTVAL; :NEW.n := w;"])
+@pytest.mark.parametrize("event, stops", [("UPDATE", True), ("INSERT OR UPDATE OF id", True), ("INSERT", False)])
+def test_an_update_that_returns_what_its_trigger_fills_stops(trigger, event, stops):
+    """Another column, or one that only an INSERT fills, still holds what it held before."""
+    update = PROC % "UPDATE a SET id = 1 RETURNING n INTO v; INSERT INTO b (id) VALUES (v);"
+    assert ("p" in _found(VERSION % (event, trigger), update)) is stops
+    assert "p" not in _found(VERSION % (event, trigger), update.replace("RETURNING n", "RETURNING id"))
+
+
+@pytest.mark.parametrize("body, stops", [
+    ("UPDATE d SET id = DEFAULT RETURNING id INTO v;", True), ("UPDATE legacy.d t SET t.id = DEFAULT RETURNING(t.id) INTO v;", True),
+    ("UPDATE d SET id = DEFAULT, n = s.NEXTVAL;", True), ("UPDATE e SET id = DEFAULT, n = DEFAULT;", True),
+    ("UPDATE d SET id = DEFAULT;", False), ("UPDATE d SET n = DEFAULT RETURNING id INTO v;", False),
+    ("UPDATE d SET id = DEFAULT, n = s2.NEXTVAL;", False), ("UPDATE e SET id = DEFAULT, n = 1;", False),
+])
+def test_an_update_to_a_default_that_draws_a_number(body, stops):
+    assert ("p" in _found(PROC % body)) is stops
+
+
 @pytest.mark.parametrize("body", [
     "OPEN r FOR 'SELECT id FROM a';", "OPEN r FOR v;", "OPEN r FOR 'SELECT ' || v USING v;", "EXECUTE IMMEDIATE v;",
     "DBMS_UTILITY.EXEC_DDL_STATEMENT('DROP TABLE a');", "SYS.\"DBMS_UTILITY\".\"EXEC_DDL_STATEMENT\"(v);",
