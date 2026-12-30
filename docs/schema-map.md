@@ -62,6 +62,9 @@ These commands would lose data or let older code use an unconfirmed map, so they
 | `alembic stamp --purge` to anything but the newest revision | any of the above holds |
 | `--sql` scripts through 0007, or down through 0006 or 0004 | always: a script cannot check the data |
 
+`alembic stamp head` on a database at 0006 marks 0007 as applied without running it. This is not refused. A later
+downgrade then fails with an error and changes nothing. Use `alembic upgrade head`.
+
 A downgrade to 0006 does not bring back the column default that 0006 set, so older code that sends no map gets
 an error instead of an invented one. The check cannot stop a manual `DROP TABLE`, rows deleted by hand,
 or an older copy of the code. A revision that commits midway
