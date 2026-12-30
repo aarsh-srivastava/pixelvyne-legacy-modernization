@@ -104,7 +104,8 @@ without `TARGET_SCHEMA_OWNER_URL` is refused; neither falls back to the other.
 
 **Sequences.** PostgreSQL goes on from Oracle's `LAST_NUMBER`, which is above every number Oracle gave out; numbers
 from Oracle's cache may be skipped. The run is refused when that number is outside the range, or not above
-every value in the columns the code fills from the sequence. If the code does not show such a column, the
+every value in the columns the code fills with the plain `seq.NEXTVAL`. If the code or its comments name the sequence in any
+other way (an expression, a variable, `CURRVAL`, a string), or the code runs dynamic SQL, a collision is not ruled out and the
 sequence needs a sign-off. This says that future numbers are safe, not which ones Oracle gave out before.
 
 **The tests afterwards** run the original code on the Oracle copy. Its changes to rows are rolled back, but

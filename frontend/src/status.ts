@@ -31,6 +31,7 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
     case 'running':
       return 'info'
     case 'needs_human':
+    case 'not_run':
     case 'open':
     case 'deployed_not_tested':
       return 'warn'
@@ -40,6 +41,11 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
     default:
       return 'muted'
   }
+}
+
+/** A run's badge. A finished job says only that the engine returned; what the run came to is its outcome. */
+export function shownStatus(job: string, outcome?: string | null): string {
+  return job === 'completed' && outcome ? outcome : job
 }
 
 export const STATUS_ORDER: ObjectStatus[] = ['passed', 'passed_needs_review', 'needs_human', 'not_converted', 'error']

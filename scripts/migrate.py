@@ -84,7 +84,7 @@ from app.orchestration.dialect import dialect_for  # noqa: E402
 from app.orchestration.live_engine import (  # noqa: E402
     LiveRunRefused, LiveTargetUnreachable, confirmed_non_production, live_target_lock, schema_migrator,
 )
-from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
+from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, StoppedWithTables, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
 from app.schema.active import schema_map_in_use  # noqa: E402
 from app.schema.cli import SchemaMapFileError, add_schema_map_argument, load_schema_map  # noqa: E402
@@ -300,6 +300,9 @@ def _migrate(args, dialect) -> int:
     except LiveRunRefused as exc:            # e.g. another live run holds the target: nothing ran
         print(str(exc))
         return EXIT_NOT_RUN
+    except StoppedWithTables as exc:
+        print(f"\n{exc} No run file was written.")
+        return EXIT_FAILED
     except MigrationInputError as exc:
         print(f"The input cannot be migrated:\n{exc}\nNothing was run.")
         return EXIT_NOT_RUN

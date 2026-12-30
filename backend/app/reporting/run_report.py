@@ -18,7 +18,7 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 
-from app.contracts.pipeline import TRIGGER_NOTE
+from app.contracts.pipeline import COMMIT_UNKNOWN, TRIGGER_NOTE
 from app.contracts.statuses import SIGN_OFF
 from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report, untested_reason
 
@@ -124,7 +124,10 @@ def evidence_lines(run) -> list[tuple[str, str]]:
                  ("Rows", "Not compared. The target was prepared before the run, and this run copied nothing."),
                  ("Next sequence numbers", "Not compared with Oracle.")]
     elif ready < len(schema.objects):
-        lines = [(name, "Not in the target.") for name in ("Tables and sequences", "Rows", "Next sequence numbers")]
+        unknown = any(p.startswith(COMMIT_UNKNOWN) for p in schema.problems)
+        said = (f"Not known: {COMMIT_UNKNOWN}, so look into the target." if unknown else
+                "Nothing from this run is in the target.")
+        lines = [(name, said) for name in ("Tables and sequences", "Rows", "Next sequence numbers")]
     else:
         rows = sum(o.rows_copied or 0 for o in kinds["table"])
         same = {"verified": "The number of rows and the checksum are the same on both databases for every table.",

@@ -14,20 +14,23 @@ import re
 import uuid
 from decimal import Decimal
 
+import psycopg
 import pytest
 from pydantic import SecretStr, ValidationError
 
 from app.config import Settings, settings
-from app.contracts import MigrationRun, ObjectStatus, RunStatus, SourceFile, TargetEnvironment
+from app.contracts import MigrationOptions, MigrationRun, ObjectStatus, RunStatus, SourceFile, TargetEnvironment
 from app.migration.target_roles import DEPLOYER_ROLE, SCHEMA_OWNER_ROLE, ensure_roles, ensure_schema_owner
 from app.orchestration import live_engine
 from app.orchestration.live_engine import NO_SCHEMA_OWNER, UNKNOWN_PREPARATION, LiveRunRefused, schema_migrator
+from app.orchestration.migration_runs import SHOWN_REFUSALS
 from app.orchestration.oracle_dialect import OracleDialect
-from app.orchestration.pipeline import analyse
+from app.orchestration.pipeline import PipelineEngine, StoppedWithTables, analyse
 from app.orchestration.source_guard import NOT_DISPOSABLE
+from app.orchestration.stages import live_stages_with
 from app.reporting.run_report import evidence_lines, render_run_report
 from app.schema.active import schema_map_in_use
-from app.schema.migrator import LiveSchemaMigrator, contents
+from app.schema.migrator import LiveSchemaMigrator, contents, sequence_risks
 from app.validation.answer_key import recorded_result
 from tests.target_pg import ADMIN_URL, DEPLOYER_PASSWORD, RUNNER_PASSWORD, _admin_connect
 from tests.test_structure_check import CATALOG, RECORDED, SOURCES, RecordedCursor
@@ -313,6 +316,11 @@ def test_db_an_unmarked_oracle_is_refused(target):
     ("DROP FUNCTION pv_compat.connect_by_no_cycle(boolean)", "connect_by_no_cycle", 0),
     ("CREATE FUNCTION public.t() RETURNS event_trigger LANGUAGE plpgsql AS 'BEGIN END'; "
      "CREATE EVENT TRIGGER e ON ddl_command_end EXECUTE FUNCTION public.t()", "event trigger e", 0),
+    ("CREATE CAST (varchar AS numeric) WITH INOUT AS IMPLICIT", "cast character varying as numeric", 0),
+    ("CREATE LANGUAGE plx HANDLER plpgsql_call_handler", "language plx", 0),
+    ("CREATE FUNCTION pg_catalog.zz() RETURNS int LANGUAGE sql AS 'SELECT 1'", "routine pg_catalog.zz", 0),
+    ("DO $$BEGIN EXECUTE format('ALTER DATABASE %I SET session_replication_role = replica', current_database()); END$$",
+     "database setting session_replication_role", 0),
 ])
 def test_db_a_target_that_is_not_empty_is_refused_and_left_as_it_is(target, statement, word, relations):
     with target.admin() as conn:
@@ -369,8 +377,6 @@ def test_db_an_upload_that_differs_from_oracle_is_not_created(target):
 
 
 def test_db_a_commit_that_was_not_confirmed_is_never_created(target):
-    import psycopg
-
     class Lost(psycopg.Connection):
         def commit(self):
             self.close()
@@ -381,10 +387,70 @@ def test_db_a_commit_that_was_not_confirmed_is_never_created(target):
     assert "rolled back" not in " ".join(o.reason for o in result.objects)
 
 
-def test_db_a_failed_migration_is_a_failed_run_that_converts_nothing(target):
-    from app.orchestration.pipeline import PipelineEngine
-    from app.contracts import MigrationOptions
+class _LostAnswer(psycopg.Connection):
+    """The commit is done, but its answer never arrives."""
 
+    def commit(self):
+        super().commit()
+        raise psycopg.OperationalError("lost")
+
+
+def _run(target, oracle=None, options=None, sources=SOURCES, connect=None, **engine):
+    oracle = oracle or Oracle()
+    with schema_map_in_use({"legacy": "public"}):
+        return PipelineEngine(live_stages_with(dialect=oracle), dialect=oracle, **engine).run_migration(
+            sources, options or MigrationOptions(), target.env, schema=LiveSchemaMigrator(target.owner_url, oracle, connect))
+
+
+def test_db_after_a_lost_answer_the_report_does_not_say_what_is_in_the_target(target):
+    run = _run(target, connect=lambda url: (_LostAnswer if SCHEMA_OWNER_ROLE in url else psycopg.Connection).connect(url))
+    assert run.status is RunStatus.FAILED and target.relations()
+    assert all(text.startswith("Not known: ") for _, text in evidence_lines(run)[:3])
+
+
+def test_db_gemini_without_its_key_is_refused_before_anything_is_created(target):
+    run = _run(target, options=MigrationOptions(gemini=True, gemini_request_budget=5), gemini_configured=lambda: False)
+    assert run.status is RunStatus.NOT_RUN and target.relations() == 0
+    assert len(run.problems) == 2 and "GEMINI_API_KEY" in run.problems[0] and "Redis" in run.problems[1]
+    assert {o.status.value for o in run.schema_result.objects} == {"not_run"}
+    assert _run(target).status is RunStatus.COMPLETED           # so the next run can start
+
+
+def test_db_a_crash_after_the_commit_says_that_the_tables_are_there(target):
+    class Gone(Oracle):
+        @contextlib.contextmanager
+        def source_session(self, env):
+            raise RuntimeError("ora-sentinel-pw")
+            yield
+
+    with pytest.raises(StoppedWithTables, match=r"\(RuntimeError\) after the tables were created.*another empty target") as stopped:
+        _run(target, Gone())
+    assert "sentinel" not in str(stopped.value) and target.relations()
+    with pytest.raises(StoppedWithTables) as stopped:
+        raise StoppedWithTables("X")
+    assert type(stopped.value).__name__ in SHOWN_REFUSALS       # the run page shows this text, not "Nothing was kept"
+
+
+def test_db_a_table_keeps_both_reasons_for_its_sign_off(target):
+    unread = SourceFile.of("99.sql", "ALTER TABLE employees ADD SUPPLEMENTAL LOG DATA (ALL) COLUMNS;\n")
+    run = _run(target, sources=[*SOURCES, unread])
+    [reason] = [o.reason for o in run.objects if o.object_id == "table:legacy.employees"]
+    assert reason.startswith("Needs sign-off: ") and "99.sql line 1" in reason and "in bytes" in reason
+
+
+def test_db_an_owner_who_may_create_schemas_through_public_is_refused(target):
+    with target.admin() as conn:
+        conn.execute(f'GRANT CREATE ON DATABASE "{target.name}" TO PUBLIC')
+    _refused(target, target.migrate(), f"{SCHEMA_OWNER_ROLE} has CREATE on the database")
+
+
+def test_db_a_package_body_that_only_oracle_has_is_refused(target):
+    sources = [SourceFile.of(s.name, re.sub(r"CREATE OR REPLACE PACKAGE BODY.*?\n/", "", s.text, flags=re.S)) for s in SOURCES]
+    assert [s.text for s in sources] != [s.text for s in SOURCES]
+    _refused(target, target.migrate(sources=sources), "Oracle has a body of package payroll_pkg")
+
+
+def test_db_a_failed_migration_is_a_failed_run_that_converts_nothing(target):
     def stages(*_args, **_kwargs):
         raise AssertionError("nothing may be converted")
 
@@ -396,7 +462,7 @@ def test_db_a_failed_migration_is_a_failed_run_that_converts_nothing(target):
     status = {o.object_id: o.status.value for o in run.objects}
     assert status["table:legacy.employees"] == "needs_human" and status["procedure:legacy.calc_bonus"] == "not_converted"
     assert "The tables could not be migrated, so nothing was converted:" in render_run_report(run)
-    assert dict(evidence_lines(run))["Rows"] == "Not in the target."
+    assert dict(evidence_lines(run))["Rows"] == "Nothing from this run is in the target."
     stored = json.loads(run.model_dump_json())
     assert MigrationRun.model_validate(stored) == run
     for change, message in (({"status": "not_run"}, "failed exactly when"), ({"status": "completed"}, "failed exactly when"),
@@ -427,9 +493,34 @@ def test_only_the_two_words_are_known_and_neither_replaces_the_other(monkeypatch
 
 
 def test_the_sample_names_a_column_for_every_use_of_its_sequences():
-    from app.schema.migrator import sequence_risks
-
     objects = analyse(SOURCES).objects
     oracle = Oracle()
     oracle.cursor().execute("SET TRANSACTION READ ONLY")
     assert [sequence_risks(oracle.cursor(), CATALOG, s, objects) for s in CATALOG.sequences.values()] == [([], []), ([], [])]
+
+
+_INTO_RUNS = "INSERT INTO payroll_runs (run_id, emp_id) VALUES (%s, 1);"
+
+
+@pytest.mark.parametrize("body, safe", [
+    (_INTO_RUNS % "payroll_run_seq.NEXTVAL", True),
+    (_INTO_RUNS % "legacy.payroll_run_seq.NEXTVAL", True),
+    (_INTO_RUNS % "payroll_run_seq.NEXTVAL - 900", False),
+    (_INTO_RUNS % "payroll_run_seq.NEXTVAL * 10", False),
+    (_INTO_RUNS % "MOD(payroll_run_seq.NEXTVAL, 100)", False),
+    (_INTO_RUNS % "TO_NUMBER('9' || payroll_run_seq.NEXTVAL)", False),
+    ("v := payroll_run_seq.NEXTVAL; " + _INTO_RUNS % "v", False),
+    (_INTO_RUNS % "payroll_run_seq.NEXTVAL" + " INSERT INTO salary_audit (audit_id) VALUES (payroll_run_seq.CURRVAL);", False),
+    (_INTO_RUNS % "payroll_run_seq.NEXTVAL" + " EXECUTE IMMEDIATE 'BEGIN :1 := payroll_run_seq.NEXTVAL; END;' USING OUT v;", False),
+    (_INTO_RUNS % "payroll_run_seq.NEXTVAL" + " EXECUTE IMMEDIATE 'SELECT payroll_' || 'run_seq.NEXTVAL FROM dual' INTO v;", False),
+])
+def test_only_a_plain_next_number_says_which_column_is_safe(body, safe):
+    """The column holds 500 and the next number is 1000: safe for the plain number, unknown for anything else."""
+    code = SourceFile.of("p.sql", f"CREATE OR REPLACE PROCEDURE p IS\n v NUMBER;\nBEGIN\n{body}\nEND;\n/\n")
+    oracle = Oracle(tables={"PAYROLL_RUNS": [{"RUN_ID": 500, "EMP_ID": 101}]})
+    oracle.cursor().execute("SET TRANSACTION READ ONLY")
+    with schema_map_in_use({"legacy": "public"}):
+        objects = analyse([*[s for s in SOURCES if "schema" in s.name], code]).objects
+    unsafe, unknown = sequence_risks(oracle.cursor(), CATALOG, CATALOG.sequences["PAYROLL_RUN_SEQ"], objects)
+    assert unsafe == [] and bool(unknown) is not safe
+    assert all("not ruled out" in text for text in unknown)

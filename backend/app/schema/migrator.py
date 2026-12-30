@@ -30,7 +30,9 @@ from app.contracts import (
     ParityCheck, SchemaMigrationResult, SchemaObjectOutcome, SchemaObjectStatus, SourceFile, TargetEnvironment,
     parse_object_id,
 )
+from app.contracts.pipeline import COMMIT_UNKNOWN
 from app.migration.compat import COMPAT_SCHEMA, changed_helpers
+from app.migration.features import mask_oracle
 from app.migration.prepared_target import (
     DEPLOYER_TABLE_PRIVILEGES, RUNNER_SEQUENCE_PRIVILEGES, RUNNER_TABLE_PRIVILEGES, PreparedTargetSchema, preflight,
 )
@@ -42,6 +44,8 @@ from app.schema.structure_check import (
     BIGINT_MAX, byte_lengths, inventory_differences, sequence_differences, table_differences, unsupported,
 )
 
+_PACKAGE_BODY = re.compile(r'\bPACKAGE\s+BODY\s+(?:"?[\w$#]+"?\s*\.\s*)?"?([\w$#]+)', re.I)
+_DYNAMIC_SQL = re.compile(r"\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\b", re.I)
 SETUP_HINT = "run scripts/setup_target_roles.py --schema-owner on an empty target"
 #: Every catalogue whose objects live in a schema: (catalogue, schema column, name column, what it is).
 _IN_A_SCHEMA = (
@@ -70,6 +74,13 @@ _DATABASE_WIDE = (
     # pv_deployer's own come from the setup script and act only on what pv_deployer creates
     ("SELECT 'for ' || pg_get_userbyid(defaclrole) FROM pg_default_acl WHERE defaclrole <> 'pv_deployer'::regrole",
      "default privileges"),
+    # everything PostgreSQL installs itself has a smaller oid (FirstNormalObjectId)
+    ("SELECT castsource::regtype || ' as ' || casttarget::regtype FROM pg_cast WHERE oid >= 16384", "cast"),
+    ("SELECT lanname FROM pg_language WHERE oid >= 16384", "language"),
+    # for everybody in this database, such as session_replication_role, which switches keys and triggers off
+    ("SELECT split_part(s.setting, '=', 1) FROM pg_db_role_setting d, unnest(d.setconfig) s(setting) "
+     " WHERE d.setrole = 0 AND d.setdatabase = (SELECT oid FROM pg_database WHERE datname = current_database())",
+     "database setting"),
 )
 
 
@@ -108,11 +119,16 @@ class LiveSchemaMigrator:
         self._owner_url = owner_url
         self._dialect = dialect
         self._connect = connect or _connect
+        self.committed = False          # the tables of the last migrate are in the target
+
+    def refuse(self, env: TargetEnvironment, expected: list[str], problems: list[str]) -> SchemaMigrationResult:
+        """The result when the run cannot go on for another reason, so that nothing is created for it."""
+        return self._stopped(env, expected, problems, False)
 
     def migrate(self, sources: list[SourceFile], env: TargetEnvironment, *, expected_tables: list[str],
                 expected_sequences: list[str]) -> SchemaMigrationResult:
         expected = [*expected_tables, *expected_sequences]
-        began = False
+        began = self.committed = False
         try:
             with self._dialect.source_connection(env) as oracle, \
                     contextlib.closing(self._connect(self._owner_url.get_secret_value())) as owner:
@@ -121,7 +137,7 @@ class LiveSchemaMigrator:
                 outcomes = _migrate(oracle, owner, sources, ready, expected_tables, expected_sequences)
                 began = "commit"
                 owner.commit()
-                began = "done"
+                began, self.committed = "done", True
         except Exception as exc:  # noqa: BLE001 - every cause ends as an outcome with a safe reason
             if began != "done":         # only closing a connection failed: the tables are there
                 return self._stopped(env, expected, _problems(exc), began)
@@ -130,9 +146,9 @@ class LiveSchemaMigrator:
     def _stopped(self, env: TargetEnvironment, expected: list[str], problems: list[str], began) -> SchemaMigrationResult:
         status, reason = SchemaObjectStatus.NOT_RUN, "Not created: the migration was refused before it began."
         if began == "commit":
-            status, reason = SchemaObjectStatus.FAILED, ("PostgreSQL did not confirm the commit, so it is not known "
+            status, reason = SchemaObjectStatus.FAILED, (f"{COMMIT_UNKNOWN}, so it is not known "
                                                          "whether this was created.")
-            problems = ["PostgreSQL did not confirm the commit: look whether the target is still empty before "
+            problems = [f"{COMMIT_UNKNOWN}: look whether the target is still empty before "
                         "running again", *problems]
         elif began:
             status, reason = SchemaObjectStatus.FAILED, "Not in the target: the migration failed and was rolled back."
@@ -166,6 +182,9 @@ class LiveSchemaMigrator:
             raise _Refused(problems)
 
         problems += inventory_differences(catalog, [o.object_id for o in parsed])
+        in_files = {name.upper() for s in sources for name in _PACKAGE_BODY.findall(mask_oracle(s.text))}
+        problems += [f"Oracle has a body of package {name.lower()}, which is not in the upload"
+                     for kind, name in sorted(catalog.objects) if kind == "PACKAGE BODY" and name not in in_files]
         for name, table in sorted(catalog.tables.items()):
             found = unsupported(table) + copy_problems(table, catalog.character_set)
             found += [f"foreign key ({', '.join(c.columns).lower()}) has ON DELETE {c.delete_rule}: PostgreSQL would "
@@ -224,6 +243,9 @@ class LiveSchemaMigrator:
         if members:
             problems.append(f"{', '.join(m for (m,) in members)} can act as {SCHEMA_OWNER_ROLE}: {SETUP_HINT}")
         problems += [f"{SCHEMA_OWNER_ROLE} {what}, which it may not: {SETUP_HINT}" for what in schema_owner_excess(owner, (target,))]
+        problems += [f"{SCHEMA_OWNER_ROLE} has {right} on the database, which it may not: {SETUP_HINT}"
+                     for right in ("CREATE", "TEMPORARY")
+                     if owner.execute("SELECT has_database_privilege(current_database(), %s)", (right,)).fetchone()[0]]
         for role in (DEPLOYER_ROLE, RUNNER_ROLE):
             if owner.execute("SELECT NOT has_schema_privilege(%s, oid, 'USAGE') FROM pg_namespace WHERE nspname = %s",
                              (role, target)).fetchone() == (True,):
@@ -247,6 +269,10 @@ def contents(conn, target: str) -> list[str]:
     for query, what in _DATABASE_WIDE:
         found += [f"{what} {name}" for (name,) in conn.execute(f"{query} ORDER BY 1").fetchall()]
     for catalogue, schema_column, name_column, what in _IN_A_SCHEMA:
+        found += [f"{what} {name}" for (name,) in conn.execute(
+            f"SELECT n.nspname || '.' || x.{name_column} FROM {catalogue} x JOIN pg_namespace n ON n.oid = x.{schema_column} "
+            f"WHERE n.nspname IN ('pg_catalog', 'information_schema') AND x.oid >= 16384 "
+            f"AND NOT ({_REPEATS.get(catalogue, 'false')}) ORDER BY 1").fetchall()]
         # pv_compat's routines are compared one by one below; anything else in it counts
         rows = conn.execute(
             f"SELECT n.nspname || '.' || x.{name_column} FROM {catalogue} x JOIN pg_namespace n "
@@ -268,7 +294,9 @@ def sequence_risks(cursor, catalog: OracleCatalog, sequence, objects) -> tuple[l
 
     LAST_NUMBER is above every number Oracle gave out, so PostgreSQL goes on from there and may leave a gap.
     It is safe when it is in the sequence's range and above every value in the columns that the code fills
-    from the sequence. That does not say which numbers Oracle gave out before."""
+    with the plain ``seq.NEXTVAL``. Any other place that names the sequence (an expression, a variable, CURRVAL,
+    a string) and any dynamic SQL can put a number where nobody looked: that is "not ruled out", never safe.
+    That does not say which numbers Oracle gave out before."""
     from app.contracts import ObjectType
     from app.validation.generic import _code, filled_columns
 
@@ -277,16 +305,20 @@ def sequence_risks(cursor, catalog: OracleCatalog, sequence, objects) -> tuple[l
         unsafe.append("its next number is outside its range, so it can give none")
     if sequence.min_value < -BIGINT_MAX - 1:
         unsafe.append("its MINVALUE is below PostgreSQL's smallest")
-    use = re.compile(rf"(?<![\w$#]){re.escape(sequence.name)}\s*\.\s*NEXTVAL\b", re.I)
-    columns = filled_columns(objects, use)
-    # in a table, a DEFAULT; everywhere else each use in the code
-    uses = sum(len(use.findall(_code(o))) for o in objects if o.type is not ObjectType.TABLE)
-    uses += sum(1 for t in catalog.tables.values() for c in t.columns if c.default and use.search(c.default.replace('"', "")))
+    # each place that names it, strings and comments too; only a value that is nothing but its next number names a column
+    named = re.compile(rf"(?<![\w$#]){re.escape(sequence.name)}(?![\w$#])", re.I)
+    plain = re.compile(rf"\A\s*(?:[\w$#]+\s*\.\s*)?{re.escape(sequence.name)}\s*\.\s*NEXTVAL\s*\Z", re.I)
+    columns = filled_columns(objects, plain)
+    code = [o for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE)]
+    uses = sum(len(named.findall(o.source_code)) for o in code)
+    uses += sum(len(named.findall(c.default or "")) for t in catalog.tables.values() for c in t.columns)
     if not uses:
         unknown.append("no code in the upload uses it, so nothing shows which column its numbers must not collide with")
     elif len(columns) < uses:
-        unknown.append("the code also uses its numbers where no column could be named, so a collision there was not "
-                       "ruled out")
+        unknown.append("the code also uses it in another way than to fill a column with its plain next number, so a "
+                       "collision there was not ruled out")
+    if any(_DYNAMIC_SQL.search(_code(o)) for o in code):
+        unknown.append("the code runs dynamic SQL, which could use it too, so a collision there was not ruled out")
     for table, column in sorted(set(columns)):
         found = catalog.tables.get(table.split(".")[-1].upper())
         source = next((c for c in found.columns if c.name == column.upper()), None) if found else None

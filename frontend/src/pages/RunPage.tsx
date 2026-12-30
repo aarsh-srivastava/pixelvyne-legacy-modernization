@@ -4,7 +4,7 @@ import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
-import { NOT_TESTED_LABEL, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownReason, shownUntested, statusLabel } from '../status'
+import { NOT_TESTED_LABEL, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownReason, shownStatus, shownUntested, statusLabel } from '../status'
 import { FINISHED, type MigrationRun, type ObjectOutcome, type Run } from '../types'
 
 export const POLL_MS = 1500
@@ -40,7 +40,7 @@ export function RunPage({ runId, tab }: { runId: string; tab: string }) {
   return (
     <section>
       <p className="crumbs"><a href={href.projects()}>Projects</a> / <a href={href.project(run.project_id)}>{projectName ?? 'project'}</a> / run</p>
-      <h1>Migration run <Badge status={run.status} /></h1>
+      <h1>Migration run <Badge status={shownStatus(run.status, run.result?.status)} /></h1>
       <ErrorBox message={error} />
       <dl className="facts">
         <div><dt>Started</dt><dd>{when(run.started_at ?? run.created_at)}</dd></div>
