@@ -56,8 +56,11 @@ from app.migration.features import (
     schema_map_findings,
     semantic_risks,
 )
+from app.migration.table_reach import with_unseen_uses
+from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unclear_keys, unresolved_reference_kinds
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
+from app.contracts.object_ids import normalize_identifier
 from app.contracts.readiness import redact
 
 #: Unresolved-reference kinds that stop an object, and their finding codes.
@@ -122,6 +125,109 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
+#: The finding's name for a table that cannot be migrated for a reason of its own or of a table it references.
+UNSUPPORTED_TABLE = "UNSUPPORTED_TABLE"
+
+
+def _stopped_with(graph: DependencyGraph, root: str, tables: frozenset[str]) -> list[str]:
+    """What ``root`` stops: everything that relies on it, except a table or view (``tables``) reached only
+    because its trigger is stopped. The trigger and the code that fires it are stopped; the table is created
+    and checked without it (review of PR 58, findings 1 and 5). Return ``sorted(graph.downstream(root))`` to
+    stop the table too."""
+    reached = set(graph.downstream(root)) - {root}
+    waiting, stopped = reached & tables, reached - tables
+    uses: dict[str, set[str]] = {t: set() for t in waiting}
+    for link in graph.links if waiting else ():
+        if link.source in uses:
+            uses[link.source].add(link.target)
+    while by_use := {t for t in waiting if uses[t] & (stopped | {root})}:
+        stopped |= by_use
+        waiting -= by_use
+    return sorted(stopped)
+
+
+def _root_causes(stops: Mapping[str, list[str]], unmapped_refs: Mapping[str, list[str]],
+                 downstream: Mapping[str, list[str]]) -> dict[str, list[str]]:
+    """{object id: the root objects that stop it}, for each object another object stops.
+
+    ``stops``: tables and routines with an unresolved reference of their own; each is a root for what uses
+    it. ``unmapped_refs``: tables whose foreign keys lead to an uploaded table of an unmapped schema; that
+    table is the root, for them and for what uses them. A root is never itself stopped by another object
+    (the run's contract refuses it), so one that is gives way to its own roots; in a cycle, where each stops
+    the other, neither gives way.
+    """
+    causes: dict[str, set[str]] = {}
+    for root in stops:
+        for object_id in downstream[root]:
+            causes.setdefault(object_id, set()).add(root)
+    for table, refs in unmapped_refs.items():
+        for object_id in [table, *downstream[table]]:
+            causes.setdefault(object_id, set()).update(refs)
+    possible = {*stops, *(ref for refs in unmapped_refs.values() for ref in refs)}
+    above = {r: {c for c in causes.get(r, ()) if c != r and r not in causes.get(c, ())} for r in possible}
+
+    def roots(found: set[str]) -> set[str]:
+        seen, result, queue = set(), set(), list(found)
+        while queue:
+            cause = queue.pop()
+            if cause in seen:
+                continue
+            seen.add(cause)
+            if above[cause]:
+                queue.extend(above[cause])
+            else:
+                result.add(cause)
+        return result
+
+    final = {o: roots(above[o] if o in possible else found) - {o} for o, found in causes.items()}
+    return {o: sorted(found) for o, found in final.items() if found}
+
+
+#: Starts the finding of a statement in the upload that became no object.
+STATEMENT_NOT_READ = "STATEMENT_NOT_READ"
+
+
+def _unread_findings(unread: Iterable, objects: list[IRObject]) -> list[ReadinessFinding]:
+    """A warning for each statement the parser did not read, on the object it names; else on the first object
+    of its file, else on the first of all, because a finding must stand on one. It stops nothing: the object is
+    migrated as its own CREATE says, without what this statement adds."""
+    order = {kind: i for i, kind in enumerate((ObjectType.TABLE, ObjectType.VIEW))}
+    ranked = sorted((o for o in objects if not o.package), key=lambda o: (order.get(o.type, 2), o.object_id))
+    named: dict[tuple[str, str], IRObject] = {}
+    in_file: dict[str | None, IRObject] = {}
+    for obj in ranked:
+        named.setdefault((parse_object_id(obj.object_id).schema, obj.name), obj)
+        in_file.setdefault(obj.source_file, obj)
+    from app.schema.schema_map import upload_schema
+
+    findings = []
+    for u in unread:
+        try:
+            path = [normalize_identifier(n) for n in u.names]
+        except ValueError:
+            path = []
+        own = named.get((path[-2] if len(path) > 1 else upload_schema(), path[-1])) if path else None
+        lines = ", ".join(map(str, u.lines[:20])) + (f" and {len(u.lines) - 20} more" if len(u.lines) > 20 else "")
+        many = f" ({len(u.lines)} statements, on lines {lines})" if len(u.lines) > 1 else ""
+        if u.dash:
+            said = ("this command ends in a dash, so SQL*Plus takes the next line as part of it and never runs that "
+                    "line; PixelVyne reads the line as a statement of its own")
+        elif u.skipped:
+            said = ("this command ends in a dash, so PixelVyne takes the text after it as part of the command, as "
+                    "SQL*Plus does, and does not read it")
+        elif u.partly:
+            said = "PixelVyne read this statement only in part, so its result cannot be relied on"
+        else:
+            said = "PixelVyne does not read this statement, so nothing it does is migrated or checked"
+        if own is None and not (u.dash or u.skipped):
+            said += ". It names no object of this upload that PixelVyne knows; it is listed here because a finding needs one"
+        findings.append(ReadinessFinding(
+            severity=SEVERITY_OF[FindingCode.ANALYSIS_INCOMPLETE], code=FindingCode.ANALYSIS_INCOMPLETE,
+            object_id=(own or in_file.get(u.file) or ranked[0]).object_id, source_file=u.file, line=u.lines[0],
+            text=redact(u.text), detail=redact(f"{STATEMENT_NOT_READ}: {u.what}{many}: {said}")))
+    return findings
+
+
 def build_readiness(
     objects: Iterable[IRObject],
     routes: Mapping[str, Route],
@@ -130,6 +236,8 @@ def build_readiness(
     locations: Mapping[str, object] | None = None,
     *,
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
+    joined_words: frozenset[str] | None = None,
+    unread: Iterable = (),
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -139,33 +247,70 @@ def build_readiness(
 
     # Missing and external references: each stops its object and everything downstream.
     stops: dict[str, list[str]] = {}       # object_id -> its own stopping references
-    for unresolved in graph.unresolved:
-        code = _STOPPING_KINDS.get(unresolved.kind)
-        if code is None:
-            continue                           # system objects never block
-        for object_id in unresolved.referenced_by:
-            stops.setdefault(object_id, []).append(unresolved.reference)
-    downstream = {root: sorted(set(graph.downstream(root)) - {root}) for root in stops}
+    kinds = unresolved_reference_kinds(objects, graph)
+    for (object_id, reference), kind in kinds.items():
+        if kind in _STOPPING_KINDS:            # system objects never block
+            stops.setdefault(object_id, []).append(reference)
+    # A table whose foreign key leads to an uploaded table of an unmapped schema is stopped the same way, with
+    # all that uses it: that schema has no place in PostgreSQL until someone decides (FK-7, 28 Dec audit).
+    unmapped = outside_schema_map(by_id)
+    unmapped_refs = {o.object_id: refs for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped
+                     and (refs := sorted(unmapped.intersection(o.depends_on)))}
+    # And a table with a foreign key that does not tell which table it means: every one it may be is named.
+    unclear = unclear_keys(o for o in objects if o.type is ObjectType.TABLE)
+    said = {table: {ref for refs in reasons.values() for ref in refs} for table, reasons in unclear.items()}
+    for table, refs in said.items():
+        if refs:
+            stops[table] = sorted({*stops.get(table, ()), *refs})
+    roots = {*stops, *unmapped_refs}
+    tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
+    reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
+    downstream = {root: _stopped_with(reach, root, tables) for root in roots}
+    stopped_by = _root_causes(stops, unmapped_refs, downstream)
+
+    def blocks(root: str) -> list[str]:
+        return [root, *(o for o in downstream[root] if o in stopped_by or o in stops)]
+
     for root, refs in stops.items():
         obj, location = by_id[root], locations.get(root)
-        kinds = {u.reference: u.kind for u in graph.unresolved}
         for ref in sorted(refs):
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
+            if ref in said.get(root, ()):
+                continue                     # which table the key means is the problem: said below, for every such key
             note = (reference_notes or {}).get(root, {}).get(ref)
             if note is not None:             # what the id cannot say: never "in no uploaded file" for these
                 findings.append(_finding(
                     FindingCode.EXTERNAL_REFERENCE, obj, location, hit.line if hit else None,
-                    hit.text if hit else None, "requires a decision: " + _noted(*note, path), [root, *downstream[root]]))
+                    hit.text if hit else None, "requires a decision: " + _noted(*note, path), blocks(root)))
                 continue
-            detail = (f"refers to {path}, which is in no uploaded file" if kinds[ref] == "missing"
+            kind = kinds[root, ref]
+            detail = (f"refers to {path}, which is in no uploaded file" if kind == "missing"
                       else f"requires a decision: refers to {path}, in another schema ({_map_note(path)})")
-            findings.append(_finding(_STOPPING_KINDS[kinds[ref]], obj, location, hit.line if hit else None,
-                                     hit.text if hit else None, detail, [root, *downstream[root]]))
+            findings.append(_finding(_STOPPING_KINDS[kind], obj, location, hit.line if hit else None,
+                                     hit.text if hit else None, detail, blocks(root)))
+    for table, refs in unmapped_refs.items():
+        for ref in refs:
+            hit = next((r for r in references[table].references if r.target == ref), None) if table in references else None
+            detail = (f"requires a decision: refers to {ref.split(':', 1)[1]}, in Oracle schema "
+                      f"{parse_object_id(ref).schema}, which is not in the project's schema map, so nothing says "
+                      "where it goes in PostgreSQL")
+            findings.append(_finding(FindingCode.EXTERNAL_REFERENCE, by_id[table], locations.get(table),
+                                     hit.line if hit else None, hit.text if hit else None, detail, blocks(table)))
+
+    for table, reasons in unclear.items():
+        for why, refs in reasons.items():
+            if not refs:
+                continue                     # no id can hold the name: the table's own finding below says it
+            named = {*refs, *(f"table:{ref.split(':', 1)[1]}" for ref in refs)}
+            hit = next((r for r in references[table].references if r.target in named), None) if table in references else None
+            findings.append(_finding(FindingCode.EXTERNAL_REFERENCE, by_id[table], locations.get(table),
+                                     hit.line if hit else None, hit.text if hit else None,
+                                     f"requires a decision: {why}", blocks(table)))
 
     # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3);
     # and those declared with a quoted, case-sensitive name, which nothing downstream can check safely.
-    quoted = quoted_case_names(objects)
+    quoted, unusable = quoted_case_names(objects), tables_that_cannot_migrate(objects)
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
             for detail in schema_map_findings([obj.object_id]):
@@ -175,6 +320,9 @@ def build_readiness(
                 findings.append(_finding(FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None,
                                          f"{QUOTED_NAME}: "
                                          + quoted_name_reason(obj.object_id, quoted[obj.object_id], own=True)))
+            elif obj.object_id in unusable and obj.object_id not in stops and obj.object_id not in stopped_by:
+                findings.append(_finding(FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None,
+                                         f"{UNSUPPORTED_TABLE}: {unusable[obj.object_id]}"))
 
     # Constructs, from the same feature report the converter routes by.
     for object_id, report in feature_reports(objects).items():
@@ -196,6 +344,7 @@ def build_readiness(
             if not reason.startswith("refers to "):
                 findings.append(_finding(FindingCode.ANALYSIS_INCOMPLETE, by_id[object_id], locations.get(object_id),
                                          None, None, reason))
+    findings += _unread_findings(unread, objects) if objects else []
     # Decision D2 (17 Dec): an upload with no object in the upload schema (ORACLE_USER) is not
     # reinterpreted: every schema keeps its name and its own entry in the map. Say so once.
     from app.schema.schema_map import upload_schema
@@ -217,8 +366,7 @@ def build_readiness(
 
     entries = []
     for obj in objects:
-        roots = sorted(r for r in stops if r != obj.object_id and obj.object_id in downstream[r])
-        blocked_by = sorted(stops.get(obj.object_id, [])) + roots
+        blocked_by = sorted(stops.get(obj.object_id, [])) + stopped_by.get(obj.object_id, [])
         location = locations.get(obj.object_id)
         entries.append(ReadinessObject(
             object_id=obj.object_id, type=obj.type, route=routes[obj.object_id],
@@ -339,12 +487,15 @@ def build_tickets(
     """One open ticket per needs_human outcome. ``tests_for(object_id)`` gives its golden tests."""
     by_id = {o.object_id: o for o in objects}
     statuses = {o.object_id: o.status for o in outcomes}
+    tables = frozenset(i for i, o in by_id.items() if o.type in (ObjectType.TABLE, ObjectType.VIEW))
+    blocked_by = {o.object_id: o.blocked_by for o in outcomes}
     tickets = []
     for outcome in outcomes:
         if outcome.status is not ObjectStatus.NEEDS_HUMAN:
             continue
         obj, entry = by_id[outcome.object_id], readiness.entry(outcome.object_id)
-        findings = readiness.findings_for(outcome.object_id)
+        # A statement elsewhere that PixelVyne did not read is no line of this object.
+        findings = [f for f in readiness.findings_for(outcome.object_id) if not f.detail.startswith(STATEMENT_NOT_READ)]
         refs = references.get(outcome.object_id)
 
         # Where: the failing statement is not mapped back yet (M1), so the first finding with a
@@ -361,6 +512,8 @@ def build_tickets(
         last = attempts[-1] if attempts else None
         last_error = (last.compile_error or last.feedback_summary) if last else None
         tests = tests_for(outcome.object_id)
+        relying = {*_stopped_with(graph, outcome.object_id, tables),              # and what the run stopped by other paths
+                   *(i for i, roots in blocked_by.items() if outcome.object_id in roots)}
         failing = set(last.failing_tests) if last else set()
 
         on_line = refs.on_line(object_line) if refs else ()
@@ -397,7 +550,7 @@ def build_tickets(
                     for r in on_line],
                 fired_by=_firing_lines(outcome.object_id, references, by_id),
                 dependents=[Dependent(object_id=d, distance=n)
-                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
+                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d in relying],
                 impact_complete=refs.impact_complete if refs else True,
                 incomplete_reasons=[redact(r) for r in refs.incomplete_reasons] if refs else []),
             causes=causes,

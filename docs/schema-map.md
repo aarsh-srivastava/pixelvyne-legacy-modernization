@@ -152,6 +152,66 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   its `target_schemas` and its foreign-key `references` (the dependency graph across schemas).
 * **The run** treats a table or sequence of an unmapped schema as *needs a person* and blocks what uses
   it (G5), but no longer stops the whole run: the mapped schemas are converted and tested.
+  The same goes for a table that cannot be migrated because of **where its foreign keys lead** (directly or
+  through other tables): to a table of an unmapped schema, to one the upload does not define (also when it is
+  named like one of Oracle's own, such as `user_errors`), to a view, or to one with a column type PixelVyne has
+  no rule for; and to one whose name does not tell which table it is (next point). Each ends `needs_human` with every bad reference named, whatever
+  the target holds, and is not watched by the test harness. Every other table must still be in the target
+  exactly as its DDL says: a supported table that is missing or different stops the run, as before.
+* **Which table a foreign key names** is never guessed. `REFERENCES dept`, without a schema, in a table of
+  another schema than the upload's (`CREATE TABLE hr.emp`) may mean `hr.dept` or the upload schema's
+  `legacy.dept`. Which one Oracle takes has not been verified on Oracle, so `hr.emp` needs a person, the
+  finding names both tables, and what deletes from either or changes its key is blocked; both tables, and
+  anything else that uses them, go on. Write `REFERENCES hr.dept` to settle it. A key to a quoted, case-sensitive name
+  (`"Hr".dept`, `hr."Dept"`) is not a key to `hr.dept`, also when the table has another key that is; and one to a
+  quoted name with a space or another sign (`"MY DEPT"`, `"MY-DEPT"`) is not a key to `mydept`. Both need a person. `"Hr"."DEPT"` is not a table of the schema `HR`, so it
+  is never looked for where the map puts `hr`. In the target, a key is compared by the PostgreSQL schema and
+  table it leads to: one into a schema that is merely called `hr`, while the map puts `hr` in `hr_target`, is a
+  difference, and so is one to `hr_target."Dept"`.
+* **Columns.** Oracle types are read as they are written: `LONG` is `text` in the target; a `numeric` column
+  there is a difference that stops the run. A column
+  PixelVyne has no approved rule for makes its table `needs_human`, whatever the target holds, and blocks what uses
+  the table: `RAW`, `TIMESTAMP WITH TIME ZONE`, `BINARY_FLOAT`, `BINARY_DOUBLE`, a column declared without a type
+  (`d REFERENCES dept (id)`, `total AS (a * 2)`), an identity or computed column, a `COLLATE` clause, and a quoted
+  name that is not the plain upper-case one (`"Amount"`, `"UNIT PRICE"`; `"AMOUNT"` is `amount`). A target column
+  that generates its own values where the Oracle column does not is a difference too.
+* **Readiness** stops a table whose foreign key references a table of an unmapped schema, or does not tell its table, and everything that
+  uses it, with an `EXTERNAL_REFERENCE` finding on the key's line; `blocked_by` names the unmapped table,
+  or each table the key may mean as an unresolved reference.
+  A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
+  (`UNSUPPORTED_TABLE`). A table or view is not stopped only because its trigger is: the trigger and the code that
+  fires it are.
+* **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
+  routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
+  changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
+  CASCADE` tables; one that names `emp` anywhere in a `FROM` clause, `MERGE` or `INSERT ALL` (after a comma, in
+  brackets, with no space before a quoted name); and everything that uses those. An object that **fails in the
+  run** blocks by the same rules, so a routine that can fire a failed trigger only through a cascade, a view, a
+  package or another routine never passes. A `FROM` clause is not parsed form by form: a name in it that could
+  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. The
+  conversion order follows these links too, because a failure can stop only what comes after it; the impact
+  analysis keeps the parser's.
+* **Cycles**: tables whose foreign keys reference each other (`dept` and `emp`) and everything that uses them
+  are checked and converted like any other. Routines or triggers that need each other cannot all come after what
+  they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence. Once that
+  member is fixed, the fix check tests it again and counts the result.
+* **Constraints** are read wherever the upload declares them: in `CREATE TABLE`, on a column or on their own, named
+  or not; in `ALTER TABLE ... ADD` and `MODIFY (c NOT NULL)`; and as `CREATE UNIQUE INDEX`; also in another file,
+  before the table, or beside PL/SQL. A run compares each with the prepared target and creates none. One missing
+  there, and one Oracle does not have, is a difference that stops the run.
+  * A `CHECK` is compared by what it allows, however it is written: numbers and texts with a column of that kind, two
+    columns of one kind (numbers, texts, `DATE`s), `IN`, `BETWEEN`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`. Anything
+    whose meaning could differ (a function, arithmetic, `LIKE`, the order of texts, `''`, a date literal) has no rule.
+  * A unique index and a `UNIQUE` key over the same columns are the same rule, in any order of the columns.
+  * The **table** needs a person, and only what uses it waits, when a constraint has no rule: `DISABLE`,
+    `NOVALIDATE`, `DEFERRABLE`, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,
+    `DROP CONSTRAINT` and other changes that are not read, an `ALTER TABLE` that gives a constraint and also does
+    something that is not read, a partition clause or anything else but storage after the columns.
+  * SQL*Plus commands between the statements (`REM`, `PROMPT`, `SET`) are not read as SQL.
+  * An `ALTER TABLE` that names no schema means the upload schema's table. When there is none, a table of that name in
+    another schema needs a person.
+  * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. A
+    column added or changed by `ALTER TABLE` without a constraint is not read; the table then needs a sign-off (below).
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
@@ -193,6 +253,47 @@ are written by hand there (no live Oracle runs are authorised).
   schema, which is not known. Single-schema projects are unchanged.
 * **D4** `GET /schema-map` returns the upload schema to viewers: it is metadata, not a credential.
   Changing the map stays engineer-only.
+* **No statement is skipped silently** (`app/parsers/statements.py`). Each statement of the upload becomes an
+  object, or is a SQL*Plus command that only shows or formats, or the end of a transaction, or gives a warning
+  `STATEMENT_NOT_READ` with its file and line: `CREATE TYPE`, materialized views, temporary tables, indexes,
+  `ALTER TABLE ... ADD CONSTRAINT`, `GRANT`, seed rows, anonymous blocks, `@script`, and anything PixelVyne has
+  never heard of. Rows, grants and comments of one table share one warning. It stands on the object the statement
+  names, else on the first of the file. It stops nothing, so a person has to judge what the missing statement
+  means. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
+* **What an unread statement can have changed never ends plain `passed`** (`app/migration/unverified.py`, contract
+  0.9). It ends `passed_needs_review` at best, with a reason that names the statement, its file and line; a known
+  mismatch still ends `needs_human`. The rules, in this order:
+  * Statements that change no definition count for nothing: rows, grants, comments, transactions, `ANALYZE`, and
+    what only creates something new or something PixelVyne does not migrate (types, materialized views, temporary
+    tables, synonyms, `ALTER ... COMPILE`). Also a plain `CREATE INDEX` on columns, `RENAME CONSTRAINT`,
+    `ALTER TRIGGER ... ENABLE` of a trigger that is not created `DISABLE`d, `ALTER SESSION` with only settings that
+    change no definition (NLS formats, language, `EVENTS`, parallel DML; not `CURRENT_SCHEMA` or
+    `NLS_LENGTH_SEMANTICS`), and `@file` without parameters when that file is in the upload.
+  * `ALTER` or `DROP` of a table, view, sequence, trigger, routine or package, `RENAME`, and `CREATE [UNIQUE |
+    BITMAP | MULTIVALUE] INDEX` change the object they name. So does an object that was read only in part. What
+    changes a package changes its routines. `DROP` and `ALTER INDEX` change the table of a unique, bitmap or
+    expression index that the upload creates.
+  * A `DROP` that certainly runs before the `CREATE` is the usual clean-up and counts for nothing: earlier in the
+    same file, in a file that some script of the upload runs, if every script that runs it runs the `CREATE` after it;
+    or, when no script runs either file, in a file of the same folder with a lower leading number (`00_drop.sql`,
+    `01_tables.sql`), if sorting by name gives the same order (not `9_drop.sql`, `10_tables.sql`).
+  * A name that is not in the upload counts for nothing (unless the upload has synonyms: then any object). But when
+    the upload has nothing of the schema that the statement names, an object of that name is taken to be meant.
+  * A `REFERENCES` in such a statement also concerns the referenced table: that table keeps its result, and code
+    that deletes from it or updates its key needs the sign-off.
+  * Everything else can change anything: an anonymous block, `EXEC`, `CALL`, `@script`, `CONNECT`, `DEFINE`,
+    other `ALTER SESSION`, a statement PixelVyne does not know. Then every object of the upload needs the sign-off.
+  * When a statement of the second kind names no object that can be read, the upload is refused.
+  * What depends on such an object, in any way that would block it had the object failed, is still converted and
+    tested, and also ends `passed_needs_review` at best, naming the object. Everything else is untouched.
+* **An unclear end of a statement refuses the upload**, with the file and line: code after a PL/SQL unit without
+  a line with only `/` between them, another statement or a SQL*Plus command at the start of a line after SQL
+  without its `;`, a string or comment that is never closed, and a `CREATE` that would be lost for another
+  reason. Oracle's tools take such text as one statement. Two things may follow without a `/`: the other half of
+  the same package, and behind a package a `GRANT`, `REVOKE`, `COMMIT` or display command, which is only listed.
+  After SQL without its `;`, two things are not noticed: a statement on the same line, and a line that starts
+  with a word PixelVyne does not know, or with a rare SQL*Plus command (`GET`, `RUN`, `COPY`). Oracle rejects
+  both.
 * **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
   one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
 * **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is

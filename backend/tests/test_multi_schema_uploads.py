@@ -211,7 +211,8 @@ def test_a_multi_schema_run_converts_only_what_the_map_allows():
         result = run(FILES, stages=stages)
     got = statuses(result)
     assert got["function:legacy.local_count"] == "passed" and got["function:legacy.hr_total"] == "passed"
-    assert got["function:legacy.fin_total"] == "needs_human" and got["function:hr.headcount"] == "needs_human"
+    # The fake migrator calls finance's table present; the engine never believes that of an unmapped schema.
+    assert got["function:legacy.fin_total"] == "not_converted" and got["function:hr.headcount"] == "needs_human"
     assert got["function:legacy.both_totals"] == "not_converted"            # depends on a review object
     assert got["function:legacy.hr_gap"] == "not_converted"                 # stopped by readiness
     assert got["function:legacy.uses_hr_code"] == "not_converted"           # calls HR routines

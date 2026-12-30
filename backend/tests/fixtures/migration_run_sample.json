@@ -1,5 +1,5 @@
 {
-  "contract_version": "0.8",
+  "contract_version": "0.9",
   "run_id": "sample-20261117090326",
   "status": "completed",
   "started_at": "2026-11-17T09:03:26.697048Z",
@@ -3279,6 +3279,26 @@
       }
     ],
     "findings": [
+      {
+        "severity": "warning",
+        "code": "ANALYSIS_INCOMPLETE",
+        "object_id": "table:legacy.departments",
+        "source_file": "02_seed_data.sql",
+        "line": 4,
+        "text": "INSERT INTO departments ...",
+        "detail": "STATEMENT_NOT_READ: INSERT (4 statements, on lines 4, 5, 6, 7): PixelVyne does not read this statement, so nothing it does is migrated or checked",
+        "blocks": []
+      },
+      {
+        "severity": "warning",
+        "code": "ANALYSIS_INCOMPLETE",
+        "object_id": "table:legacy.employees",
+        "source_file": "02_seed_data.sql",
+        "line": 10,
+        "text": "INSERT INTO employees ...",
+        "detail": "STATEMENT_NOT_READ: INSERT (11 statements, on lines 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20): PixelVyne does not read this statement, so nothing it does is migrated or checked",
+        "blocks": []
+      },
       {
         "severity": "warning",
         "code": "SEMANTIC_RISK",
