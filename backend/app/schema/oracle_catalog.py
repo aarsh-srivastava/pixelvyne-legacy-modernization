@@ -71,6 +71,8 @@ class OracleCatalog:
     #: Every (type, name) of the schema that a migration has to account for, the marker table aside.
     objects: frozenset[tuple[str, str]] = frozenset()
     invalid: tuple[str, ...] = ()        # "FUNCTION X": Oracle cannot run it
+    disabled_triggers: tuple[str, ...] = ()
+    policies: tuple[str, ...] = ()       # "P on T": a row policy, which can hide rows from every query of ours
 
 
 _TABLES = """
@@ -97,6 +99,8 @@ SELECT table_name, index_name FROM user_indexes WHERE uniqueness = 'UNIQUE' AND 
 _SEQUENCES = """
 SELECT sequence_name, min_value, max_value, increment_by, cycle_flag, last_number, scale_flag, session_flag
   FROM user_sequences ORDER BY sequence_name"""
+_TRIGGERS = "SELECT trigger_name, status FROM user_triggers ORDER BY trigger_name"
+_POLICIES = "SELECT policy_name, object_name FROM user_policies ORDER BY object_name, policy_name"
 #: Indexes and large-object storage belong to a table; every other kind has to be accounted for.
 _OBJECTS = """
 SELECT object_type, object_name, status FROM user_objects
@@ -173,4 +177,6 @@ def read_oracle_catalog(cursor) -> OracleCatalog:
              if (kind, name) != ("TABLE", MARKER_TABLE)]
     return OracleCatalog(owner=owner, character_set=character_set, tables=tables, sequences=sequences,
                          objects=frozenset((kind, name) for kind, name, _ in found),
-                         invalid=tuple(f"{kind} {name}" for kind, name, status in found if status != "VALID"))
+                         invalid=tuple(f"{kind} {name}" for kind, name, status in found if status != "VALID"),
+                         disabled_triggers=tuple(n for n, status in _rows(cursor, _TRIGGERS) if status != "ENABLED"),
+                         policies=tuple(f"{policy} on {table}" for policy, table in _rows(cursor, _POLICIES)))
