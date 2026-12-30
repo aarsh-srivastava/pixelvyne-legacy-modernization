@@ -136,7 +136,11 @@ def _record(args) -> int:
         """A fresh session, two tries; None when Oracle cannot be reached (nothing is recorded)."""
         for _attempt in range(2):
             try:
-                return connect()
+                conn = connect()
+                if is_disposable_copy(conn.cursor()):       # the address can lead to another database now
+                    return conn
+                conn.close()
+                return None
             except oracledb.Error:
                 continue
         return None

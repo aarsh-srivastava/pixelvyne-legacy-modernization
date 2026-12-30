@@ -94,6 +94,48 @@ def test_it_is_refused_without_a_superuser_or_a_real_schema(admin, deployer_conn
         ensure_schema_owner(admin, password="x", schemas=())
 
 
+@pytest.mark.parametrize("before, says", [
+    ("GRANT CREATE ON SCHEMA other TO PUBLIC", "may create in schema other"),
+    ("GRANT SELECT ON public.employees TO pv_schema_owner", "has rights on table employees"),
+    ("GRANT SELECT (emp_id) ON public.employees TO pv_schema_owner", "has rights on"),
+    ("CREATE TABLE other.t (id int); ALTER TABLE other.t OWNER TO pv_schema_owner", "owns table other.t"),
+    ("CREATE FUNCTION public.f() RETURNS int LANGUAGE sql AS 'SELECT 1'; ALTER FUNCTION public.f() OWNER TO pv_schema_owner",
+     "owns function f()"),
+    ("ALTER SCHEMA other OWNER TO pv_schema_owner", "owns schema other"),
+])
+def test_rights_it_already_has_elsewhere_are_refused_and_nothing_changes(admin, owner, before, says):  # noqa: F811
+    admin.autocommit = False
+    admin.execute(before)
+    timeout = "SELECT rolconfig FROM pg_roles WHERE rolname = 'pv_schema_owner'"
+    config = admin.execute(timeout).fetchone()
+    with pytest.raises(PermissionError) as refused:
+        ensure_schema_owner(admin, password=PASSWORD, statement_timeout="1min")
+    assert says in str(refused.value)
+    assert admin.execute(timeout).fetchone() == config
+    admin.rollback()
+
+
+def test_settings_made_for_it_in_this_database_are_reset(admin, owner, scratch_db):  # noqa: F811
+    admin.execute(f'ALTER ROLE pv_schema_owner IN DATABASE "{admin.info.dbname}" SET search_path = other')
+    admin.execute("ALTER ROLE pv_schema_owner SET row_security = off")
+    ensure_schema_owner(admin, password=PASSWORD)
+    from psycopg.conninfo import make_conninfo
+    info = make_conninfo(ADMIN_URL, dbname=admin.info.dbname, user=SCHEMA_OWNER_ROLE, password=PASSWORD)
+    with psycopg.connect(info, connect_timeout=3) as conn:
+        assert conn.execute("SHOW search_path").fetchone() == ("pg_catalog",)
+        assert conn.execute("SHOW row_security").fetchone() == ("on",)
+
+
+def test_a_second_setup_accepts_the_tables_it_made(admin, owner):  # noqa: F811
+    owner.execute("CREATE TABLE public.made (id numeric PRIMARY KEY); CREATE SEQUENCE public.made_seq")
+    owner.commit()
+    try:
+        ensure_schema_owner(admin, password=PASSWORD)
+    finally:
+        owner.execute("DROP TABLE public.made; DROP SEQUENCE public.made_seq")
+        owner.commit()
+
+
 def test_its_url_is_a_secret(monkeypatch):
     from pydantic import SecretStr
 

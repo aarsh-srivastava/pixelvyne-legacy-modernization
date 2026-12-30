@@ -34,7 +34,7 @@ from app.migration.compat import COMPAT_SCHEMA, changed_helpers
 from app.migration.prepared_target import (
     DEPLOYER_TABLE_PRIVILEGES, RUNNER_SEQUENCE_PRIVILEGES, RUNNER_TABLE_PRIVILEGES, PreparedTargetSchema, preflight,
 )
-from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE, SCHEMA_OWNER_ROLE, role_report
+from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE, SCHEMA_OWNER_ROLE, role_report, schema_owner_excess
 from app.schema.data_copy import CopyRefused, copy_problems, copy_rows, oracle_fingerprint, start_read_only, target_fingerprint
 from app.schema.ddl import SchemaPlan, UnsafeTargetSchema, plan_schema
 from app.schema.oracle_catalog import OracleCatalog, read_oracle_catalog
@@ -223,6 +223,11 @@ class LiveSchemaMigrator:
             (SCHEMA_OWNER_ROLE,)).fetchall()
         if members:
             problems.append(f"{', '.join(m for (m,) in members)} can act as {SCHEMA_OWNER_ROLE}: {SETUP_HINT}")
+        problems += [f"{SCHEMA_OWNER_ROLE} {what}, which it may not: {SETUP_HINT}" for what in schema_owner_excess(owner, (target,))]
+        for role in (DEPLOYER_ROLE, RUNNER_ROLE):
+            if owner.execute("SELECT NOT has_schema_privilege(%s, oid, 'USAGE') FROM pg_namespace WHERE nspname = %s",
+                             (role, target)).fetchone() == (True,):
+                problems.append(f"{role} may not use schema {target}: run scripts/setup_target_roles.py")
         allowed = owner.execute("SELECT has_schema_privilege(oid, 'CREATE') FROM pg_namespace WHERE nspname = %s",
                                 (target,)).fetchone()
         if allowed is None:

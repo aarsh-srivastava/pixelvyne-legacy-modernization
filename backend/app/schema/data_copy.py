@@ -18,7 +18,7 @@ import datetime as dt
 import hashlib
 from collections.abc import Iterable, Iterator
 from dataclasses import dataclass
-from decimal import Context, Decimal
+from decimal import Context, Decimal, Inexact
 
 from app.schema.oracle_catalog import CatalogColumn, CatalogTable
 from app.schema.structure_check import expected_type, oracle_type
@@ -26,8 +26,8 @@ from app.schema.structure_check import expected_type, oracle_type
 BATCH = 1_000
 #: Oracle's character set for which every character has the same meaning in PostgreSQL's UTF8.
 CHARACTER_SET = "AL32UTF8"
-#: More digits than any Oracle NUMBER has, so reading one never rounds it.
-_EXACT = Context(prec=400)
+#: More digits than any Oracle NUMBER has. A longer number raises Inexact instead of being rounded.
+_EXACT = Context(prec=400, traps=[Inexact])
 
 
 class CopyRefused(ValueError):
@@ -43,6 +43,7 @@ class Fingerprint:
 def start_read_only(conn) -> None:
     """One read-only view of Oracle for everything read until the next commit or rollback."""
     conn.rollback()
+    conn.autocommit = False            # with it, the first statement would end the transaction
     conn.cursor().execute("SET TRANSACTION READ ONLY")
 
 
@@ -56,8 +57,10 @@ def copy_problems(table: CatalogTable, character_set: str) -> list[str]:
 
 
 def copy_rows(oracle_cursor, pg, table: CatalogTable, place: tuple[str, str]) -> int:
-    """Copy every row; the number of rows sent. ``place``: the PostgreSQL (schema, name)."""
-    from psycopg import sql
+    """Copy every row; the number of rows sent. ``place``: the PostgreSQL (schema, name).
+
+    Raises CopyRefused when PostgreSQL refuses a row, without PostgreSQL's own error: its text quotes the row."""
+    from psycopg import Error, sql
 
     names = [c.name for c in table.columns]
     oracle_cursor.outputtypehandler = _exact_numbers
@@ -65,11 +68,17 @@ def copy_rows(oracle_cursor, pg, table: CatalogTable, place: tuple[str, str]) ->
     oracle_cursor.execute(f"SELECT {', '.join(map(_quoted, names))} FROM {_quoted(table.name)}")
     target = sql.SQL("COPY {} ({}) FROM STDIN").format(
         sql.Identifier(*place), sql.SQL(", ").join(sql.Identifier(n.lower()) for n in names))
-    sent = 0
-    with pg.cursor() as cursor, cursor.copy(target) as copy:
-        for row in _batches(oracle_cursor):
-            copy.write_row([_checked(table, column, value) for column, value in zip(table.columns, row, strict=True)])
-            sent += 1
+    sent, refused = 0, None
+    try:
+        with pg.cursor() as cursor, cursor.copy(target) as copy:
+            for row in _batches(oracle_cursor):
+                copy.write_row([_checked(table, column, value) for column, value in zip(table.columns, row, strict=True)])
+                sent += 1
+    except Error as exc:
+        rule = f", constraint {exc.diag.constraint_name}" if exc.diag.constraint_name else ""
+        refused = f"{type(exc).__name__}, SQLSTATE {exc.sqlstate or 'none'}{rule}"
+    if refused:       # raised here, not above, so that the error with the row is not kept as its context
+        raise CopyRefused(f"table {table.name.lower()}: PostgreSQL refused the rows ({refused})")
     return sent
 
 
@@ -167,4 +176,7 @@ def _plain_number(text: str) -> str:
     number = Decimal(text)                                # exact, whatever the number of digits
     if not number.is_finite():
         raise CopyRefused("a number is not finite")
-    return "0" if number == 0 else format(_EXACT.normalize(number), "f")
+    try:
+        return "0" if number == 0 else format(_EXACT.normalize(number), "f")
+    except Inexact:
+        raise CopyRefused(f"a number has more than {_EXACT.prec} digits") from None

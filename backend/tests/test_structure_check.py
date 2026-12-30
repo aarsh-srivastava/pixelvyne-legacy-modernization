@@ -18,7 +18,7 @@ from app.contracts import SourceFile
 from app.orchestration.pipeline import analyse
 from app.schema.active import schema_map_in_use
 from app.schema.ddl import plan_schema
-from app.schema.oracle_catalog import CatalogColumn, CatalogConstraint, read_oracle_catalog
+from app.schema.oracle_catalog import CatalogColumn, CatalogConstraint, CatalogTable, read_oracle_catalog
 from app.schema.structure_check import (
     byte_lengths, expected_type, inventory_differences, sequence_differences, table_differences, unsupported,
 )
@@ -31,7 +31,8 @@ SOURCES = [SourceFile.of(p.name, p.read_text(encoding="utf-8"))
 #: A word that only that query holds -> the recorded rows of it.
 QUERIES = {"nls_database_parameters": "owner", "user_tab_cols": "columns", "all_cons_columns": "key_columns",
            "search_condition_vc": "constraints", "user_indexes": "unique_indexes", "user_tables": "tables",
-           "user_sequences": "sequences", "user_objects": "objects"}
+           "user_sequences": "sequences", "user_objects": "objects", "user_triggers": "triggers",
+           "user_policies": "policies"}
 
 
 class RecordedCursor:
@@ -117,6 +118,46 @@ def test_an_unknown_kind_and_an_invalid_object_are_named():
         "Oracle has type MONEY_T, which is not in the upload", "FUNCTION F is not valid in Oracle"]
 
 
+@pytest.mark.parametrize("changed, expected", [
+    ({"objects": [r for r in RECORDED["objects"] if r[0] != "PACKAGE BODY"]},
+     "package payroll_pkg has no body in Oracle, but the upload has one"),
+    ({"objects": [*RECORDED["objects"], ["TABLE", "OBJ", "VALID"]]}, "table obj is of a kind that Oracle's list of tables leaves out"),
+    ({"triggers": [["EMP_SALARY_AUDIT_TRG", "DISABLED"]]}, "trigger emp_salary_audit_trg is disabled in Oracle"),
+    ({"policies": [["HIDE", "EMPLOYEES"]]}, "row policy HIDE on EMPLOYEES: it can hide rows"),
+])
+def test_what_hides_behind_an_equal_list_of_names_is_named(changed, expected):
+    with schema_map_in_use({"legacy": "public"}):
+        found = [o.object_id for o in analyse(SOURCES).objects]
+    differences = inventory_differences(read_oracle_catalog(RecordedCursor(**changed)), found)
+    assert any(expected in line for line in differences), differences
+
+
+@pytest.mark.parametrize("oracle_default, data_type, target_default, same", [
+    ("-5", "NUMBER", "-5", True), ("-5.5", "NUMBER", "-5.5", True), ("1.55", "NUMBER", "1.55", True),
+    ("1.55", "NUMBER", "1.55::numeric(3,1)", False), ("-5", "NUMBER", "5", False), ("'abc'", "VARCHAR2", "'abc'", True),
+    ("'abc'", "VARCHAR2", "'abc'::varchar(2)", False), ("5.0", "VARCHAR2", "5.0", False), ("'5'", "NUMBER", "5", False),
+    ("NULL", "VARCHAR2", "NULL", True), ("'01-JAN-26'", "DATE", "'2026-01-01'", False),
+])
+def test_db_a_default_is_the_same_only_when_it_gives_the_same_value(pg, oracle_default, data_type, target_default, same):
+    column = {"NUMBER": CatalogColumn("C", "NUMBER", 5, 2), "DATE": CatalogColumn("C", "DATE"),
+              "VARCHAR2": CatalogColumn("C", "VARCHAR2", char_length=20, char_used="C")}[data_type]
+    table = CatalogTable("T", columns=(dataclasses.replace(column, default=oracle_default),))
+    pg.execute(f"CREATE TABLE t (c {expected_type(column)} DEFAULT {target_default})")
+    assert (table_differences(pg, table, "LEGACY", {"T": ("public", "t")}) == []) is same
+
+
+def test_db_set_null_on_some_columns_only_is_a_difference(pg):
+    key = CatalogConstraint("K", "R", ("A", "B"), ref_owner="LEGACY", ref_table="P", ref_columns=("A", "B"), delete_rule="SET NULL")
+    table = CatalogTable("T", (CatalogColumn("A", "NUMBER"), CatalogColumn("B", "NUMBER")), (key,))
+    places = {"T": ("public", "t"), "P": ("public", "p")}
+    pg.execute("CREATE TABLE p (a numeric, b numeric, PRIMARY KEY (a, b)); CREATE TABLE t (a numeric, b numeric, "
+               "CONSTRAINT k FOREIGN KEY (a, b) REFERENCES p ON DELETE SET NULL)")
+    assert table_differences(pg, table, "LEGACY", places) == []
+    pg.execute("ALTER TABLE t DROP CONSTRAINT k; ALTER TABLE t ADD CONSTRAINT k FOREIGN KEY (a, b) REFERENCES p "
+               "ON DELETE SET NULL (b)")
+    assert "constraint k is not validated" in table_differences(pg, table, "LEGACY", places)[0]
+
+
 def test_lengths_in_bytes_are_named():
     assert byte_lengths(CATALOG.tables["EMPLOYEES"]) == ["full_name", "email", "perf_rating", "status"]
 
@@ -148,6 +189,11 @@ def test_lengths_in_bytes_are_named():
      "FOREIGN KEY (dept_id) REFERENCES departments NOT VALID", "constraint v is not validated"),
     ("ALTER TABLE employees ENABLE ROW LEVEL SECURITY", "is not an ordinary table"),
     ("CREATE TABLE child () INHERITS (employees)", "is not an ordinary table"),
+    ("ALTER TABLE employees ALTER COLUMN status SET DEFAULT 'ACTIVE'::varchar(2)", "status has default 'ACTIVE'::character varying(2)"),
+    ("ALTER TABLE employees DISABLE TRIGGER ALL", "constraint employees_dept_id_fkey is not validated"),
+    ("ALTER TABLE departments DISABLE TRIGGER ALL", "constraint employees_dept_id_fkey is not validated"),
+    ("UPDATE pg_index SET indisvalid = false WHERE indexrelid = 'employees_pkey'::regclass",
+     "constraint employees_pkey is not validated"),
     ("CREATE RULE r AS ON DELETE TO employees DO INSTEAD NOTHING", "is not an ordinary table"),
     ("ALTER TABLE employees RENAME TO staff", "public.employees does not exist in PostgreSQL"),
 ])

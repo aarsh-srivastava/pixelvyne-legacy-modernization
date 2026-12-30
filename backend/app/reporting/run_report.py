@@ -133,7 +133,7 @@ def evidence_lines(run) -> list[tuple[str, str]]:
         note = f" {known} have a known difference that needs a sign-off." if known else ""
         lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} created, and equal to Oracle's own dictionary and "
                                           f"the uploaded DDL.{note}"),
-                 ("Rows", f"{rows} copied into {len(kinds['table'])} table(s). {same}"),
+                 ("Rows", f"{rows} copied into {len(kinds['table'])} table(s), as the Oracle user of the run sees them. {same}"),
                  ("Next sequence numbers", f"{len(kinds['sequence'])} sequence(s) go on after Oracle's last number. Some numbers "
                                            "may be skipped.")]
     return lines + [
@@ -145,7 +145,7 @@ def evidence_lines(run) -> list[tuple[str, str]]:
 
 
 def evidence_html(run) -> str:
-    rows = "".join(f"<tr><th scope='row'>{escape(name)}</th><td>{escape(text)}</td></tr>" for name, text in evidence_lines(run))
+    rows = "".join(f"<tr><th>{escape(name)}</th><td>{escape(text)}</td></tr>" for name, text in evidence_lines(run))
     return (f"<section><h2>What this run shows</h2><p>Each line stands for itself: copied rows do not show that the code works. "
             f"All of it holds for this upload only.</p><div class='scroll'><table>{rows}</table></div></section>")
 

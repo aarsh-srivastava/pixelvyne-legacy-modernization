@@ -6,7 +6,7 @@ This is the database's side of it: the connected schema must own the table PV_DI
 scripts/seed_oracle.py creates it with the sample; for another copy its administrator creates it by
 hand. A production schema must never have it.
 
-Every connection that runs code on Oracle is checked on that same connection, before anything else
+Every connection that runs the code of the schema is checked on that same connection, before anything else
 runs on it. The check is one SELECT on Oracle's own list of the schema's tables.
 """
 
