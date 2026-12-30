@@ -385,7 +385,8 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
     return tables
 
 
-_SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE\s+(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\"?([^;]*);", re.I)
+_SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE(?:\s+|(?=\"))(?:IF\s+NOT\s+EXISTS(?:\s+|(?=\")))?"
+                       r"(?:\"?(\w+)\"?\s*\.\s*)?\"?(\w+)\"?([^;]*);", re.I)
 
 
 def oracle_sequences(sources: Iterable[str]) -> dict[str, OracleSequence]:
