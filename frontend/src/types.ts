@@ -9,6 +9,19 @@ export interface Project {
   status: string
   created_at: string
   file_count: number
+  schema_map_state: SchemaMapState
+  /** Why no run or fix check can start, or null. */
+  schema_map_blocked_reason: string | null
+}
+
+export type SchemaMapState = 'established' | 'unverified' | 'missing'
+
+export interface SchemaMap {
+  schema_map: Record<string, string> | null
+  version: number
+  state: SchemaMapState
+  blocked_reason: string | null
+  upload_schema: string
 }
 
 export interface SourceFileInfo {

@@ -96,11 +96,13 @@ class InvalidSchemaMap(RunRefused):
 
 
 def frozen_schema_map(project: Any) -> dict[str, str]:
-    """The project's map as the run's own snapshot, checked again: a run never starts with a map the
-    API would refuse. Raises InvalidSchemaMap with every problem."""
-    from app.schema.schema_map import SchemaMapError, default_schema_map, validate_schema_map
+    """The project's established map as the run's own snapshot, checked again: a run never starts with
+    a map the API would refuse. Raises SchemaMapBlocked (missing or unverified: schema/map_state.py) or
+    InvalidSchemaMap with every problem. A missing map is never replaced by a default."""
+    from app.schema.map_state import require_established
+    from app.schema.schema_map import SchemaMapError, validate_schema_map
 
-    stored = project.schema_map if project is not None and project.schema_map is not None else default_schema_map()
+    stored = require_established(project)
     try:
         return validate_schema_map(stored)
     except SchemaMapError as exc:
@@ -110,16 +112,19 @@ def frozen_schema_map(project: Any) -> dict[str, str]:
 def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     """A queued run with the project's files frozen into it, and the job that will execute it.
 
-    Commits. Raises ProjectHasNoFiles, UnsupportedSourceDialect, InvalidSchemaMap, or ActiveRunExists
-    (also when a concurrent request won). The run keeps a snapshot of the project's schema map."""
+    Commits. Raises SchemaMapBlocked (the project's map is missing or unverified), ProjectHasNoFiles,
+    UnsupportedSourceDialect, InvalidSchemaMap, or ActiveRunExists (also when a concurrent request won).
+    The run keeps a snapshot of the project's established schema map."""
     from app.database.models import Project
     from app.orchestration.dialect import dialect_for
+    from app.schema.map_state import require_established
 
     project = db.get(Project, project_id)
     try:
         dialect_for(project.source_dialect if project is not None else "oracle")
     except ValueError as exc:
         raise UnsupportedSourceDialect(f"This project's source language cannot be migrated yet: {exc}.") from None
+    require_established(project)              # before the files: a blocked project says so even when it is empty
     files = db.scalars(select(SourceFileRow).where(SourceFileRow.project_id == project_id)
                        .order_by(SourceFileRow.path)).all()
     if not files:
@@ -136,7 +141,7 @@ def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
         project_id=project_id, job_id=job.id, status="queued",
         inputs=[{"path": f.path, "sha256": f.sha256, "size_bytes": f.size_bytes, "content": f.content}
                 for f in files],
-        schema_map=frozen_schema_map(project))
+        schema_map=frozen_schema_map(project), schema_map_established=True)
     db.add(run)
     try:
         db.commit()
@@ -234,16 +239,14 @@ def frozen_sources(inputs: list[dict[str, Any]]) -> tuple[list[SourceFile], str 
                 "Upload them again under a plain name.")
 
 
-def run_schema_map(run) -> tuple[dict[str, str], str | None]:
+def run_schema_map(db: Session, run: MigrationRunRecord, *, for_fix: bool = False) -> tuple[dict[str, str], str | None]:
     """The map a run (or a fix check of it) is analysed, translated and routed with: its own snapshot,
-    checked again, since what is valid can change (the upload schema comes from ORACLE_USER).
-    Returns (map, None), or ({}, a refusal safe to show)."""
-    from app.schema.schema_map import SchemaMapError, effective_schema_map, validate_schema_map
+    allowed only while it equals the project's established map, read now (schema/map_state.py).
+    Returns (map, None), or ({}, a refusal safe to show). Never a default."""
+    from app.database.models import Project
+    from app.schema.map_state import map_for_run
 
-    try:
-        return validate_schema_map(effective_schema_map(run.schema_map)), None
-    except SchemaMapError as exc:
-        return {}, f"The run's schema map cannot be used: {'; '.join(exc.problems)}"
+    return map_for_run(run, db.get(Project, run.project_id, populate_existing=True), for_fix=for_fix)
 
 
 def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
@@ -272,6 +275,10 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
             return run.status
         if run.status != "queued":            # completed, failed or cancelled: nothing to do
             return run.status
+        schema_map, refusal = run_schema_map(db, run)
+        if refusal:                           # before the lease (D5), on every delivery and retry
+            _finish(db, run, [M.status == "queued"], status="failed", error=refusal)
+            return run.status
         lease = leases.claim(db, run)
         if lease is None:                     # another delivery claimed it first
             return run.status
@@ -281,8 +288,8 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
             _finish(db, run, [M.status == "running", M.lease == lease], status="failed",
                     error=f"The input cannot be migrated: {unusable}")
             return run.status
-        schema_map, refusal = run_schema_map(run)
-        if refusal:                           # e.g. ORACLE_USER changed since the run was queued
+        schema_map, refusal = run_schema_map(db, run)    # again: the map may have changed meanwhile
+        if refusal:
             _finish(db, run, [M.status == "running", M.lease == lease], status="failed", error=refusal)
             return run.status
         outcome: dict[str, Any]

@@ -18,7 +18,8 @@ is a ``mismatch`` with the reason (Aarsh's v0.7 review, 19 Nov):
   type rule, ``translate_type``); NOT NULL (declared, or implied by the primary key); the
   default (literals only: a non-literal Oracle default such as SYSDATE cannot be checked
   here and is a mismatch, M3 creates those); the primary key; unique keys; foreign keys
-  (columns, referenced table with its schema, referenced columns, ON DELETE); the rights
+  (columns, referenced table with its schema, referenced columns, ON DELETE), wherever the upload declares
+  them (table_constraints); CHECK rules by what they allow (check_rules); the rights
   setup_target_roles.py grants.
 * sequences: START WITH, INCREMENT BY, MINVALUE and CYCLE, with Oracle's defaults when
   the DDL leaves them out; MAXVALUE only when declared (Oracle's default, 10^28 - 1, does
@@ -33,7 +34,8 @@ from __future__ import annotations
 
 import re
 from collections.abc import Callable, Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
+from functools import lru_cache
 
 import sqlglot
 from sqlglot import exp
@@ -50,9 +52,12 @@ from app.contracts import (
     TargetEnvironment,
     parse_object_id,
 )
+from app.contracts.object_ids import IDENTIFIER_PATTERN
+from app.migration import check_rules
 from app.migration.compat import COMPAT_SCHEMA, HELPERS
 from app.migration.features import mask_oracle
-from app.migration.plsql_translator import translate_type
+from app.migration.plsql_translator import column_type_as_written, text_for_types, translate_type
+from app.migration.table_constraints import Constraint, Item, tables_meant, upload_statements
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
 
 TARGET_SCHEMA = "public"   # phase 1 (D8): the sample's tables live in public under their source names
@@ -196,15 +201,32 @@ def preflight(deployer, runner, *, database: str, tables: list, sequences: list)
 
 # ---------------------------------------------------------------- the Oracle DDL's definitions
 
-_ON_DELETE_ORACLE = {"CASCADE": "cascade", "SET NULL": "set_null"}
-
+#: Types translate_type maps for a variable, but a stored column loses something in the mapping: bytea has no
+#: length limit, timestamptz keeps no time zone, and a converted WHERE f = 0.1 finds no row of a real column that
+#: holds 0.1 (nothing wrong was shown for BINARY_DOUBLE; it waits with it). Each needs its own rule (29 Dec).
+_NOT_FOR_A_COLUMN = re.compile(r"RAW\b|BINARY_(?:FLOAT|DOUBLE)\b|TIMESTAMP\s*(?:\(\s*\d\s*\))?\s+WITH\s+TIME\s+ZONE", re.I)
 
 @dataclass(frozen=True)
 class OracleColumn:
     name: str
-    oracle_type: str
+    oracle_type: str             # "" when the declaration gives none
     not_null: bool
     default: str | None          # the Oracle default as written, e.g. "'ACTIVE'" or "SYSDATE"
+    #: what the declaration holds that no rule covers, one phrase each: identity, a quoted "Amount", ...
+    without_rule: tuple[str, ...] = ()
+
+    def problems(self) -> list[str]:
+        """Why PixelVyne cannot create or check this column; empty when it can."""
+        found = list(self.without_rule)
+        try:
+            if self.oracle_type:         # else without_rule says it
+                translate_type(self.oracle_type)
+        except ValueError:
+            found.append(f"Oracle type {self.oracle_type} has no type rule")
+        else:
+            if _NOT_FOR_A_COLUMN.match(self.oracle_type):
+                found.append(f"{self.oracle_type} has no approved rule for a table's column")
+        return [f"column {self.name}: {text}" for text in found]
 
 
 @dataclass(frozen=True)
@@ -214,6 +236,22 @@ class OracleForeignKey:
     ref_table: str
     ref_columns: tuple[str, ...]
     on_delete: str
+    #: the reference as written when a part of it is a quoted name that is not the plain, upper-case one
+    #: ("Hr".dept, "MY DEPT"), which ref_schema and ref_table fold; else None
+    quoted: str | None = None
+
+    def unclear(self, schema: str) -> str | None:
+        """Why this key, of a table of ``schema``, cannot be tied to one table; None when it can. The rules
+        are table_support.unclear_keys', for code that has only the DDL."""
+        from app.schema.schema_map import upload_schema
+
+        if self.quoted:
+            return (f"references {self.quoted}, a quoted, case-sensitive name or one with other signs, which Oracle keeps "
+                    "apart from its folded form")
+        if self.ref_schema is None and schema != upload_schema():
+            return (f"references {self.ref_table} without a schema, which may mean {schema}.{self.ref_table} or "
+                    f"{upload_schema()}.{self.ref_table}")
+        return None
 
 
 @dataclass
@@ -223,9 +261,22 @@ class OracleTable:
     primary_key: list[str] = field(default_factory=list)
     unique: set[tuple[str, ...]] = field(default_factory=set)
     foreign_keys: set[OracleForeignKey] = field(default_factory=set)
-    #: declared with a quoted, case-sensitive name ("Emp"): its key folds case, so the test harness
+    #: what its CHECKs demand (check_rules), without IS NOT NULL, which its columns' not_null says
+    checks: set[check_rules.Rule] = field(default_factory=set)
+    #: what the table itself holds that no rule covers, one phrase each: a DISABLE constraint, a CHECK that is not read
+    without_rule: list[str] = field(default_factory=list)
+    #: (kind, constraint) for each one Oracle never checked against the rows it had
+    not_validated: list[tuple[str, str]] = field(default_factory=list)
+    #: declared with a quoted, case-sensitive name or schema ("Emp", "Hr".emp): its key folds case, so the test harness
     #: never samples, seeds or watches it (oracle_tables leaves it out)
     quoted_case: bool = False
+
+    def problems(self) -> list[str]:
+        """Why PixelVyne cannot create or check this table as declared; empty when it can."""
+        found = [p for column in self.columns.values() for p in column.problems()] + self.without_rule
+        found += [f"its constraint {shown} is NOVALIDATE (Oracle kept rows that may break it), which has no rule yet"
+                  for _, shown in self.not_validated]
+        return list(dict.fromkeys(found))
 
 
 @dataclass(frozen=True)
@@ -238,17 +289,72 @@ class OracleSequence:
     cycle: bool | None
 
 
-def _names(node) -> tuple[str, ...]:
-    return tuple(i.name.lower() for i in node.expressions)
+def _plain(name: str) -> str:
+    return name.strip('"').lower()
 
 
-def _foreign_key(columns: tuple[str, ...], reference: exp.Reference) -> OracleForeignKey:
-    target = reference.this
-    table = target.this if isinstance(target, exp.Schema) else target
-    options = " ".join(str(o).upper() for o in reference.args.get("options") or [])
-    on_delete = next((v for k, v in _ON_DELETE_ORACLE.items() if f"ON DELETE {k}" in options), "no_action")
-    return OracleForeignKey(columns, table.db.lower() or None, table.name.lower(),
-                            _names(target) if isinstance(target, exp.Schema) else (), on_delete)
+def _quoted_case(written: str) -> bool:
+    """Whether a name as written is quoted and not the plain, upper-case one ("Dept", "MY DEPT"): to Oracle not
+    the name its folded form is."""
+    from app.schema.schema_map import quoted_lookalike
+
+    return quoted_lookalike(written) or (written[:1] == '"' and not IDENTIFIER_PATTERN.match(_plain(written)))
+
+
+def _foreign_key(key: Constraint) -> OracleForeignKey:
+    return OracleForeignKey(tuple(map(_plain, key.columns)), _plain(key.target[0]) if len(key.target) == 2 else None,
+                            _plain(key.target[-1]), tuple(map(_plain, key.ref_columns)), key.on_delete,
+                            ".".join(key.target) if any(map(_quoted_case, key.target)) else None)
+
+
+@lru_cache(maxsize=4096)
+def _declaration(text: str) -> tuple[str, str | None, tuple[str, ...]]:
+    """(type, default, what has no rule) of a column's declaration after its name, its constraints taken out."""
+    source = f"CREATE TABLE t (c {text})"
+    unread = "", None, (f"its declaration {text} is in a form PixelVyne does not read",)
+    try:
+        parsed = sqlglot.parse_one(source, read="oracle")
+    except sqlglot.errors.SqlglotError:
+        return unread
+    items = parsed.this.expressions if isinstance(parsed, exp.Create) and isinstance(parsed.this, exp.Schema) else []
+    if len(items) != 1 or not isinstance(items[0], exp.ColumnDef | exp.Identifier):
+        return unread
+    item = items[0] if isinstance(items[0], exp.ColumnDef) else exp.ColumnDef(this=items[0])
+    found, default = [], None
+    if item.args.get("kind") is None:
+        found.append("it is declared without a type (Oracle takes it from the key it references or from its expression)")
+    for constraint in item.args.get("constraints") or []:
+        kind = constraint.args.get("kind")
+        clause = constraint.sql(dialect="oracle")
+        if isinstance(kind, exp.DefaultColumnConstraint):
+            default = kind.this.sql(dialect="oracle")
+        elif isinstance(kind, exp.NotNullColumnConstraint) and kind.args.get("allow_null"):
+            continue
+        elif "USING_NLS_COMP" not in clause.upper():     # Oracle's default
+            found.append(f"{clause} has no rule")
+    return (column_type_as_written(item, text_for_types(source)) if item.args.get("kind") else ""), default, tuple(found)
+
+
+def _column(item: Item, not_null: bool) -> OracleColumn:
+    oracle_type, default, without_rule = _declaration(" ".join(item.text[len(item.name):].split())
+                                                      if "'" not in item.text else item.text[len(item.name):].strip())
+    if _quoted_case(item.name) or not IDENTIFIER_PATTERN.match(_plain(item.name)):
+        without_rule += (f"its name is declared as {item.name}, a quoted name that PixelVyne does not support yet: "
+                         "Oracle keeps its exact spelling",)
+    return OracleColumn(_plain(item.name), oracle_type, not_null, default, without_rule)
+
+
+#: What may follow a table's columns and says only how Oracle stores it.
+_STORAGE = re.compile(
+    r"\bSEGMENT\s+CREATION\s+(?:IMMEDIATE|DEFERRED)\b|\b(?:PCTFREE|PCTUSED|INITRANS|MAXTRANS)\s+\d+|\bSTORAGE\s*\([^()]*\)"
+    r"|\bTABLESPACE\s*(?:\"[^\"]+\"|[\w$#]+)|\bNOCOMPRESS\b|\bCOMPRESS(?:\s+(?:BASIC|\d+))?\b|\b(?:NO)?LOGGING\b|\bNOPARALLEL\b|\bPARALLEL(?:\s+\d+)?\b"
+    r"|\b(?:NO)?CACHE\b|\b(?:NO)?MONITORING\b|\bORGANIZATION\s+(?:HEAP|INDEX)\b|\b(?:EN|DIS)ABLE\s+ROW\s+MOVEMENT\b", re.I)
+
+
+def _tail_problem(tail: str) -> list[str]:
+    """Why what follows the table's columns is not read: a partition or a cluster has no rule yet."""
+    rest = " ".join(_STORAGE.sub(" ", tail).split())
+    return [] if not rest else [f"what follows its columns, {rest[:120]}, is in a form PixelVyne does not read"]
 
 
 def _key(schema: str, name: str) -> str:
@@ -269,49 +375,93 @@ def oracle_tables(sources: Iterable[str]) -> dict[str, OracleTable]:
 
 def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], OracleTable]:
     """{(schema, table name): its definition}, lower case; an unqualified table is the upload schema's."""
+    from app.parsers.oracle_parser import oracle_canonical
     from app.schema.schema_map import upload_schema
 
     upload = upload_schema()
     tables: dict[tuple[str, str], OracleTable] = {}
-    for source in sources:
-        try:
-            statements = sqlglot.parse(source, read="oracle")
-        except (sqlglot.errors.ParseError, sqlglot.errors.TokenError):
-            continue
-        for stmt in statements:
-            if not (isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE"
-                    and isinstance(stmt.this, exp.Schema)):
+    stored: dict[tuple[str, str], tuple[str, str]] = {}          # the name as Oracle stores it -> its key
+    given: dict[tuple[str, str], list[Constraint]] = {}
+    changes = []
+    for made in upload_statements(sources):
+        for statement in made:
+            if statement.kind != "table":
+                changes += [statement] if statement.kind in ("alter", "index") else []
                 continue
-            owner = stmt.this.this.args.get("db")
-            key = (owner.name.lower() if owner is not None else upload, stmt.this.this.name.lower())
-            ident = stmt.this.this.this
-            quoted_case = bool(getattr(ident, "quoted", False)) and ident.name != ident.name.upper()
-            table = tables.setdefault(key, OracleTable(key[1], quoted_case=quoted_case))
-            for item in stmt.this.expressions:
-                if isinstance(item, exp.ColumnDef) and item.args.get("kind") is not None:
-                    name, not_null, default = item.name.lower(), False, None
-                    for constraint in item.args.get("constraints") or []:
-                        kind = constraint.args.get("kind")
-                        if isinstance(kind, exp.NotNullColumnConstraint) and not kind.args.get("allow_null"):
-                            not_null = True
-                        elif isinstance(kind, exp.PrimaryKeyColumnConstraint):
-                            table.primary_key = [name]
-                        elif isinstance(kind, exp.UniqueColumnConstraint):
-                            table.unique.add((name,))
-                        elif isinstance(kind, exp.DefaultColumnConstraint):
-                            default = kind.this.sql(dialect="oracle")
-                        elif isinstance(kind, exp.Reference):
-                            table.foreign_keys.add(_foreign_key((name,), kind))
-                    table.columns[name] = OracleColumn(name, item.args["kind"].sql(dialect="oracle"), not_null, default)
-                elif isinstance(item, exp.Constraint):
-                    for part in item.expressions:
-                        if isinstance(part, exp.PrimaryKey):
-                            table.primary_key = list(_names(part))
-                        elif isinstance(part, exp.UniqueColumnConstraint) and isinstance(part.this, exp.Schema):
-                            table.unique.add(_names(part.this))
-                        elif isinstance(part, exp.ForeignKey):
-                            table.foreign_keys.add(_foreign_key(_names(part), part.args["reference"]))
+            owner, name = statement.table if len(statement.table) == 2 else (upload, statement.table[0])
+            key = (_plain(owner), _plain(name))
+            stored[oracle_canonical(owner), oracle_canonical(name)] = key
+            table = tables.setdefault(key, OracleTable(key[1], quoted_case=_quoted_case(owner) or _quoted_case(name)))
+            table.without_rule += statement.problems + _tail_problem(statement.tail)
+            given.setdefault(key, []).extend(statement.constraints)
+            required = {_plain(c.columns[0]) for c in statement.constraints if c.kind == "not_null" and c.columns}
+            for item in statement.items:
+                column = _column(item, _plain(item.name) in required)
+                # "Name" and NAME are two columns to Oracle and one here: neither's problem may hide the other's
+                if twin := table.columns.get(column.name):
+                    column = replace(column, without_rule=twin.without_rule + column.without_rule)
+                table.columns[column.name] = column
+    for statement in changes:                                    # wherever they stand: also before their table
+        for place in tables_meant(statement, stored):
+            key = stored[place]
+            if len(statement.table) == 1 and key[0] != upload and (statement.constraints or statement.problems):
+                tables[key].without_rule.append(
+                    f"a statement changes the constraints of {_plain(statement.table[0])} without naming its schema, and the "
+                    f"upload schema has no such table, so {'.'.join(key)} may be meant")
+            tables[key].without_rule += statement.problems
+            given[key] += statement.constraints
+    for key, constraints in given.items():
+        _constrain(tables[key], constraints)
     return tables
+
+
+def _constrain(table: OracleTable, constraints: list[Constraint]) -> None:
+    """Gives ``table`` its keys, NOT NULL columns and CHECK rules. What has no rule is left for a person."""
+    kinds = {}
+    for column in table.columns.values():
+        try:
+            kinds[column.name] = "other" if column.problems() else check_rules.kind_of(translate_type(column.oracle_type)[0])
+        except ValueError:
+            kinds[column.name] = "other"
+    unique, not_null = [], set()
+    for constraint in sorted(constraints, key=lambda c: c.kind == "index"):       # a constraint before an index
+        columns = tuple(map(_plain, constraint.columns))
+        shown = f"{constraint.kind.upper().replace('_', ' ')} ({constraint.text or ', '.join(columns)})"
+        if unknown := [c for c in columns if c not in table.columns]:
+            table.without_rule.append(f"its constraint {shown} names {', '.join(unknown)}, which its CREATE TABLE does not declare")
+            continue
+        if constraint.not_validated:
+            table.not_validated.append((constraint.kind, shown))
+        if constraint.kind == "primary":
+            if table.primary_key not in ([], list(columns)):
+                table.without_rule.append("it is given two primary keys")
+            table.primary_key = list(columns)
+        elif constraint.kind in ("unique", "index"):
+            unique.append(columns)
+        elif constraint.kind == "foreign":
+            table.foreign_keys.add(_foreign_key(constraint))
+        elif constraint.kind == "not_null":
+            not_null.add(columns[0])
+        elif (rules := check_rules.oracle_rules(constraint.text, kinds)) is None:
+            table.without_rule.append(f"its CHECK ({' '.join(constraint.text.split())}) has no rule: PixelVyne cannot tell "
+                                      "that PostgreSQL would allow the same rows")
+        else:
+            table.checks |= rules
+    table.unique = set(_distinct(unique, table.primary_key))
+    not_null |= check_rules.required_columns(table.checks)
+    table.checks = {r for r in table.checks if r[0] != "not null"}
+    for name in not_null:
+        table.columns[name] = replace(table.columns[name], not_null=True)
+
+
+def _distinct(unique: Iterable[tuple[str, ...]], primary_key: Iterable[str]) -> list[tuple[str, ...]]:
+    """The unique keys that say something new: the same columns in another order, or the primary key's, do not."""
+    seen, found = {frozenset(primary_key)}, []
+    for columns in unique:
+        if frozenset(columns) not in seen:
+            seen.add(frozenset(columns))
+            found.append(tuple(columns))
+    return found
 
 
 _SEQUENCE = re.compile(r"\bCREATE\s+SEQUENCE(?:\s+|(?=\"))(?:IF\s+NOT\s+EXISTS(?:\s+|(?=\")))?"
@@ -381,6 +531,9 @@ def _canonical_default(expression: str | None) -> str | None:
 
 # ---------------------------------------------------------------- PreparedTargetSchema
 
+#: A unique index (i) over columns and all rows, in which NULLs differ; the last is PostgreSQL 15 and later.
+_PLAIN_INDEX = ("(i.indexprs IS NULL AND i.indpred IS NULL "
+                "AND coalesce(to_jsonb(i) ->> 'indnullsnotdistinct', 'false') = 'false')")
 _ON_DELETE = {"a": "no_action", "r": "restrict", "c": "cascade", "n": "set_null", "d": "set_default"}
 
 
@@ -393,6 +546,35 @@ def _connect(url: str):
     import psycopg
 
     return psycopg.connect(url, connect_timeout=5)
+
+
+@dataclass(frozen=True)
+class _TargetKey:
+    """A foreign key as the target has it: every name exactly as PostgreSQL holds it."""
+
+    name: str
+    columns: tuple[str, ...]
+    place: tuple[str, str]       # the referenced table's (schema, name)
+    ref_columns: tuple[str, ...]
+    on_delete: str
+
+    def ref_table(self, tables: dict[tuple[str, str], str], oracle_all) -> str | None:
+        """The referenced table's object id. A table where the map puts no uploaded one keeps its PostgreSQL
+        schema's name. None when an id would name another table (PostgreSQL's hr.dept is not Oracle's) or
+        cannot hold the name ("Dept")."""
+        if self.place in tables:
+            return tables[self.place]
+        if self.place in oracle_all or not all(map(IDENTIFIER_PATTERN.match, self.place)):
+            return None
+        return f"table:{'.'.join(self.place)}"
+
+    def definition(self, tables: dict[tuple[str, str], str], oracle_all) -> ForeignKeyDef | None:
+        """None when no id can tell the table, or a column: the outcome's reason names such a key."""
+        ref_table = self.ref_table(tables, oracle_all)
+        if ref_table is None or not all(map(IDENTIFIER_PATTERN.match, self.ref_columns)):
+            return None
+        return ForeignKeyDef(name=self.name, columns=list(self.columns), ref_table=ref_table,
+                             ref_columns=list(self.ref_columns), on_delete=self.on_delete)
 
 
 class PreparedTargetSchema:
@@ -506,8 +688,9 @@ class PreparedTargetSchema:
         found = [c[0] for c in columns]
         reasons = []
         primary = self._key_columns(conn, oid, "p")
-        unique = self._key_columns(conn, oid, "u")
-        foreign_keys = self._foreign_keys(conn, oid, tables)
+        unique = [list(u) for u in _distinct(map(tuple, self._key_columns(conn, oid, "u") + self._unique_indexes(conn, oid)),
+                                             primary[0] if primary else [])]
+        foreign_keys = self._foreign_keys(conn, oid)
         if not declared:
             reasons.append("no CREATE TABLE for it in the sources")
         else:
@@ -517,7 +700,15 @@ class PreparedTargetSchema:
                 reasons.append(f"column(s) not in the Oracle DDL: {', '.join(extra)}")
             if absent:
                 reasons.append(f"column(s) of the Oracle DDL missing: {', '.join(absent)}")
-            reasons += self._column_differences(columns, oracle)
+            reasons += oracle.problems()              # normally set aside before (table_support): never a pass
+            checks, unread = self._checks(conn, oid, oracle)
+            reasons += unread
+            required = check_rules.required_columns(checks)
+            reasons += self._column_differences([(c, t, n and c not in required, d) for c, t, n, d in columns], oracle)
+            reasons += self._check_differences(checks, oracle)
+            reasons += [f"{name} generates its values (identity) in PostgreSQL, but not in the Oracle DDL" for (name,) in
+                        conn.execute("SELECT attname FROM pg_attribute WHERE attrelid = %s AND attnum > 0 "
+                                     "AND attidentity <> '' ORDER BY attnum", (oid,)).fetchall()]
             reasons += self._key_differences(object_id, oracle, oracle_all, primary, unique, foreign_keys, tables)
         for role, privileges in ((DEPLOYER_ROLE, DEPLOYER_TABLE_PRIVILEGES), (RUNNER_ROLE, RUNNER_TABLE_PRIVILEGES)):
             lacking = _missing(conn, role, "table", {name: oid}, privileges)
@@ -532,7 +723,7 @@ class PreparedTargetSchema:
                                    default=default) for c, t, nullable, default in columns],
                 primary_key=primary[0] if primary else [],
                 unique=unique,
-                foreign_keys=foreign_keys,
+                foreign_keys=[d for k in foreign_keys if (d := k.definition(tables, oracle_all))],
             )
         if reasons:
             return SchemaObjectOutcome(object_id=object_id, status=SchemaObjectStatus.MISMATCH,
@@ -540,7 +731,7 @@ class PreparedTargetSchema:
         return SchemaObjectOutcome(
             object_id=object_id, status=SchemaObjectStatus.PRESENT, definition=definition,
             reason=(f"present in {target_schema}.{name} as the Oracle DDL defines it (the {len(found)} columns with "
-                    "their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights "
+                    "their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights "
                     "the target setup grants; prepared before the run, not migrated by it"))
 
     @staticmethod
@@ -550,11 +741,8 @@ class PreparedTargetSchema:
             column = oracle.columns.get(name)
             if column is None:
                 continue
-            try:
+            if not column.problems():
                 expected = translate_type(column.oracle_type)[0]
-            except ValueError:
-                reasons.append(f"{name}: Oracle type {column.oracle_type} has no type rule to compare with")
-            else:
                 if _canonical_type(expected) != _canonical_type(pg_type):
                     reasons.append(f"{name} is {pg_type}, but {column.oracle_type} converts to {expected}")
             required = column.not_null or name in oracle.primary_key
@@ -572,35 +760,85 @@ class PreparedTargetSchema:
 
     @staticmethod
     def _key_differences(object_id: str, oracle: OracleTable, oracle_all: dict[tuple[str, str], OracleTable],
-                         primary: list[list[str]], unique: list[list[str]], foreign_keys: list[ForeignKeyDef],
+                         primary: list[list[str]], unique: list[list[str]], foreign_keys: list[_TargetKey],
                          tables: dict[tuple[str, str], str]) -> list[str]:
         reasons = []
         if (primary[0] if primary else []) != oracle.primary_key:
             reasons.append(f"primary key is ({', '.join(primary[0]) if primary else 'none'}), but the Oracle DDL "
                            f"has ({', '.join(oracle.primary_key) or 'none'})")
-        if {tuple(u) for u in unique} != oracle.unique:
+        if set(map(frozenset, unique)) != set(map(frozenset, oracle.unique)):
             reasons.append(f"unique keys {sorted(map(list, (tuple(u) for u in unique)))} differ from the Oracle "
                            f"DDL's {sorted(map(list, oracle.unique))}")
         schema = parse_object_id(object_id).schema
+        places = {i: place for place, i in tables.items()}
         expected = set()
         for fk in oracle.foreign_keys:
+            if why := fk.unclear(schema):
+                reasons.append(f"foreign key ({', '.join(fk.columns)}) {why}")
+                continue
             ref = f"table:{(fk.ref_schema or schema)}.{fk.ref_table}"
-            if ref not in tables.values():
+            if ref not in places:
                 reasons.append(f"foreign key ({', '.join(fk.columns)}) references {fk.ref_schema or schema}."
                                f"{fk.ref_table}, which is not a table of the upload in the schema map")
+                continue
             # REFERENCES t without columns means t's primary key.
             referenced = oracle_all.get((fk.ref_schema or schema, fk.ref_table))
             ref_columns = fk.ref_columns or tuple(referenced.primary_key if referenced else ())
-            expected.add((fk.columns, ref, ref_columns, fk.on_delete))
-        actual = {(tuple(k.columns), k.ref_table, tuple(k.ref_columns), k.on_delete) for k in foreign_keys}
-        for ref in sorted(actual - expected):
-            reasons.append(f"foreign key ({', '.join(ref[0])}) -> {ref[1]} ({', '.join(ref[2])}) on delete {ref[3]} "
-                           "is not in the Oracle DDL")
-        for ref in sorted(expected - actual):
-            if ref[1] in tables.values():
-                reasons.append(f"foreign key ({', '.join(ref[0])}) -> {ref[1]} ({', '.join(ref[2])}) on delete "
-                               f"{ref[3]} of the Oracle DDL is missing")
+            expected.add((fk.columns, places[ref], ref_columns, fk.on_delete))
+        # Compared by where they lead in PostgreSQL, never by id: a PostgreSQL schema can be called like an
+        # Oracle one (hr, next to hr_target), and "Dept" is not dept there either.
+        actual = {(k.columns, k.place, k.ref_columns, k.on_delete) for k in foreign_keys}
+
+        ids = {k.place: k.ref_table(tables, oracle_all) for k in foreign_keys}
+
+        def shown(key) -> str:
+            columns, place, ref_columns, on_delete = key
+            table = (tables.get(place) or ids.get(place)
+                     or f"PostgreSQL's {'.'.join(place)}, where the schema map puts no uploaded table,")
+            return f"foreign key ({', '.join(columns)}) -> {table} ({', '.join(ref_columns)}) on delete {on_delete}"
+
+        reasons += [f"{shown(key)} is not in the Oracle DDL" for key in sorted(actual - expected)]
+        reasons += [f"{shown(key)} of the Oracle DDL is missing (it leads to {'.'.join(key[1])} in PostgreSQL)"
+                    for key in sorted(expected - actual)]
         return reasons
+
+    @staticmethod
+    def _checks(conn, oid: int, oracle: OracleTable) -> tuple[set[check_rules.Rule], list[str]]:
+        """(what the target's CHECKs demand, a reason for each constraint or unique index that cannot be compared)."""
+        kinds = {c.name: "other" if c.problems() else check_rules.kind_of(translate_type(c.oracle_type)[0])
+                 for c in oracle.columns.values()}
+        rules, unread = set(), []
+        for kind, name, definition in conn.execute(
+                "SELECT contype::text, conname, pg_get_constraintdef(oid) FROM pg_constraint "
+                "WHERE conrelid = %s AND contype IN ('c', 'x') ORDER BY conname", (oid,)).fetchall():
+            found = check_rules.postgres_rules(definition, kinds) if kind == "c" else None
+            if found is None:
+                unread.append(f"its constraint {name}, {definition}, cannot be compared with the Oracle DDL")
+            else:
+                rules |= found
+        unread += [f"its unique index {name} covers an expression, only some rows, or NULLs in another way than Oracle's"
+                   for (name,) in conn.execute(
+                       "SELECT c.relname FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+                       f"WHERE i.indrelid = %s AND i.indisunique AND NOT (i.indisvalid AND {_PLAIN_INDEX}) "
+                       "ORDER BY c.relname", (oid,)).fetchall()]
+        return rules, unread
+
+    @staticmethod
+    def _check_differences(checks: set[check_rules.Rule], oracle: OracleTable) -> list[str]:
+        found = {r for r in checks if r[0] != "not null"}
+        return ([f"CHECK ({text}) is not in the Oracle DDL" for text in sorted(map(check_rules.shown, found - oracle.checks))]
+                + [f"CHECK ({text}) of the Oracle DDL is missing" for text in sorted(map(check_rules.shown, oracle.checks - found))])
+
+    @staticmethod
+    def _unique_indexes(conn, oid: int) -> list[list[str]]:
+        """The columns of each plain unique index, a constraint's own one included."""
+        rows = conn.execute(
+            "SELECT array_agg(a.attname ORDER BY k.ord) FROM pg_index i JOIN pg_class c ON c.oid = i.indexrelid "
+            "CROSS JOIN LATERAL unnest(i.indkey::int2[]) WITH ORDINALITY AS k(attnum, ord) "
+            "JOIN pg_attribute a ON a.attrelid = i.indrelid AND a.attnum = k.attnum "
+            f"WHERE i.indrelid = %s AND i.indisunique AND i.indisvalid AND k.ord <= i.indnkeyatts AND {_PLAIN_INDEX} "
+            "GROUP BY c.relname ORDER BY c.relname", (oid,)).fetchall()
+        return [list(r[0]) for r in rows]
 
     @staticmethod
     def _key_columns(conn, oid: int, contype: str) -> list[list[str]]:
@@ -612,7 +850,7 @@ class PreparedTargetSchema:
         return [list(r[0]) for r in rows]
 
     @staticmethod
-    def _foreign_keys(conn, oid: int, tables: dict[tuple[str, str], str]) -> list[ForeignKeyDef]:
+    def _foreign_keys(conn, oid: int) -> list[_TargetKey]:
         rows = conn.execute(
             "SELECT c.conname, rn.nspname, r.relname, c.confdeltype, "
             "       (SELECT array_agg(a.attname ORDER BY k.ord) FROM unnest(c.conkey) WITH ORDINALITY k(n, ord) "
@@ -622,17 +860,8 @@ class PreparedTargetSchema:
             "  FROM pg_constraint c JOIN pg_class r ON r.oid = c.confrelid "
             "  JOIN pg_namespace rn ON rn.oid = r.relnamespace "
             " WHERE c.conrelid = %s AND c.contype = 'f' ORDER BY c.conname", (oid,)).fetchall()
-        keys = []
-        for name, ref_schema, ref_name, on_delete, columns, ref_columns in rows:
-            # Only a table where the map puts an upload table maps to it; any other schema keeps
-            # its own name, so it never passes for a local table (Aarsh's v0.7 review, 19 Nov).
-            if (ref_schema, ref_name) in tables:
-                ref_table = tables[(ref_schema, ref_name)]
-            else:
-                ref_table = f"table:{ref_schema}.{ref_name}"
-            keys.append(ForeignKeyDef(name=name, columns=list(columns), ref_table=ref_table,
-                                      ref_columns=list(ref_columns), on_delete=_ON_DELETE[on_delete]))
-        return keys
+        return [_TargetKey(name, tuple(columns), (ref_schema, ref_name), tuple(ref_columns), _ON_DELETE[on_delete])
+                for name, ref_schema, ref_name, on_delete, columns, ref_columns in rows]
 
     # --- one sequence ---------------------------------------------------------------------
 

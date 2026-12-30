@@ -9,14 +9,16 @@
        and sequences (``ok`` alone is true for an empty list). Not ready, Gemini on without
        its key or Redis, or a gap in the result: the run is not_run, nothing is converted,
        and the readiness report is still returned
-    5  plan: objects with tests in run_order.in_test_order, the others after what they need
+    5  plan: objects with tests in run_order.in_test_order, the others after what they need, and
+       each after every trigger it can fire, also only through a cascade or a view
     6  convert, deploy, test and repair each object through the unchanged repair loop.
        An object the readiness report stops never reaches the converter (G2, M1-14). Gemini
        only when options.gemini is on, and never past gemini_request_budget (A4, M1-12).
        G5 (step B): an object that ends needs_human or error blocks everything that depends
        on it, transitively and through a trigger its writers fire; a blocked object is
-       not_converted, blocked_by its root causes only, and its reason names the path. The
-       engine never raises for one object: a failure outside the repair loop is that
+       not_converted, blocked_by its root causes only, and its reason names the path. In a
+       dependency cycle an object can pass before one it depends on fails: it ends needs_human.
+       The engine never raises for one object: a failure outside the repair loop is that
        object's error outcome
     7  tickets (G6), from the outcomes and the step 2 analysis
     8  assemble with build_migration_run; the contract validator checks every promise
@@ -39,6 +41,7 @@ from app.contracts import (
     MigrationInputError,
     MigrationOptions,
     MigrationRun,
+    ObjectOutcome,
     ObjectStatus,
     ObjectType,
     ProgressSink,
@@ -54,12 +57,11 @@ from app.contracts import (
     TargetEnvironment,
     status_for_repair,
 )
-from app.migration.table_reach import with_unseen_uses
 from app.orchestration.dialect import SourceDialect
 from app.orchestration.oracle_dialect import ORACLE
-from app.orchestration.readiness import build_tickets
+from app.orchestration.readiness import build_tickets, listed
 from app.orchestration.repair_loop import RepairDeps, run_repair_loop
-from app.orchestration.run_order import in_test_order
+from app.orchestration.run_order import every_object, in_test_order, needs, needs_first
 from app.orchestration.run_result import build_migration_run, gemini_calls
 from app.orchestration.stages import StagesFactory, cases_for, live_stages, live_stages_with
 from app.parsers.dependency_analyzer import analyze_dependencies
@@ -142,22 +144,28 @@ def _gemini_key_configured() -> bool:
 
 def plan_order(objects, graph, tests_for: Callable[[str], list]) -> list:
     """Every routine, view and trigger, in the order they are converted: in_test_order for
-    those with tests, then each other one right after the last object it depends on.
+    those with tests, then each other one right after the last object it depends on; then each
+    moved after everything ``graph`` says it relies on, triggers it can fire included.
 
-    Objects in a dependency cycle are in no execution order (the analyser cannot sort them),
-    so they come last, by object_id: every object is planned, never silently left out (A17).
+    ``graph`` is Analysis.reach: an object that fails can stop only what comes after it, so the
+    order must see what failure_paths sees. Every object is planned, those in or above a dependency
+    cycle too, never silently left out (A17, FK-6).
     """
     by_id = {o.object_id: o for o in objects}
     plan = [o for o in in_test_order(objects, tests_for) if o.type in CONVERTIBLE]
-    in_cycles = sorted({i for cycle in graph.cycles for i in cycle} - set(graph.execution_order))
-    for object_id in [*graph.execution_order, *in_cycles]:
+    planned = {o.object_id for o in plan}
+    for object_id in every_object(graph):
         obj = by_id.get(object_id)
-        if obj is None or obj.type not in CONVERTIBLE or obj in plan:
+        if obj is None or obj.type not in CONVERTIBLE or object_id in planned:
             continue
-        needs = {d for d in obj.depends_on if d in by_id}
-        after = max((i for i, placed in enumerate(plan) if placed.object_id in needs), default=-1)
+        uses = planned.intersection(obj.depends_on)    # the last of them is looked for from the end
+        after = next(i for i in reversed(range(len(plan))) if plan[i].object_id in uses) if uses else -1
         plan.insert(after + 1, obj)
-    return plan
+        planned.add(object_id)
+    needed = needs(graph)
+    for obj in plan:                                   # a test's setup calls these: they must be there first
+        needed[obj.object_id] |= {step.object_id for case in tests_for(obj.object_id) for step in case.setup_steps()}
+    return [by_id[i] for i in needs_first([o.object_id for o in plan], needed)]
 
 
 @dataclass(frozen=True)
@@ -169,6 +177,7 @@ class Analysis:
     references: dict
     readiness: ReadinessReport
     routes: dict = None          # object_id -> Route, from the dialect's detect
+    reach: object = None         # the graph that decides what a failure blocks (dialect.Detection)
     changed: dict = field(default_factory=dict)   # Detection.changed
     later_keys: tuple = ()                        # Detection.later_keys
 
@@ -186,11 +195,11 @@ def analyse(sources: list[SourceFile], dialect: SourceDialect = ORACLE) -> Analy
     parsed = dialect.parse({s.name: s.text for s in sources})
     graph = analyze_dependencies(parsed.objects)
     found = dialect.detect(parsed, graph)
-    return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes, dict(found.changed),
-                    found.later_keys)
+    return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes,
+                    graph if found.reach is None else found.reach, dict(found.changed), found.later_keys)
 
 
-def sign_offs(analysis: Analysis, reach=None) -> dict[str, str]:
+def sign_offs(analysis: Analysis) -> dict[str, str]:
     """{object_id: why it may not end plain passed}: what an unread statement can change, and what depends on it
     in any way that would block it (failure_paths), had the statement's object failed."""
     from app.migration.unverified import dependant_reason, own_reason
@@ -204,18 +213,12 @@ def sign_offs(analysis: Analysis, reach=None) -> dict[str, str]:
     found = {i: own_reason(said, kinds[i]) for i, said in changed.items()}
     rest = kinds.keys() - changed.keys()
     if rest:
-        reach = reach or _reach(analysis)
         roots: dict[str, set[str]] = defaultdict(set)
         for root in roots_said:
-            for user in rest & failure_paths(reach, root).keys():
+            for user in rest & failure_paths(analysis.reach, root).keys():
                 roots[user].add(root)
         found |= {i: dependant_reason(r, roots_said) for i, r in roots.items()}
     return found
-
-
-def _reach(analysis: Analysis):
-    return with_unseen_uses(analysis.objects, analysis.graph, analysis.parsed.joined_words,
-                            [key for key, _ in analysis.later_keys])
 
 
 def with_sign_off(run: RepairRun, why: str | None) -> RepairRun:
@@ -234,11 +237,40 @@ def _schema_sign_offs(result: SchemaMigrationResult, why: Mapping[str, str], own
         for o in result.objects]})
 
 
-def failure_paths(graph, root: str) -> dict[str, list[str]]:
+class _Paths(Mapping):
+    """{object id: the path from the root to it}. It keeps one step per object and joins a path only when it
+    is read: along a chain of n objects the paths written out would hold n * n / 2 names."""
+
+    def __init__(self, came_from: Mapping[tuple[str, bool], tuple[str, bool] | None], root: str):
+        self._came_from, self._root = came_from, root
+        self._ids = [node for node, via_fires in came_from if not via_fires and node != root]
+
+    def __contains__(self, object_id: object) -> bool:
+        return object_id != self._root and (object_id, False) in self._came_from
+
+    def __getitem__(self, object_id: str) -> list[str]:
+        if object_id not in self:
+            raise KeyError(object_id)
+        path, step = [], (object_id, False)
+        while step is not None:
+            path.append(step[0])
+            step = self._came_from[step]
+        return path[::-1]
+
+    def __iter__(self) -> Iterator[str]:
+        return iter(self._ids)
+
+    def __len__(self) -> int:
+        return len(self._ids)
+
+
+def failure_paths(graph, root: str) -> Mapping[str, list[str]]:
     """Everything that depends on ``root``, each with the path from root to it (root first).
 
     The same reach as DependencyGraph.downstream (G5): uses links followed backwards, and a
-    trigger reached by the writers of its table, not by everything that reads the table.
+    trigger reached by the writers of its table, not by everything that reads the table. The table or view
+    itself is only on the way there: it works without its trigger, so it is not in the result unless it also
+    uses what failed (a view passes when its INSTEAD OF trigger fails; what writes through it does not).
     """
     users: dict[str, set[str]] = defaultdict(set)
     writers: dict[str, set[str]] = defaultdict(set)
@@ -249,29 +281,52 @@ def failure_paths(graph, root: str) -> dict[str, list[str]]:
     fired_by: dict[str, set[str]] = defaultdict(set)
     for link in graph.fires:
         fired_by[link.target].add(link.source)
-    paths: dict[str, list[str]] = {}
-    queue: deque[tuple[str, bool, list[str]]] = deque([(root, False, [root])])
-    seen = {(root, False)}
+    came_from: dict[tuple[str, bool], tuple[str, bool] | None] = {(root, False): None}
+    queue: deque[tuple[str, bool]] = deque([(root, False)])
     while queue:
-        node, via_fires, path = queue.popleft()
+        node, via_fires = queue.popleft()
         nexts = [(t, True) for t in sorted(fired_by[node])]
         nexts += [(u, False) for u in sorted(writers[node] if via_fires else users[node])]
         for nxt, flag in nexts:
-            if nxt == root or (nxt, flag) in seen:
+            if nxt == root or (nxt, flag) in came_from:
                 continue
-            seen.add((nxt, flag))
-            paths.setdefault(nxt, [*path, nxt])
-            queue.append((nxt, flag, [*path, nxt]))
-    return paths
+            came_from[nxt, flag] = (node, via_fires)
+            queue.append((nxt, flag))
+    return _Paths(came_from, root)
+
+
+def _not_kept(repair: RepairRun, roots: list[str], failed: dict[str, tuple[ObjectStatus, dict]]) -> RepairRun:
+    """The repair run of an object that passed before ``roots``, which it relies on, failed. It can only be
+    in a cycle with them (of uses, or of what the tests set up). Its evidence stays, but its tests ran against something that does not
+    work, so a person decides: needs_human, not not_converted (the contract: that one never reached the
+    converter)."""
+    names = ", ".join(f"{root} ({failed[root][0].value})" for root in roots)
+    ran = repair.final_validation is not None and repair.final_validation.tests
+    return repair.model_copy(update={"outcome": RepairOutcome.NEEDS_HUMAN, "reason": (
+        f"{'Its tests passed, but' if ran else 'No test ran for it, and'} it depends on {names}, which failed after "
+        "it was tested: test it again once that is fixed.")})
+
+
+def status_before_withdrawal(outcome: ObjectOutcome) -> ObjectStatus | None:
+    """What the object had ended before ``_not_kept`` withdrew its pass; None if nothing was withdrawn. The
+    repair loop gives every failure of its own a category, so a needs_human without one failed nothing."""
+    repair = outcome.repair
+    if outcome.status is not ObjectStatus.NEEDS_HUMAN or repair is None or repair.category is not None:
+        return None
+    tested, conversion = repair.final_validation, repair.final_conversion
+    if tested is None or tested.failed or conversion is None or not conversion.compiled_ok:
+        return None
+    return (ObjectStatus.PASSED if tested.tests and not conversion.needs_review
+            else ObjectStatus.PASSED_NEEDS_REVIEW)
 
 
 def blocked_reason(object_id: str, roots: list[str], failed: dict[str, tuple[ObjectStatus, dict]]) -> str:
-    """'Not attempted: depends on <root> (<status>) through <path>.' for each root."""
+    """'Not attempted: depends on <root> (<status>) through <path>.' for each root (a long path shortened)."""
     parts = []
     for root in roots:
         status, paths = failed[root]
         between = paths[object_id][1:-1]
-        through = f" through {', '.join(between)}" if between else ""
+        through = f" through {listed(between, ', ')}" if between else ""
         parts.append(f"depends on {root} ({status.value}){through}")
     return "Not attempted: " + "; ".join(parts) + "."
 
@@ -374,10 +429,11 @@ class PipelineEngine:
 
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}
         failed: dict[str, tuple[ObjectStatus, dict]] = {}   # G5 roots: status, and the paths to what they block
-        # A table set aside also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades.
-        reach = _reach(analysis) if set_aside or analysis.changed or analysis.later_keys else graph
+        # What fails also blocks what reaches it without naming it: a %ROWTYPE, a delete that cascades to a
+        # table with a failed trigger. The order uses the same links, so that what is blocked comes later.
+        reach = analysis.reach
         # An unread statement can have changed an object: neither it nor what uses it may end plain passed (30 Dec)
-        needs_sign_off = sign_offs(analysis, reach)
+        needs_sign_off = sign_offs(analysis)
         schema_result = _schema_sign_offs(schema_result, needs_sign_off, analysis.changed)
         for object_id in sorted(set_aside):
             failed[object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(reach, object_id))
@@ -390,7 +446,8 @@ class PipelineEngine:
                     not_converted[entry.object_id] = _stopped_reason(entry, readiness)
                     blocked_by[entry.object_id] = list(entry.blocked_by)
             wanted = set(options.objects) if options.objects else None
-            plan = plan_order(objects, graph, lambda object_id: tests[object_id])
+            plan = plan_order(objects, reach, lambda object_id: tests[object_id])
+            blocked: list[str] = []
             budget = GeminiBudget(options.gemini_request_budget) if options.gemini else None
             llm = None
             if budget is not None:
@@ -409,15 +466,21 @@ class PipelineEngine:
                     if not _selected(obj, wanted):
                         not_converted[obj.object_id] = "Not converted: not selected for this run (options.objects)."
                         continue
-                    roots = sorted(r for r, (_, paths) in failed.items() if obj.object_id in paths)
-                    if roots:   # G5: never blamed for what it depends on
-                        not_converted[obj.object_id] = blocked_reason(obj.object_id, roots, failed)
-                        blocked_by[obj.object_id] = roots
+                    if any(obj.object_id in paths for _, paths in failed.values()):
+                        blocked.append(obj.object_id)   # G5: never blamed for what it depends on
                         continue
                     status = self._attempt(deps, obj, tests[obj.object_id], budget, repairs, calls, errors)
                     if status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR):
-                        failed[obj.object_id] = (status, failure_paths(graph, obj.object_id))
+                        failed[obj.object_id] = (status, failure_paths(reach, obj.object_id))
                 tell(Stage.OBJECTS, None, len(plan), len(plan))
+            # In a cycle an object can come before something it depends on, so the causes are known only now.
+            for object_id in [*blocked, *sorted(repairs.keys() - failed.keys())]:
+                roots = sorted(r for r, (_, paths) in failed.items() if object_id in paths)
+                if roots and object_id in repairs:
+                    repairs[object_id] = _not_kept(repairs[object_id], roots, failed)
+                elif roots:
+                    not_converted[object_id] = blocked_reason(object_id, roots, failed)
+                    blocked_by[object_id] = roots
 
         repairs = {i: with_sign_off(r, needs_sign_off.get(i)) for i, r in repairs.items()}
         # 7, 8: tickets and the run

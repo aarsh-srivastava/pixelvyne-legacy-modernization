@@ -57,7 +57,7 @@ from app.migration.features import (
     semantic_risks,
 )
 from app.migration.table_reach import with_unseen_uses
-from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unresolved_reference_kinds
+from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unclear_keys, unresolved_reference_kinds
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
 from app.contracts.object_ids import normalize_identifier
@@ -72,6 +72,19 @@ def _file_line(location, object_line: int | None) -> int | None:
     if location is None or object_line is None:
         return None
     return location.line + object_line - 1
+
+
+#: A path or cycle of more names than this is shortened in a message; ``blocked_by`` and the findings are not.
+LISTED = 20
+
+
+def listed(names: list[str], separator: str) -> str:
+    """The names joined; of a long list the first and last ones, and how many are left out. Each object of a
+    long chain or cycle gets such a message, so naming all of them in each would be n * n names."""
+    if len(names) <= LISTED:
+        return separator.join(names)
+    half = LISTED // 2
+    return separator.join([*names[:half], f"... ({len(names) - 2 * half} more) ...", *names[-half:]])
 
 
 def _finding(code: FindingCode, obj: IRObject, location, object_line: int | None, text: str | None,
@@ -130,18 +143,22 @@ UNSUPPORTED_TABLE = "UNSUPPORTED_TABLE"
 
 
 def _stopped_with(graph: DependencyGraph, root: str, tables: frozenset[str]) -> list[str]:
-    """What ``root`` stops: everything that relies on it, except a table reached only because its trigger is
-    stopped. The trigger and the code that fires it are stopped; the table is created and checked without it
-    (review of PR 58, findings 1 and 5). Return ``sorted(graph.downstream(root))`` to stop the table too."""
+    """What ``root`` stops: everything that relies on it, except a table or view (``tables``) reached only
+    because its trigger is stopped. The trigger and the code that fires it are stopped; the table is created
+    and checked without it (review of PR 58, findings 1 and 5). Return ``sorted(graph.downstream(root))`` to
+    stop the table too."""
     reached = set(graph.downstream(root)) - {root}
     waiting, stopped = reached & tables, reached - tables
-    uses: dict[str, set[str]] = {t: set() for t in waiting}
+    users: dict[str, list[str]] = {}                   # each link is looked at once, however long the chain
     for link in graph.links if waiting else ():
-        if link.source in uses:
-            uses[link.source].add(link.target)
-    while by_use := {t for t in waiting if uses[t] & (stopped | {root})}:
+        if link.source in waiting:
+            users.setdefault(link.target, []).append(link.source)
+    queue = [root, *stopped]
+    while queue:
+        by_use = waiting.intersection(users.get(queue.pop(), ()))
         stopped |= by_use
         waiting -= by_use
+        queue.extend(by_use)
     return sorted(stopped)
 
 
@@ -255,8 +272,14 @@ def build_readiness(
     unmapped = outside_schema_map(by_id)
     unmapped_refs = {o.object_id: refs for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
+    # And a table with a foreign key that does not tell which table it means: every one it may be is named.
+    unclear = unclear_keys(o for o in objects if o.type is ObjectType.TABLE)
+    said = {table: {ref for refs in reasons.values() for ref in refs} for table, reasons in unclear.items()}
+    for table, refs in said.items():
+        if refs:
+            stops[table] = sorted({*stops.get(table, ()), *refs})
     roots = {*stops, *unmapped_refs}
-    tables = frozenset(o.object_id for o in objects if o.type is ObjectType.TABLE)
+    tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
     reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
     downstream = {root: _stopped_with(reach, root, tables) for root in roots}
     stopped_by = _root_causes(stops, unmapped_refs, downstream)
@@ -269,6 +292,8 @@ def build_readiness(
         for ref in sorted(refs):
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
+            if ref in said.get(root, ()):
+                continue                     # which table the key means is the problem: said below, for every such key
             note = (reference_notes or {}).get(root, {}).get(ref)
             if note is not None:             # what the id cannot say: never "in no uploaded file" for these
                 findings.append(_finding(
@@ -288,6 +313,16 @@ def build_readiness(
                       "where it goes in PostgreSQL")
             findings.append(_finding(FindingCode.EXTERNAL_REFERENCE, by_id[table], locations.get(table),
                                      hit.line if hit else None, hit.text if hit else None, detail, blocks(table)))
+
+    for table, reasons in unclear.items():
+        for why, refs in reasons.items():
+            if not refs:
+                continue                     # no id can hold the name: the table's own finding below says it
+            named = {*refs, *(f"table:{ref.split(':', 1)[1]}" for ref in refs)}
+            hit = next((r for r in references[table].references if r.target in named), None) if table in references else None
+            findings.append(_finding(FindingCode.EXTERNAL_REFERENCE, by_id[table], locations.get(table),
+                                     hit.line if hit else None, hit.text if hit else None,
+                                     f"requires a decision: {why}", blocks(table)))
 
     # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3);
     # and those declared with a quoted, case-sensitive name, which nothing downstream can check safely.
@@ -340,10 +375,11 @@ def build_readiness(
             f"{', '.join(s.upper() for s in schemas)}. PixelVyne does not treat another schema as the upload "
             "schema: check ORACLE_USER, or map those schemas in the project's schema map"))
 
-    for cycle in graph.cycles:
+    for cycle in graph.cycles:                 # each member has its own finding, so a long cycle names them all
+        detail = "in a dependency cycle: " + listed([*cycle, cycle[0]], " -> ")
         for object_id in cycle:
             findings.append(_finding(FindingCode.DEPENDENCY_CYCLE, by_id[object_id], locations.get(object_id),
-                                     None, None, "in a dependency cycle: " + " -> ".join([*cycle, cycle[0]])))
+                                     None, None, detail))
 
     entries = []
     for obj in objects:
@@ -468,6 +504,8 @@ def build_tickets(
     """One open ticket per needs_human outcome. ``tests_for(object_id)`` gives its golden tests."""
     by_id = {o.object_id: o for o in objects}
     statuses = {o.object_id: o.status for o in outcomes}
+    tables = frozenset(i for i, o in by_id.items() if o.type in (ObjectType.TABLE, ObjectType.VIEW))
+    blocked_by = {o.object_id: o.blocked_by for o in outcomes}
     tickets = []
     for outcome in outcomes:
         if outcome.status is not ObjectStatus.NEEDS_HUMAN:
@@ -491,6 +529,8 @@ def build_tickets(
         last = attempts[-1] if attempts else None
         last_error = (last.compile_error or last.feedback_summary) if last else None
         tests = tests_for(outcome.object_id)
+        relying = {*_stopped_with(graph, outcome.object_id, tables),              # and what the run stopped by other paths
+                   *(i for i, roots in blocked_by.items() if outcome.object_id in roots)}
         failing = set(last.failing_tests) if last else set()
 
         on_line = refs.on_line(object_line) if refs else ()
@@ -527,7 +567,7 @@ def build_tickets(
                     for r in on_line],
                 fired_by=_firing_lines(outcome.object_id, references, by_id),
                 dependents=[Dependent(object_id=d, distance=n)
-                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
+                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d in relying],
                 impact_complete=refs.impact_complete if refs else True,
                 incomplete_reasons=[redact(r) for r in refs.incomplete_reasons] if refs else []),
             causes=causes,

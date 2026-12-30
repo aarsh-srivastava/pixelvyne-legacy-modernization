@@ -212,6 +212,9 @@ class TargetEnvironment(BaseModel):
 
 SCHEMA_TYPES = frozenset({ObjectType.TABLE, ObjectType.SEQUENCE})
 SUCCESS = frozenset({ObjectStatus.PASSED, ObjectStatus.PASSED_NEEDS_REVIEW})
+#: Joins a table's or view's own reason and the triggers on it that did not pass. The report and the run page
+#: (status.ts) look for it, to show the triggers also where they replace the reason of an untested object.
+TRIGGER_NOTE = "; without what its trigger does: "
 
 
 class GeminiCall(BaseModel):

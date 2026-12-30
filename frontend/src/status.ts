@@ -73,6 +73,15 @@ export const NOT_TESTED_LABEL = 'deployed, not tested'
 export const NOT_TESTED_REASON = 'No test ran for this object: it compiled and was deployed, but nothing compared its ' +
   'behaviour with Oracle. Compilation and deployment alone do not establish equivalence.'
 
+/** Why an object has its status. An untested one gets the words above instead of the stored reason, but keeps the part
+ *  that names its triggers that did not pass (contracts/pipeline.py, TRIGGER_NOTE). */
+export function shownReason(o: Pick<ObjectOutcome, 'repair' | 'status' | 'reason'>): string {
+  if (!shownUntested(o)) return o.reason ?? '—'
+  if (o.reason?.startsWith('Needs sign-off: ')) return untestedReason(o)   // kept whole, so the trigger is in it
+  const trigger = o.reason?.split('; without what its trigger does: ')[1]
+  return trigger ? `${NOT_TESTED_REASON} Without what its trigger does: ${trigger}.` : NOT_TESTED_REASON
+}
+
 /** Deployed (a version reached PostgreSQL) without a test of the final version: run.metrics' definition. */
 export function deployedWithoutTest(o: Pick<ObjectOutcome, 'repair'>): boolean {
   const deployed = o.repair?.last_deployed_version != null

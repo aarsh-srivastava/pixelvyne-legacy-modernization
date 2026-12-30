@@ -48,13 +48,13 @@ def unread(text: str) -> list[tuple[str, int]]:
     ("CREATE GLOBAL TEMPORARY TABLE tt (a NUMBER) ON COMMIT DELETE ROWS;", "CREATE GLOBAL TEMPORARY TABLE"),
     ("CREATE PRIVATE TEMPORARY TABLE ora$ptt_x (a NUMBER);", "CREATE PRIVATE TEMPORARY TABLE"),
     ("CREATE INDEX i ON emp (n);", "CREATE INDEX"),
-    ("CREATE UNIQUE INDEX i ON emp (n);", "CREATE UNIQUE INDEX"),
+    ("CREATE UNIQUE INDEX i ON away (n);", "CREATE UNIQUE INDEX"),
     ("CREATE OR REPLACE PUBLIC SYNONYM s FOR emp;", "CREATE PUBLIC SYNONYM"),
     ("CREATE EDITIONING VIEW ev AS SELECT id FROM emp;", "CREATE EDITIONING VIEW"),
     ("CREATE SOMETHING NEW emp;", "CREATE SOMETHING"),
     ("GRANT SELECT ON emp TO bob;", "GRANT"),
     ("REVOKE SELECT ON emp FROM bob;", "REVOKE"),
-    ("ALTER TABLE emp ADD CONSTRAINT c CHECK (n > 0);", "ALTER TABLE"),
+    ("ALTER TABLE emp ADD x NUMBER;", "ALTER TABLE"),
     ("ALTER TRIGGER trg DISABLE;", "ALTER TRIGGER"),
     ("ALTER SESSION SET CURRENT_SCHEMA = other;", "ALTER SESSION"),
     ("COMMENT ON TABLE emp IS 'it''s; a test';", "COMMENT ON TABLE"),
@@ -247,11 +247,11 @@ def test_a_text_that_never_ends_inside_a_read_object_refuses_the_upload_too():
 # ================================================================== 4. the findings
 
 def test_each_finding_stands_on_the_statement_and_on_the_object_it_names():
-    found = findings(EMP + F, "\nCREATE INDEX i ON legacy.emp (n);\nALTER TABLE \"EMP\" ADD CONSTRAINT c UNIQUE (n);\n"
+    found = findings(EMP + F, "\nCREATE INDEX i ON legacy.emp (n);\nALTER TABLE \"EMP\" ADD (x NUMBER);\n"
                               "GRANT EXECUTE ON f TO bob;\nCOMMENT ON COLUMN emp.n IS 'x';\nCREATE TYPE t AS OBJECT (a NUMBER);\n/\n")
     assert [(f.object_id, f.source_file, f.line, f.text) for f in found] == [
         ("table:legacy.emp", "2.sql", 2, "CREATE INDEX i ON legacy.emp (n);"),
-        ("table:legacy.emp", "2.sql", 3, 'ALTER TABLE "EMP" ADD CONSTRAINT c UNIQUE (n);'),
+        ("table:legacy.emp", "2.sql", 3, 'ALTER TABLE "EMP" ADD (x NUMBER);'),
         ("function:legacy.f", "2.sql", 4, "GRANT EXECUTE ON f TO bob;"),
         ("table:legacy.emp", "2.sql", 5, "COMMENT ON COLUMN emp.n IS '...';"),
         ("table:legacy.emp", "2.sql", 6, "CREATE TYPE t AS OBJECT (a NUMBER);"),
