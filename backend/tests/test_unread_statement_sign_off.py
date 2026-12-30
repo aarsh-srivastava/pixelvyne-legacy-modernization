@@ -50,7 +50,7 @@ def count(name: str, table: str) -> str:
 
 
 CODE = count("cnt_t", "t") + count("cnt_lone", "lone")
-ADD_KEY = "ALTER TABLE t ADD CONSTRAINT t_pk PRIMARY KEY (id);\n"
+ADD_COLUMN = "ALTER TABLE t ADD note VARCHAR2(9);\n"
 
 
 def result_of(ddl: str, code: str = CODE, **kwargs):
@@ -66,22 +66,15 @@ def reason(result, object_id: str) -> str:
 # ================================================================== the table itself
 
 @pytest.mark.parametrize("statement, what", [
-    (ADD_KEY, "ALTER TABLE"),
-    ("ALTER TABLE t ADD CONSTRAINT t_ck CHECK (id > 0);\n", "ALTER TABLE"),
-    ("ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (id) REFERENCES lone (id);\n", "ALTER TABLE"),
-    ("ALTER TABLE t ADD UNIQUE (code);\n", "ALTER TABLE"),
-    ("ALTER TABLE t MODIFY code NOT NULL;\n", "ALTER TABLE"),
+    (ADD_COLUMN, "ALTER TABLE"),
+    ("ALTER TABLE t MODIFY code VARCHAR2(20);\n", "ALTER TABLE"),
     ("ALTER TABLE t DROP COLUMN code;\n", "ALTER TABLE"),
-    ("alter table legacy.t add constraint t_pk primary key (id);\n", "ALTER TABLE"),
-    ('ALTER TABLE "T" ADD CONSTRAINT t_pk PRIMARY KEY (id);\n', "ALTER TABLE"),
-    ("CREATE UNIQUE INDEX t_ux ON t (code);\n", "CREATE UNIQUE INDEX"),
-    ("CREATE UNIQUE INDEX t_ux ON legacy.t (UPPER(code));\n", "CREATE UNIQUE INDEX"),
+    ("alter table legacy.t add note varchar2(9);\n", "ALTER TABLE"),
+    ('ALTER TABLE "T" ADD note VARCHAR2(9);\n', "ALTER TABLE"),
     ("CREATE INDEX t_ix ON t (UPPER(code));\n", "CREATE INDEX"),
     ("CREATE BITMAP INDEX t_ix ON t (code);\n", "CREATE BITMAP INDEX"),
     ("CREATE INDEX t_ix ON t (code) INDEXTYPE IS ctxsys.context;\n", "CREATE INDEX"),
-    ('ALTER TABLE"T"ADD CONSTRAINT t_pk PRIMARY KEY (id);\n', "ALTER TABLE"),
-    ("CREATE UNIQUE INDEX IF NOT EXISTS t_ux ON t (code);\n", "CREATE UNIQUE INDEX"),
-    ('CREATE UNIQUE INDEX"T_UX"ON"T"(code);\n', "CREATE UNIQUE INDEX"),
+    ('ALTER TABLE"T"ADD note VARCHAR2(9);\n', "ALTER TABLE"),
     ("ALTER TABLE t RENAME CONSTRAINT a TO b ADD x NUMBER;\n", "ALTER TABLE"),
     # the upload has nothing of the schema PROD, but it has a table of that name
     ("ALTER TABLE prod.t ADD CONSTRAINT t_pk PRIMARY KEY (id);\n", "ALTER TABLE"),
@@ -98,14 +91,34 @@ def test_a_table_that_an_unread_statement_changes_needs_a_sign_off(statement, wh
     assert "as the Oracle DDL defines it" not in said
 
 
-def test_a_table_read_only_in_part_needs_a_sign_off():
+@pytest.mark.parametrize("statement", [
+    "ALTER TABLE t ADD CONSTRAINT t_ck CHECK (id > 0);\n", "ALTER TABLE t ADD UNIQUE (code);\n",
+    "ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (id) REFERENCES lone (id);\n", "ALTER TABLE t MODIFY code NOT NULL;\n",
+    'ALTER TABLE"T"ADD CONSTRAINT t_pk PRIMARY KEY (id);\n', 'CREATE UNIQUE INDEX"T_UX"ON"T"(code);\n',
+    "DROP INDEX t_ux;\nCREATE UNIQUE INDEX IF NOT EXISTS t_ux ON t (code);\n",
+])
+def test_a_constraint_that_was_read_in_full_asks_for_nothing(statement):
+    """The table's own check compares it (test_lost_constraints.py)."""
+    assert parse_sources_detailed({"1.sql": TABLES + statement}).unread == ()
+    assert set(statuses(result_of(TABLES + statement)).values()) == {PASSED}
+
+
+@pytest.mark.parametrize("statement, status", [
+    ("ALTER TABLE t ADD x NUMBER ADD UNIQUE (code);\n", HUMAN), ("ALTER TABLE t ADD CONSTRAINT c UNIQUE (code) DISABLE;\n", HUMAN),
+    ("CREATE UNIQUE INDEX t_ux ON t (UPPER(code));\n", HUMAN), ("ALTER TABLE prod.t ADD UNIQUE (code);\n", REVIEW),
+])
+def test_a_constraint_that_was_not_read_in_full_stays_listed(statement, status):
+    assert len(parse_sources_detailed({"1.sql": TABLES + statement}).unread) == 1
+    assert statuses(result_of(TABLES + statement))[T] == status
+
+
+def test_a_table_read_only_in_part_never_passes():
     """The parser ends a table at a line that ends in a semicolon, also inside a string: the key is lost."""
     ddl = (TABLES.replace("code VARCHAR2(9)", "code VARCHAR2(9) DEFAULT 'a;\nb', PRIMARY KEY (id)"))
     [found] = parse_sources_detailed({"1.sql": ddl}).unread
     assert found.partly
     result = result_of(ddl)
-    assert statuses(result) == {T: REVIEW, CNT: REVIEW, LONE: PASSED, OTHER: PASSED}
-    assert "read only in part" in reason(result, T) and "CREATE TABLE (1.sql line 1)" in reason(result, T)
+    assert statuses(result) == {T: HUMAN, CNT: "not_converted", LONE: PASSED, OTHER: PASSED}
 
 
 def test_a_table_read_in_full_that_matches_still_passes():
@@ -132,7 +145,12 @@ def test_dropping_an_object_before_it_is_created_is_only_the_usual_clean_up():
     assert set(statuses(result_of("DROP TABLE t;\n" + TABLES)).values()) == {PASSED}
 
 
-@pytest.mark.parametrize("statement", ["DROP INDEX t_ux;\n", "ALTER INDEX t_ux UNUSABLE;\n", "ALTER INDEX t_ux RENAME TO x;\n"])
+def test_a_unique_index_that_is_also_dropped_needs_a_person():
+    result = result_of(TABLES + "CREATE UNIQUE INDEX t_ux ON t (code);\nDROP INDEX t_ux;\n")
+    assert statuses(result) == {T: HUMAN, CNT: "not_converted", LONE: PASSED, OTHER: PASSED}
+
+
+@pytest.mark.parametrize("statement", ["ALTER INDEX t_ux UNUSABLE;\n", "ALTER INDEX t_ux RENAME TO x;\n"])
 def test_what_happens_to_a_unique_index_happens_to_its_table(statement):
     result = result_of(TABLES + "CREATE UNIQUE INDEX t_ux ON t (code);\n" + statement)
     assert statuses(result) == {T: REVIEW, CNT: REVIEW, LONE: PASSED, OTHER: PASSED}
@@ -190,9 +208,8 @@ DELETES = "CREATE PROCEDURE del_lone AS BEGIN\n  DELETE FROM lone WHERE id = 1;\
 
 
 @pytest.mark.parametrize("statement, holder", [
-    ("ALTER TABLE t ADD CONSTRAINT t_fk FOREIGN KEY (id) REFERENCES lone (id);\n", T),
-    ("ALTER TABLE t\n  ADD CONSTRAINT t_fk\n  FOREIGN KEY (id)\n  REFERENCES legacy.lone ON DELETE CASCADE;\n", T),
-    ('ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES"LONE"ON DELETE SET NULL;\n', T),
+    ("ALTER TABLE prod.t\n  ADD CONSTRAINT t_fk\n  FOREIGN KEY (id)\n  REFERENCES legacy.lone ON DELETE CASCADE;\n", T),
+    ('ALTER TABLE prod.t ADD FOREIGN KEY (id) REFERENCES legacy."LONE"ON DELETE SET NULL;\n', T),
     ("ALTER TABLE prod.t ADD FOREIGN KEY (id) REFERENCES prod.lone;\n", T),
     ("ALTER TABLE elsewhere ADD FOREIGN KEY (id) REFERENCES lone;\n", "table:legacy.elsewhere"),
 ])
@@ -206,28 +223,28 @@ def test_code_that_deletes_from_the_referenced_table_needs_a_sign_off(statement,
 def test_updating_the_key_of_the_referenced_table_needs_a_sign_off_too():
     table = TABLES.replace("PRIMARY KEY)", "PRIMARY KEY, note VARCHAR2(9))")
     code = "".join(f"CREATE PROCEDURE {n} AS BEGIN\n  UPDATE lone SET {c} = NULL;\nEND;\n/\n" for n, c in (("a", "id"), ("b", "note")))
-    found = statuses(result_of(table + "ALTER TABLE t ADD FOREIGN KEY (id) REFERENCES lone;\n", CODE + code))
+    found = statuses(result_of(table + "ALTER TABLE away ADD FOREIGN KEY (id) REFERENCES lone;\n", CODE + code))
     assert found["procedure:legacy.a"] == REVIEW and found["procedure:legacy.b"] == PASSED
 
 
 # ================================================================== a known problem stays a problem
 
 def test_a_known_mismatch_still_needs_a_person():
-    ddl = "CREATE TABLE t (id NUMBER(4), body XMLTYPE);\nCREATE TABLE lone (id NUMBER(4) PRIMARY KEY);\n" + ADD_KEY
+    ddl = "CREATE TABLE t (id NUMBER(4), body XMLTYPE);\nCREATE TABLE lone (id NUMBER(4) PRIMARY KEY);\n" + ADD_COLUMN
     result = result_of(ddl)
     assert statuses(result)[T] == HUMAN and statuses(result)[CNT] != PASSED
     assert statuses(result)[OTHER] == PASSED
 
 
 def test_a_failing_routine_on_such_a_table_still_needs_a_person():
-    result = result_of(TABLES + ADD_KEY, fail={CNT})
+    result = result_of(TABLES + ADD_COLUMN, fail={CNT})
     assert statuses(result) == {T: REVIEW, CNT: HUMAN, LONE: PASSED, OTHER: PASSED}
 
 
 # ================================================================== what depends on it
 
 def test_everything_that_depends_on_the_table_needs_the_sign_off_and_names_it():
-    ddl = (TABLES + "CREATE TABLE kid (id NUMBER(4) PRIMARY KEY, t_id NUMBER(4) REFERENCES t (id));\n" + ADD_KEY)
+    ddl = (TABLES + "CREATE TABLE kid (id NUMBER(4) PRIMARY KEY, t_id NUMBER(4) REFERENCES t (id));\n" + ADD_COLUMN)
     code = (CODE + "CREATE VIEW v_t AS SELECT id FROM t;\n/\n" + count("cnt_view", "v_t")
             + "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN :NEW.code := 'a'; END;\n/\n")
     result = result_of(ddl, code)
@@ -297,7 +314,7 @@ def migrate_script():
 
 
 def test_the_counts_the_json_and_the_exit_code_keep_the_sign_off_apart():
-    result = result_of(TABLES + ADD_KEY)
+    result = result_of(TABLES + ADD_COLUMN)
     counts = result.metrics.objects
     assert (counts.total, counts.passed, counts.passed_needs_review) == (4, 2, 2)
     assert result.contract_version == CONTRACT_VERSION == "0.9"
@@ -310,7 +327,7 @@ def test_the_counts_the_json_and_the_exit_code_keep_the_sign_off_apart():
 
 
 def test_the_html_report_never_says_that_nothing_is_left():
-    page = render_run_report(result_of(TABLES + ADD_KEY))
+    page = render_run_report(result_of(TABLES + ADD_COLUMN))
     assert "ALTER TABLE (1.sql line 3)" in page and "passed, needs sign-off" in page
     assert "2 of 4 objects passed what could be checked but still need a person&#x27;s sign-off" in page \
         or "2 of 4 objects passed what could be checked but still need a person's sign-off" in page
@@ -320,7 +337,7 @@ def test_the_html_report_never_says_that_nothing_is_left():
 
 
 def test_an_object_without_a_test_still_says_what_was_not_read():
-    result = run({"1.sql": TABLES + ADD_KEY, "2.sql": CODE}, stages=FakeStages(), tests_for=lambda *a: [])
+    result = run({"1.sql": TABLES + ADD_COLUMN, "2.sql": CODE}, stages=FakeStages(), tests_for=lambda *a: [])
     assert "it depends on what PixelVyne did not read completely" in reason(result, CNT)
     assert render_run_report(result).count("changed by ALTER TABLE (1.sql line 3)") >= 2      # evidence and overview
 
@@ -389,7 +406,7 @@ def test_status_values_are_the_contracts():
 # ================================================================== on PostgreSQL, with the real check of the target
 
 EMPLOYEES, TRIGGER = "table:legacy.employees", human_fix.TRIGGER
-UNREAD = {"99_keys.sql": "ALTER TABLE employees ADD CONSTRAINT emp_ck CHECK (base_salary > 0);\n"}
+UNREAD = {"99_keys.sql": "ALTER TABLE employees ADD note VARCHAR2(9);\n"}
 
 
 def on_postgres(env, stages):
@@ -421,4 +438,4 @@ def test_a_fix_verified_against_such_a_table_is_not_plainly_verified(target):
     result = verify_fix(broken, ticket.ticket_id, human_fix.GOOD, sources=files, env=target, engine=human_fix._engine())
     assert result.status is TicketStatus.VERIFIED_IMPACT_INCOMPLETE
     assert f"{EMPLOYEES}, changed by ALTER TABLE (99_keys.sql line 1)" in result.reason
-    assert result.retested and PASSED not in {r.after for r in result.retested if r.how == "converted and tested"}
+    assert result.retested and PASSED not in {r.after for r in result.retested}
