@@ -760,22 +760,37 @@ def extract_dependencies(
     known_objects: set[str],
     current_object: str,
 ) -> list[str]:
-    """Find references to other discovered database objects."""
+    """Find references to other discovered database objects.
+
+    A name of word characters only (every canonical name) occurs, standing alone, exactly when it is
+    one of the source's maximal runs of ``[\\w$#]``, so those runs are collected once. Any other name
+    keeps its own search. Searching once per (object, name) pair compiled one pattern per name, and
+    past the ``re`` cache (512 patterns) every search recompiled: about 1,500 objects took over a
+    minute (bench_parser.py).
+    """
 
     source_normalized = source.lower()
+    words = set(_WORD_RUN.findall(source_normalized))
     dependencies = []
 
     for name in known_objects:
         if name == current_object:
             continue
 
-        if re.search(
+        if _WORD_RUN.fullmatch(name):
+            if name in words:
+                dependencies.append(name)
+        elif re.search(
             rf"(?<![\w$#]){re.escape(name)}(?![\w$#])",
             source_normalized,
         ):
             dependencies.append(name)
 
     return sorted(dependencies)
+
+
+#: A maximal run of the characters extract_dependencies' boundaries treat as part of a name.
+_WORD_RUN = re.compile(r"[\w$#]+")
 
 
 _TRIGGER_ID = r'(?:"[^"]+"|[\w$#]+)'
