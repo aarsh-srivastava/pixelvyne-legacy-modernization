@@ -3,6 +3,10 @@
 A package body compiles only when what it uses exists as it was read. So this module refuses a table or sequence that
 Oracle would not create, and follows the statements that change one after its CREATE: DROP, RENAME and ALTER TABLE.
 What is not known is refused, never guessed. Not read: statements that a script runs as text (EXECUTE IMMEDIATE).
+
+Refused although some Oracle database takes them: columns of type JSON, BOOLEAN, LONG and LONG RAW, text longer than
+4000, external and clustered tables. Not looked at: what each partition says of itself, and whether two tables have a
+constraint of the same name.
 """
 
 from __future__ import annotations
