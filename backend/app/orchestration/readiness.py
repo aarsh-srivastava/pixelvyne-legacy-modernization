@@ -129,9 +129,10 @@ UNSUPPORTED_TABLE = "UNSUPPORTED_TABLE"
 
 
 def _stopped_with(graph: DependencyGraph, root: str, tables: frozenset[str]) -> list[str]:
-    """What ``root`` stops: everything that relies on it, except a table reached only because its trigger is
-    stopped. The trigger and the code that fires it are stopped; the table is created and checked without it
-    (review of PR 58, findings 1 and 5). Return ``sorted(graph.downstream(root))`` to stop the table too."""
+    """What ``root`` stops: everything that relies on it, except a table or view (``tables``) reached only
+    because its trigger is stopped. The trigger and the code that fires it are stopped; the table is created
+    and checked without it (review of PR 58, findings 1 and 5). Return ``sorted(graph.downstream(root))`` to
+    stop the table too."""
     reached = set(graph.downstream(root)) - {root}
     waiting, stopped = reached & tables, reached - tables
     uses: dict[str, set[str]] = {t: set() for t in waiting}
@@ -209,7 +210,7 @@ def build_readiness(
     unmapped_refs = {o.object_id: refs for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
     roots = {*stops, *unmapped_refs}
-    tables = frozenset(o.object_id for o in objects if o.type is ObjectType.TABLE)
+    tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
     reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
     downstream = {root: _stopped_with(reach, root, tables) for root in roots}
     stopped_by = _root_causes(stops, unmapped_refs, downstream)

@@ -64,11 +64,14 @@ class ParsedSources:
 
 @dataclass(frozen=True)
 class Detection:
-    """Step 2's result: what the source language's constructs mean for each object."""
+    """Step 2's result: what the source language's constructs mean for each object. ``reach``: the
+    dependency graph with the uses only the language's own rules show (Oracle: a delete that cascades
+    and fires a trigger). It decides what a failed object blocks; None: the graph shows them all."""
 
     routes: dict[str, Route]
     references: Mapping[str, Any]          # object_id -> parsers.references.ObjectReferences
     readiness: ReadinessReport
+    reach: Any = None                      # parsers.dependency_analyzer.DependencyGraph
 
 
 @runtime_checkable
