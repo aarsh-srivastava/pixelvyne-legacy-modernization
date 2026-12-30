@@ -150,7 +150,8 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
     whose meaning could differ (a function, arithmetic, `LIKE`, the order of texts, `''`, a date literal) has no rule.
   * A foreign key must also work as Oracle's does. `DEFERRABLE`, `INITIALLY DEFERRED` and `NOVALIDATE` (PostgreSQL's
     `NOT VALID`) are compared both ways. `ON UPDATE`, `MATCH FULL`, checks that are switched off, and a deferrable
-    primary or unique key are always differences, because Oracle has none.
+    primary or unique key are always differences, because Oracle has none. States that contradict each other, and a
+    `NOVALIDATE` key in a table whose `ALTER TABLE` says `ENABLE CONSTRAINT`, need a person.
   * A unique index and a `UNIQUE` key over the same columns are the same rule, in any order of the columns.
   * The **table** needs a person, and only what uses it waits, when a constraint has no rule: `DISABLE`,
     `NOVALIDATE` or `DEFERRABLE` on anything but a foreign key, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,

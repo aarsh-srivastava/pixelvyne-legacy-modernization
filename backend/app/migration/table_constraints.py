@@ -88,6 +88,7 @@ class Statement:
     index: str = ""                        # the name of the index created, dropped or renamed, as Oracle stores it
     new: str = ""                          # the name ALTER INDEX ... RENAME TO gives it
     dropped: bool = False                  # a DROP INDEX names it
+    enables: bool = False                  # an ALTER TABLE that says ENABLE CONSTRAINT k, which also validates k
     unread: list[str] = field(default_factory=list)      # the clauses of an ALTER TABLE that change no constraint
 
     @property
@@ -290,8 +291,15 @@ class _Reader:
         key there cannot be referenced or used by ON CONFLICT."""
         words = [t.word for t in tokens]
         problems, not_validated, deferrable, deferred = [], False, False, False
+        said: set[tuple[str, str]] = set()                    # (what a state is about, what it says)
         while at < len(tokens):
             word, following = words[at], words[at + 1] if at + 1 < len(words) else ""
+            if word in ("VALIDATE", "NOVALIDATE"):
+                said.add(("validate", word))
+            elif word == "DEFERRABLE" or (word, following) == ("NOT", "DEFERRABLE"):
+                said.add(("deferrable", word))
+            elif word == "INITIALLY":
+                said.add(("initially", following))
             if word in ("ENABLE", "VALIDATE", "RELY", "NORELY"):
                 at += 1
             elif word == "NOT" and following == "DEFERRABLE":
@@ -312,6 +320,8 @@ class _Reader:
                     at += 1
             else:
                 break
+        if len({about for about, _ in said}) < len(said):
+            problems.append("has states that contradict each other")
         if deferrable and kind != "foreign":
             problems.append("is DEFERRABLE, which has a rule for foreign keys only")
         elif deferred and not deferrable:
@@ -428,6 +438,7 @@ class _Reader:
                     break
                 at += 2
             elif (after := self._changes_nothing(tokens, at)) is not None:
+                made.enables |= tokens[after - 2].word == "CONSTRAINT"
                 at = after
             else:
                 self._unread(tokens[at:], made)
@@ -438,7 +449,8 @@ class _Reader:
 
     @staticmethod
     def _changes_nothing(tokens: list[Token], at: int) -> int | None:
-        """The index after ENABLE CONSTRAINT k (what is declared enforced stays so) or RENAME CONSTRAINT a TO b."""
+        """The index after ENABLE CONSTRAINT k (what is declared enforced stays so; for a NOVALIDATE key see
+        ``Statement.enables``) or RENAME CONSTRAINT a TO b."""
         words = [t.word for t in tokens]
         if words[at:at + 2] == ["RENAME", "CONSTRAINT"] and words[at + 3:at + 4] == ["TO"] and at + 5 <= len(words):
             return at + 5
@@ -522,15 +534,17 @@ def upload_statements(sources: Iterable[str]) -> list[list[Statement]]:
 
 def definitions(sources: Iterable[str]) -> list[list[tuple[Statement, str]]]:
     """For each source, (statement, its text without comments) for each ALTER TABLE and CREATE UNIQUE INDEX that says
-    something about its table's constraints. ``Statement.complete`` tells whether every clause of it was read."""
+    something about its table's constraints; ENABLE CONSTRAINT only where the upload has a NOVALIDATE one.
+    ``Statement.complete`` tells whether every clause of it was read."""
     sources = list(sources)
     if not any(re.search(r"\b(?:ALTER\s|UNIQUE\s)", without_comments(sql_text(s)), re.I) for s in sources):
         return [[] for _ in sources]
-    found = []
-    for source, made in zip(sources, upload_statements(sources), strict=True):
+    found, files = [], upload_statements(sources)
+    unvalidated = any(c.not_validated for made in files for s in made for c in s.constraints)
+    for source, made in zip(sources, files, strict=True):
         text = without_comments(sql_text(source))
         found.append([(s, text[s.start:s.end].strip().rstrip(";") + ";" + (f'\nDROP INDEX "{s.index}";' if s.dropped else ""))
-                      for s in made if s.kind in ("alter", "index") and (s.constraints or s.problems)])
+                      for s in made if s.kind in ("alter", "index") and (s.constraints or s.problems or s.enables and unvalidated)])
     return found
 
 

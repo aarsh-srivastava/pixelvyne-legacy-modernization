@@ -18,7 +18,6 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 
-from app.contracts import CONTRACT_VERSION
 from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report
 
 _SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
@@ -136,7 +135,8 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
     extra = outcomes_html(run) + readiness_html(run.readiness) + tickets_html(run.tickets)
     repairs = [o.repair for o in run.objects if o.repair]
     if repairs:
-        page = render_report(repairs, descriptions=descriptions, generated_at=generated_at)
+        page = render_report(repairs, descriptions=descriptions, generated_at=generated_at,
+                             contract_version=run.contract_version)
         return _insert_before_footer(_insert_after_header(page, coverage_html(run)), extra)
     when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
     problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
@@ -147,7 +147,7 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
         f'<header><span class="eyebrow">generated {escape(when)}</span><h1>PixelVyne migration report</h1>'
         f"<p class='muted'>No object was converted in this run.</p></header>"
         f"{'<div class=banner><b>The run did not start:</b><ul>' + problems + '</ul></div>' if problems else ''}"
-        f"{extra}<footer>Contract {escape(CONTRACT_VERSION)}.</footer></main></body></html>")
+        f"{extra}<footer>Contract {escape(run.contract_version)}.</footer></main></body></html>")
 
 
 def _insert_after_header(page: str, section: str) -> str:

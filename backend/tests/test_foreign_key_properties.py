@@ -13,6 +13,8 @@ from pydantic import ValidationError
 
 from app.contracts import CONTRACT_VERSION, ForeignKeyDef, MigrationRun, ObjectStatus, RunStatus
 from app.migration.prepared_target import oracle_tables_by_schema
+from app.parsers.oracle_parser import parse_sources
+from app.reporting.run_report import render_run_report
 from tests.test_contract_v07 import sample
 from tests.test_foreign_key_isolation import CNT_EMP, CNT_LONE, DEPT, EMP, LONE, blocked, offline, on_postgres, passed
 from tests.test_lost_constraints import PLAIN, target, with_item
@@ -81,6 +83,33 @@ def test_db_a_deferrable_primary_or_unique_key_of_the_target_is_a_difference(ite
     """Oracle's checks each statement, and ON CONFLICT and foreign keys cannot use a deferrable one."""
     result = on_postgres(DEPT + LONE + with_item(item), target(f"{item} DEFERRABLE"))
     assert result.status is RunStatus.NOT_RUN and f"{name} is DEFERRABLE" in result.outcome(EMP).reason
+
+
+@pytest.mark.parametrize("words", ["ENABLE CONSTRAINT k", "ENABLE VALIDATE CONSTRAINT k", "RENAME CONSTRAINT k TO j ENABLE CONSTRAINT j"])
+@pytest.mark.parametrize("state", ["", "NOT VALID"])
+def test_db_a_key_that_is_validated_later_needs_a_person_whatever_the_target_holds(words, state):
+    ddl = PLAIN + f"ALTER TABLE emp ADD CONSTRAINT k {KEY} NOVALIDATE;\nALTER TABLE emp {words};\n"
+    result = on_postgres(DEPT + LONE + ddl, target(after=alter(f"{FK} {state}")))
+    assert result.status is RunStatus.COMPLETED and result.outcome(EMP).status is ObjectStatus.NEEDS_HUMAN
+    assert "ENABLE CONSTRAINT" in result.outcome(EMP).reason
+    blocked(result, "cnt_emp")
+    passed(result, CNT_LONE)
+
+
+def test_a_key_validated_in_another_file_needs_a_person_and_a_key_beside_it_does_not():
+    enable = "ALTER TABLE emp ENABLE CONSTRAINT k;\n"
+    for key, needs in ((f"{KEY} NOVALIDATE", True), (KEY, False)):
+        files = {"1.sql": enable, "2.sql": DEPT + with_item(f"CONSTRAINT k {key}")}
+        for sources in (list(files.values()), [o.source_code for o in parse_sources(files) if o.object_id == EMP]):
+            problems = oracle_tables_by_schema(sources)["legacy", "emp"].problems()
+            assert any("ENABLE CONSTRAINT" in p for p in problems) is needs, (key, sources)
+
+
+@pytest.mark.parametrize("states", ["NOT DEFERRABLE DEFERRABLE", "VALIDATE NOVALIDATE", "NOVALIDATE ENABLE VALIDATE",
+                                    "DEFERRABLE INITIALLY DEFERRED INITIALLY IMMEDIATE", "DEFERRABLE NOT DEFERRABLE"])
+def test_states_that_contradict_each_other_need_a_person(states):
+    problems = oracle_tables_by_schema([with_item(f"{KEY} {states}")])["legacy", "emp"].problems()
+    assert any("contradict" in p for p in problems)
 
 
 @pytest.mark.parametrize("item, reason", [
@@ -154,3 +183,5 @@ def test_a_run_of_0_8_is_still_read_and_claims_nothing_about_what_it_did_not_rec
     keys = [k for o in run.schema_result.objects if hasattr(o.definition, "foreign_keys") for k in o.definition.foreign_keys]
     assert run.contract_version == "0.8" != CONTRACT_VERSION and keys
     assert {(k.on_update, k.deferrable, k.initially_deferred, k.validated) for k in keys} == {(None,) * 4}
+    page = render_run_report(run)
+    assert "Contract 0.8." in page and f"Contract {CONTRACT_VERSION}." not in page

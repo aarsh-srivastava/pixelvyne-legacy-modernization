@@ -392,7 +392,7 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
     tables: dict[tuple[str, str], OracleTable] = {}
     stored: dict[tuple[str, str], tuple[str, str]] = {}          # the name as Oracle stores it -> its key
     given: dict[tuple[str, str], list[Constraint]] = {}
-    changes = []
+    changes, enabled = [], set()
     for made in upload_statements(sources):
         for statement in made:
             if statement.kind != "table":
@@ -419,9 +419,13 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
                     f"a statement changes the constraints of {_plain(statement.table[0])} without naming its schema, and the "
                     f"upload schema has no such table, so {'.'.join(key)} may be meant")
             tables[key].without_rule += statement.problems
+            enabled |= {key} if statement.enables else set()
             given[key] += statement.constraints
     for key, constraints in given.items():
         _constrain(tables[key], constraints)
+        if key in enabled and any(not k.validated for k in tables[key].foreign_keys):
+            tables[key].without_rule.append("it has a NOVALIDATE foreign key and an ALTER TABLE ... ENABLE CONSTRAINT, which also "
+                                            "validates: PixelVyne cannot tell which state the key ends in")
     return tables
 
 
