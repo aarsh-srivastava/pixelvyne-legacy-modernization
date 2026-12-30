@@ -37,6 +37,10 @@ AS_SERVER = ["runuser", "-u", "postgres", "--"] if os.geteuid() == 0 else []    
 DOCKER = r"""#!/usr/bin/env bash
 # docker, as far as the scripts use it. Every call is written to $STATE/calls.
 echo "$*" | head -n 1 >> "$STATE/calls"
+if [ -e "$STATE/fail-call" ] && [[ $* == *"$(cat "$STATE/fail-what")"* ]]; then       # the nth call of a kind fails
+  n=$(cat "$STATE/fail-call"); echo $((n - 1)) > "$STATE/fail-call"
+  [ "$n" != 1 ] || { echo "the server does not answer" >&2; exit 1; }
+fi
 app() { cd "$BACKEND" && exec "$@"; }
 if [ "$1" != compose ]; then
   case "$1 ${2:-}" in
@@ -146,6 +150,9 @@ class Server:
 
     def projects(self, database="pixelvyne"):
         return self.sql("SELECT string_agg(name, ',' ORDER BY name) FROM projects", database)
+
+    def grant(self, statement, database="pixelvyne"):
+        self.sql(f"DO $$ BEGIN CREATE ROLE pv_reporting; EXCEPTION WHEN duplicate_object THEN END $$; {statement}", database)
 
     def run(self, script, *args, answer="", **env):
         done = subprocess.run(["bash", self.folder / "deploy" / script, *map(str, args)], input=answer, text=True,
@@ -291,6 +298,92 @@ def test_an_administrators_restrictions_survive_a_restore(stack):
     assert "TEMPORARY on the database" in out             # and the report says so, in case nobody meant it
 
 
+def test_rights_that_a_backup_brings_back_need_a_yes(stack):
+    """An administrator took a right away after the backup was made. Rights of tables come from the backup."""
+    stack.grant("GRANT SELECT ON users TO pv_reporting")
+    assert stack.run("backup.sh")[0] == 0
+    (backup,) = (stack.folder / "deploy" / "backups").iterdir()
+    stack.sql("REVOKE SELECT ON users FROM pv_reporting; REVOKE EXECUTE ON FUNCTION lo_create(oid) FROM PUBLIC", "pixelvyne")
+    allowed = "SELECT has_table_privilege('pv_reporting', 'users', 'SELECT')"
+    for answer in ("RESTORE\n", "RESTORE\nyes\n"):
+        code, out = stack.run("restore.sh", backup, answer=answer)
+        assert code == 1 and "the platform database was not changed" in out
+        listed = [line for line in out.splitlines() if " on " in line and " to " in line and line.split()[0].isupper()]
+        assert listed == ["EXECUTE on function lo_create(oid) to PUBLIC", "SELECT on users to pv_reporting"]
+        assert stack.sql(allowed, "pixelvyne") == "f" and stack.databases() == ["pixelvyne"]
+        assert " stop " not in stack.calls()
+    code, out = stack.run("restore.sh", backup, answer="RESTORE\nRIGHTS\n")
+    assert code == 0 and stack.sql(allowed, "pixelvyne") == "t", out
+
+    stack.sql("REVOKE SELECT ON users FROM pv_reporting", "pixelvyne")       # the same on the way back
+    stack.grant("GRANT SELECT ON projects TO pv_reporting", "pixelvyne")
+    code, out = stack.run("restore.sh", "--undo", answer="UNDO\n")
+    assert code == 0, out                                                     # fewer rights need no yes
+    assert stack.sql(allowed, "pixelvyne") == "f"
+
+
+def test_an_undo_that_gives_rights_back_needs_a_yes(stack):
+    stack.grant("GRANT SELECT ON users TO pv_reporting")
+    code, out = stack.restore()
+    assert code == 0, out
+    code, out = stack.run("restore.sh", "--undo", answer="UNDO\n")
+    assert code == 1 and "SELECT on users to pv_reporting" in out and "nothing was swapped" in out
+    assert stack.projects() == "from model_old" and stack.connect() == "accepted"
+    code, out = stack.run("restore.sh", "--undo", answer="UNDO\nRIGHTS\n")
+    assert code == 0 and stack.projects() == "from model_new", out
+
+
+def test_a_question_nobody_answers_does_not_hold_the_lock_for_ever(stack):
+    waiting = subprocess.Popen(["bash", stack.folder / "deploy" / "restore.sh", stack.backup], stdin=subprocess.PIPE,
+                               stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, env={**stack.env, "RESTORE_ANSWER_SECONDS": "1"})
+    assert waiting.wait(30) == 1
+    assert stack.databases() == ["pixelvyne"]
+
+
+# ------------------------------------------------------------------ an answer that fails is not a "no"
+
+READS = '-v block='                 # every reading of the records
+MARKED = 'pg_hba.conf.pv-exposed"; then'      # the look at the kept file
+
+
+@pytest.mark.parametrize("known", ["exposed", "accepted"])
+def test_no_failed_reading_sends_a_restored_database_back(stack, known):
+    """The checks fail, and one reading of the records does too, each in turn. Work may be in the restored database."""
+    turn, asked = 0, True
+    while asked:
+        turn += 1
+        stack.reset()
+        _interrupted(stack)
+        if known == "exposed":
+            (stack.data / "pg_hba.conf").write_text(stack.hba, encoding="utf-8")
+            stack.sql("SELECT pg_reload_conf()")
+        else:
+            stack.sql("UPDATE pv_restore SET record = record || ' accepted=yes'")
+        stack.sql("UPDATE projects SET name = 'new work'", "pixelvyne")
+        (stack.state / "unhealthy").touch()
+        (stack.state / "fail-what").write_text(READS, encoding="utf-8")
+        (stack.state / "fail-call").write_text(str(turn), encoding="utf-8")
+        code, out = stack.run("restore.sh", "--resume")
+        asked = int((stack.state / "fail-call").read_text(encoding="utf-8")) < 1
+        assert stack.projects() == "new work", f"reading {turn}: {out}"
+        assert "going back to" not in out and not [d for d in stack.databases() if "failed" in d], f"reading {turn}: {out}"
+        assert code != 0 or known == "accepted", f"reading {turn}: {out}"
+    assert turn > 4
+
+
+def test_a_failed_look_at_the_kept_file_is_not_a_no(stack):
+    """pg_hba.conf.pv-exposed says that the fence was damaged for a while, and that writes were possible."""
+    _interrupted(stack)
+    (stack.data / "pg_hba.conf.pv-exposed").touch()
+    (stack.state / "unhealthy").touch()
+    (stack.state / "fail-what").write_text(MARKED, encoding="utf-8")
+    (stack.state / "fail-call").write_text("1", encoding="utf-8")
+    code, out = stack.run("restore.sh", "--resume")
+    assert code == 1 and "does not answer" in out and stack.projects() == "from model_old"
+    code, out = stack.run("restore.sh", "--resume")
+    assert code == 1 and "Nothing is undone automatically" in out and stack.projects() == "from model_old"
+
+
 # ------------------------------------------------------------------ one at a time, and backups
 
 @pytest.mark.parametrize("script", ["backup.sh", "restore.sh", "upgrade.sh"])
@@ -414,7 +507,7 @@ def test_only_the_platforms_own_jobs_are_discarded(stack):
               "other case": [message, "", "Celery"], "shorter name": [message, "", "celer"], "no name": [message, "", None],
               "same key, other exchange": [message, "other", "celery"], "same key, topic exchange": [message, "events", "celery"],
               "same key, exchange without queues": [message, "gone", "celery"], "unreadable task elsewhere": ["garbage", "", "other"]}
-    broken = {"not JSON": b"celery", "not text": b"\xff\xfe", "empty": b"", "null": b"null", "number": b"1",
+    broken = {"nested": b"[" * 100_000, "not JSON": b"celery", "not text": b"\xff\xfe", "empty": b"", "null": b"null", "number": b"1",
               "too short": b'["", "celery"]', "too long": b'[{}, "", "celery", ""]', "a list as key": b'[{}, "", ["celery"]]',
               "broken binding": b'[{}, "damaged", "celery"]'}
     entries = {k.encode(): json.dumps(v).encode() for k, v in {**ours, **others}.items()} | {k.encode(): v for k, v in broken.items()}
@@ -427,7 +520,19 @@ def test_only_the_platforms_own_jobs_are_discarded(stack):
     with Redis(data) as redis:
         threading.Thread(target=redis.serve_forever, daemon=True).start()
         (stack.state / "redis").write_text(f"redis://127.0.0.1:{redis.server_address[1]}/0", encoding="utf-8")
+        # an unreadable entry stops the worker once it is due again, so the restore does not begin with one there
         code, out = stack.restore()
+        assert code == 1 and "that no worker can read" in out and "Unreadable job entries" in out
+        assert " stop " not in stack.calls() and stack.databases() == ["pixelvyne"]
+        assert set(data[b"unacked"]) == set(entries) and data[b"celery"] == [b"1", b"2"]
+        # one that turns up later is left alone, like the jobs of others
+        for name in broken:
+            del entries[name.encode()]
+        (stack.state / "crash").touch()
+        assert stack.restore()[0] == -signal.SIGKILL
+        entries |= {k.encode(): v for k, v in broken.items()}
+        data[b"unacked"] = entries
+        code, out = stack.run("restore.sh", "--resume")
         redis.shutdown()
     assert code == 0, out
     kept = {k.encode() for k in {**others, **broken}}

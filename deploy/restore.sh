@@ -31,6 +31,11 @@ role=pv_restore_check
 SESSION_END="UPDATE user_sessions SET revoked = true WHERE NOT revoked"
 
 say() { echo "== $*"; }
+ask() {     # $1: what is about to happen, $2: the word that agrees. No answer within ten minutes is a no: the lock is held meanwhile.
+  local answer=""
+  read -r -t "${RESTORE_ANSWER_SECONDS:-600}" -p "$1 Type $2: " answer || echo >&2
+  [ "$answer" = "$2" ]
+}
 die() { echo "RESTORE FAILED: $*" >&2; exit 1; }
 sql() { $compose exec -T app-db psql -U pixelvyne -d "$1" -XAtq -v ON_ERROR_STOP=1 -c "$2" < /dev/null; }
 oid() { sql postgres "SELECT oid FROM pg_database WHERE datname = '$1'"; }
@@ -44,7 +49,13 @@ state_is() {     # is the fence in one of these states? "none" for no fence
   for want in "$@"; do [ "${state:-none}" = "$want" ] && return 0; done
   return 1
 }
-recorded() { fence_state | sed -n "s/.* $1=\([a-z0-9_]*\).*/\1/p"; }
+# Every decision about an unfinished restore is made on one answer of the server, read here. No answer, or one without
+# the names of the databases, stops the script: it must never pass for "not accepted" or "not exposed".
+read_record() {
+  seen=$(fence_state) && [[ $seen =~ $fence_names ]] \
+    || die "the record of the unfinished restore could not be read, so nothing was decided. The site is closed. Run: deploy/restore.sh --resume"
+}
+recorded() { sed -n "s/.* $1=\([a-z0-9_]*\).*/\1/p" <<< "$seen"; }      # from what read_record or its caller read last
 record_flag() {      # $1: exposed (the fence was not in place all the time) or accepted (no way back)
   sql postgres "UPDATE pv_restore SET record = record || ' $1=yes' WHERE record NOT LIKE '% $1=yes%'"
 }
@@ -77,6 +88,7 @@ SQL
 # In every other case the file is not touched. The new file replaces the old one in one step, so a crash leaves
 # either the one or the other. PostgreSQL ignores a file it cannot read, so the result is read back.
 write_fence() {
+  [ "$1" = lower ] || [ -n "$2" ] || { echo "The names for the fence are not known." >&2; return 1; }
   $compose exec -T -u postgres app-db bash -euc '
     mode=$1; own="# pv-fence begin $2"$'\''\n'\''$3$'\''\n# pv-fence end\n'\''; any="(^|"$'\''\n'\''")$4"
     f=$(psql -U pixelvyne -d postgres -XAtc "SHOW hba_file"); [ -s "$f" ]
@@ -98,9 +110,16 @@ write_fence() {
     printf "%s" "$rest" | put "$f"' fence "$1" "$2" "$fence_rules" "$fence_block" < /dev/null || return 1
   reload
 }
-names() { fence_state | grep -oE "$fence_names" || true; }
+names() {     # empty if there is no record; fails if the server does not answer
+  local state
+  state=$(fence_state) || return 1
+  grep -oE "$fence_names" <<< "$state" || true
+}
 # Whatever is left in the file becomes something lower_fence accepts. Only for --resume and --undo.
-one_fence() { state_is valid || write_fence lower "$(names)" 2> /dev/null || write_fence repair "$(names)"; }
+one_fence() {
+  local n
+  state_is valid || { n=$(names) && { write_fence lower "$n" 2> /dev/null || write_fence repair "$n"; }; }
+}
 reload() {
   [ "$(sql postgres "SELECT count(*) FROM pg_hba_file_rules WHERE error IS NOT NULL")" = 0 ] \
     || { echo "PostgreSQL cannot read pg_hba.conf, so it keeps the rules it has." >&2; return 1; }
@@ -174,11 +193,12 @@ DO \$\$ BEGIN
   END IF; END \$\$;
 DROP ROLE IF EXISTS $role"
 lower_fence() {      # the record goes last: until then a crash is seen as an unfinished restore
+  local names
   # an object it owns keeps the role from being dropped; that must not keep the site closed
   sql postgres "$drop_checker" \
     || { sql postgres "ALTER ROLE $role NOLOGIN PASSWORD NULL" \
          && echo "The temporary account $role is kept, unable to sign in, because it owns something (see above)." >&2; } || return 1
-  write_fence lower "$(names)" && state_is missing none || return 1
+  names=$(names) && write_fence lower "$names" && state_is missing none || return 1
   $compose exec -T -u postgres app-db bash -euc '
     f=$(psql -U pixelvyne -d postgres -XAtc "SHOW hba_file"); rm -f "$f.pv-fenced"
     [ ! -e "$f.pv-exposed" ] || mv --backup=numbered "$f.pv-exposed" "$f.pv-damaged"; sync "$(dirname "$f")"' < /dev/null || return 1
@@ -329,6 +349,34 @@ give_rights() {     # nothing to do if nothing is taken away
   sql pixelvyne "BEGIN; $give COMMIT" && [ "$(rights)" = "$before" ] && sql postgres "UPDATE pv_restore SET rights = NULL" \
     || { echo "The access rights could not be put back as they were. Before: $before" >&2; return 1; }
 }
+# Every right somebody besides the owner and the superusers has in database $1, one per line. The rights of tables,
+# functions and the rest come with a backup, so an older one can bring back what an administrator has taken away since.
+granted() {
+  sql "$1" "SELECT DISTINCT privilege_type || option || ' on ' || what || ' to ' || CASE grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(grantee) END
+    FROM (SELECT 'the database' AS what, datdba AS owner, (aclexplode(coalesce(datacl, acldefault('d', datdba)))).* FROM pg_database WHERE datname = current_database()
+      UNION ALL SELECT 'schema ' || nspname, nspowner, (aclexplode(nspacl)).* FROM pg_namespace
+      UNION ALL SELECT oid::regclass::text, relowner, (aclexplode(relacl)).* FROM pg_class
+      UNION ALL SELECT attrelid::regclass || '.' || attname, relowner, (aclexplode(attacl)).* FROM pg_attribute JOIN pg_class c ON c.oid = attrelid WHERE NOT attisdropped
+      UNION ALL SELECT 'function ' || oid::regprocedure, proowner, (aclexplode(coalesce(proacl, acldefault('f', proowner)))).* FROM pg_proc
+      UNION ALL SELECT 'type ' || oid::regtype, typowner, (aclexplode(coalesce(typacl, acldefault('T', typowner)))).* FROM pg_type
+      UNION ALL SELECT 'language ' || lanname, lanowner, (aclexplode(coalesce(lanacl, acldefault('l', lanowner)))).* FROM pg_language
+      UNION ALL SELECT 'large object ' || oid, lomowner, (aclexplode(lomacl)).* FROM pg_largeobject_metadata
+      UNION ALL SELECT 'future objects (' || defaclobjtype::text || ') of ' || pg_get_userbyid(defaclrole) || coalesce(' in ' || nullif(defaclnamespace, 0)::regnamespace, ''),
+        defaclrole, (aclexplode(defaclacl)).* FROM pg_default_acl) AS r,
+      unnest(CASE WHEN is_grantable THEN ARRAY['', ' WITH GRANT OPTION'] ELSE ARRAY[''] END) AS option
+    WHERE grantee <> owner AND grantee NOT IN (SELECT oid FROM pg_roles WHERE rolsuper)"
+}
+confirm_rights() {     # $1: the database about to go live. Fails unless it gives no more than the live one, or a person agrees.
+  local now then more
+  now=$(granted pixelvyne) && then=$(granted "$1") && [ -n "$now" ] && [ -n "$then" ] \
+    || { echo "The access rights could not be compared." >&2; return 1; }
+  more=$(LC_ALL=C comm -13 <(LC_ALL=C sort <<< "$now") <(LC_ALL=C sort <<< "$then"))
+  [ -n "$more" ] || return 0
+  say "this database gives rights that the live one does not give, because they were taken away or never given there:"
+  echo "$more"
+  ask "They would be in force again." RIGHTS || { echo "The additional rights were not accepted." >&2; return 1; }
+  say "the additional rights were accepted."
+}
 # If the record of an unfinished restore was lost, so were the rights noted in it, and PUBLIC may have fewer than before.
 # They are never given back on a guess; every restore says at its end what is missing.
 report_rights() {
@@ -402,10 +450,14 @@ for write in ("UPDATE alembic_version SET version_num = version_num", "CREATE TA
 # Celery itself, so the names are the ones the worker uses. Every Celery application on one Redis database keeps its
 # interrupted jobs under the same key, so only those that would come back to a queue of this platform are taken out,
 # each with its entry in the index. Where a job would come back to is Celery's answer, never a guess from its name.
-# An entry that Celery could not read either is left alone and counted. First those, then the queues: a job that is
-# delivered again meanwhile is moved in one step, so it is found in one place or the other. Nothing else in Redis is
-# touched: other queues, the lock "unacked_mutex" (it expires by itself), the Gemini answers and the job results.
-discard_jobs() {
+# First those, then the queues: a job that is delivered again meanwhile is moved in one step, so it is found in one
+# place or the other. Nothing else in Redis is touched: other queues, the lock "unacked_mutex" (it expires by itself),
+# the Gemini answers and the job results. An entry that Celery could not read either is left alone and counted.
+# Such an entry stops every worker that tries to deliver it again, 16 minutes after its job began, so check_jobs looks
+# for one before anything is closed.
+discard_jobs() { jobs_in_redis discard; }
+check_jobs() { jobs_in_redis check; }
+jobs_in_redis() {
   $compose run --rm -T --no-deps api python -c '
 import json, sys
 from app.worker import celery_app
@@ -413,29 +465,35 @@ with celery_app.connection_for_write() as connection:
     channel = connection.default_channel
     queues = set(celery_app.amqp.queues)
     def ours():
-        tags, unreadable = [], 0
+        tags, unreadable = [], []
         for tag, entry in channel.client.hgetall(channel.unacked_key).items():
             try:
                 message, exchange, routing_key = json.loads(entry)
                 if set(channel._lookup(exchange, routing_key)) & queues: tags.append(tag)
-            except (ValueError, TypeError): unreadable += 1
+            except (ValueError, TypeError, RecursionError): unreadable.append(tag)
         return tags, unreadable
     waiting = lambda: sum(channel._size(q) for q in queues)
     tags, unreadable = ours()
+    if sys.argv[1] == "check":
+        names = ", ".join(tag.decode("ascii", "backslashreplace") for tag in unreadable)
+        if names: sys.exit("Job entries in Redis (hash \"unacked\") that no worker can read: " + names)
+        sys.exit()
     for tag in tags:
         with channel.client.pipeline() as one: one.zrem(channel.unacked_index_key, tag).hdel(channel.unacked_key, tag).execute()
     count = waiting()
     for q in queues: channel._purge(q)
     if waiting() or ours()[0]: sys.exit("Old jobs are still in Redis.")
     print(f"== {count} waiting and {len(tags)} interrupted jobs of the replaced database were discarded.")
-    others = channel.client.hlen(channel.unacked_key) - unreadable
+    others = channel.client.hlen(channel.unacked_key) - len(unreadable)
     if others > 0: print(f"== {others} jobs in progress of other applications were left alone.")
-    if unreadable: print(f"== {unreadable} unreadable entries among the jobs in progress were left alone.")' < /dev/null
+    if unreadable: print(f"== {len(unreadable)} unreadable entries among the jobs in progress were left alone. They can stop the",
+                         "worker: see deploy/README.md, \"Unreadable job entries\".")' "$1" < /dev/null
 }
 
 # The point of no return, recorded before anything irreversible: from here on an interruption is always
 # finished forwards. The old jobs go before the fence, so that none can ever reach this database.
 accept_writes() {
+  read_record
   if [ "$(recorded accepted)" != yes ]; then
     state_is valid || { echo "The fence is not in place: $(fence_state)" >&2; return 1; }
     record_flag accepted || return 1
@@ -460,6 +518,7 @@ with engine.connect() as c:
 # From a fenced live database to an open site: forward if the checks pass, back if they do not.
 settle() {      # $1: the database to go back to, $2: the name the failed one gets
   local back live
+  read_record
   if [ "$(recorded accepted)" = yes ] || check_fenced; then
     accept_writes || die "the checks passed, but the database could not be opened. The site is closed. Run: deploy/restore.sh --resume"
     open_site || die "the checks passed and the database now accepts writes, so nothing is undone automatically. The site is
@@ -488,7 +547,7 @@ both databases are kept. See the logs, fix the cause, then run: deploy/restore.s
 # Puts database $1 in place of the live one, which gets the name $2. If its checks fail, $1 gets the name $3.
 promote() {
   local target result was=$phase
-  target=$(oid "$1")
+  target=$(oid "$1") && [ -n "$target" ] || die "$1 was not found. Nothing was swapped."
   trap '' HUP INT TERM         # a closed terminal or Ctrl-C no longer stops the script
   if ! close_site || ! raise_fence "$target" "$2" "$3" || ! no_sessions; then
     phase=swapping
@@ -529,9 +588,9 @@ if [ "${1:-}" = --resume ]; then
   state_is conflict && die "the records of the unfinished restore disagree, so it is not known what is safe. The site is closed;
 nothing was changed, and every database is kept. See deploy/README.md, \"Unclear restore state\". Found: $(fence_state)"
   reload || die "pg_hba.conf could not be loaded. The site is closed."   # the interruption may have come between file and reload
-  state=$(fence_state) && live=$(oid pixelvyne) || die "the database server does not answer. The site is closed."
+  seen=$(fence_state) && live=$(oid pixelvyne) || die "the database server does not answer. The site is closed."
   [ -n "$live" ] || die "there is no database named pixelvyne. Databases: $(leftovers)"
-  if [ -z "$state" ]; then
+  if [ -z "$seen" ]; then
     remove_checkers
     open_site || die "the stack does not work on the current database. The site is closed. See the logs."
   elif [ "$live" = "$(recorded source)" ]; then      # not swapped, or already swapped back
@@ -541,20 +600,23 @@ nothing was changed, and every database is kept. See deploy/README.md, \"Unclear
     open_site || die "the stack does not work on the current database. The site is closed. See the logs."
   elif [ "$live" != "$(recorded target)" ]; then
     die "the live database is neither the restored nor the previous one. The site is closed; nothing was changed. See deploy/README.md,
-\"Unclear restore state\". Found: $state"
+\"Unclear restore state\". Found: $seen"
   else
+    read_record
     say "a restore was interrupted before it was finished; continuing it."
     if [ "$(recorded accepted)" = yes ]; then
       one_fence || die "pg_hba.conf could not be repaired. The site is closed. See above."
     else
-      if state_is missing || $compose exec -T app-db sh -c 'test -e "$PGDATA/pg_hba.conf.pv-exposed"' < /dev/null; then
+      exposed=$($compose exec -T app-db sh -c 'if test -e "$PGDATA/pg_hba.conf.pv-exposed"; then echo yes; else echo no; fi' < /dev/null) \
+        && [ -n "$exposed" ] || die "the database server does not answer. The site is closed. Run: deploy/restore.sh --resume"
+      if [ "$exposed" = yes ] || state_is missing; then
         # Writes were possible, so it is never undone automatically. It still has to pass every check behind a new fence.
         record_flag exposed || die "the database server does not answer. The site is closed."
         say "the fence was not in place all the time, so this database may have been written to; not going back automatically."
-        { state_is valid || write_fence repair "$(names)"; } && close_site \
+        { state_is valid || write_fence repair "$(grep -oE "$fence_names" <<< "$seen")"; } && close_site \
           || die "the fence could not be raised again, or something is still connected. The site is closed. Run: deploy/restore.sh --resume"
       elif state_is duplicate; then
-        write_fence repair "$(names)" || die "pg_hba.conf could not be repaired. The site is closed."
+        write_fence repair "$(grep -oE "$fence_names" <<< "$seen")" || die "pg_hba.conf could not be repaired. The site is closed."
       fi
       fence_holds || die "the fence could not be verified. The site is closed. See above."
     fi
@@ -568,7 +630,8 @@ fi
 
 if [ "${1:-}" = --undo ]; then
   $compose up -d --wait app-db redis target-db
-  state_is none || { [ "$(recorded exposed)" = yes ] && [ "$(oid pixelvyne)" = "$(recorded target)" ] && ! state_is conflict; } \
+  seen=$(fence_state) && live=$(oid pixelvyne) && [ -n "$live" ] || die "the database server does not answer. Nothing was done."
+  [ -z "$seen" ] || { [ "$(recorded exposed)" = yes ] && [ "$live" = "$(recorded target)" ] && [ "${seen%% *}" != conflict ]; } \
     || die "a restore is not finished. Run: deploy/restore.sh --resume"
   if state_is none; then no_old_checker; else
     sql postgres "$drop_checker" || die "the temporary account $role cannot be removed (see above). The site is still closed."
@@ -581,12 +644,13 @@ if [ "${1:-}" = --undo ]; then
       || ', runs ' || (SELECT count(*) FROM migration_runs WHERE created_at > '${since:--infinity}')
       || ', fixes ' || (SELECT count(*) FROM fix_verifications WHERE created_at > '${since:--infinity}')
       || ', audit events ' || (SELECT count(*) FROM audit_events WHERE at > '${since:--infinity}')"
-  read -r -p "It stays in pixelvyne_undone_$stamp and is not merged. Everyone is signed out. Type UNDO: " ok
-  [ "$ok" = UNDO ] || { echo "Nothing was changed."; exit 1; }
+  ask "It stays in pixelvyne_undone_$stamp and is not merged. Everyone is signed out." UNDO || { echo "Nothing was changed."; exit 1; }
+  sql postgres "ALTER DATABASE $previous ALLOW_CONNECTIONS true"
+  check_jobs && confirm_rights "$previous" \
+    || { sql postgres "ALTER DATABASE $previous ALLOW_CONNECTIONS false"; die "nothing was swapped. For job entries see deploy/README.md, \"Unreadable job entries\"."; }
   if ! state_is none; then      # --resume could neither open this database nor go back; now a person has decided
     close_site && discard_jobs && { give_rights || true; } && one_fence && lower_fence || die "the unfinished restore could not be ended. The site is closed. Run --undo again."
   fi
-  sql postgres "ALTER DATABASE $previous ALLOW_CONNECTIONS true"
   prepare "$previous" "undone at=$(date -u +%FT%TZ) previous=pixelvyne_undone_$stamp" || die "$previous could not be prepared. The site was not touched."
   promote "$previous" "pixelvyne_undone_$stamp" "$previous" || die "the live database is in use; nothing was swapped."
   say "back on $previous. The database it replaces is kept as pixelvyne_undone_$stamp."
@@ -596,8 +660,7 @@ fi
 
 file=${1:?the .dump file to restore}
 [ -s "$file" ] || { echo "no such backup: $file"; exit 1; }
-read -r -p "This replaces every project, run, user and audit event with the backup's, and signs everyone out. Type RESTORE: " ok
-[ "$ok" = "RESTORE" ] || { echo "Nothing was changed."; exit 1; }
+ask "This replaces every project, run, user and audit event with the backup's, and signs everyone out." RESTORE || { echo "Nothing was changed."; exit 1; }
 
 enough_space() {     # $1: KB this step can take, besides the reserve for the write-ahead log and the live site
   local need=$(($1 + RESERVE_KB)) free
@@ -622,6 +685,7 @@ trap 'exit 130' HUP INT TERM
 $compose up -d --wait app-db redis target-db
 state_is none || die "an earlier restore is not finished. Run: deploy/restore.sh --resume"
 no_old_checker
+check_jobs || die "see deploy/README.md, \"Unreadable job entries\"."
 for service in api worker; do     # the code that migrates the copy must be the code that will serve it
   id=$($compose ps -aq "$service"); id=${id%%$'\n'*}
   [ -z "$id" ] || [ "$(docker inspect -f '{{.Image}}' "$id")" = "$(docker image inspect -f '{{.Id}}' "$(docker inspect -f '{{.Config.Image}}' "$id")")" ] \
@@ -648,6 +712,9 @@ to=$(sql "$new" "SELECT version_num FROM alembic_version")
 previous=pixelvyne_before_restore_$stamp
 same_access "$new"
 prepare "$new" "restored at=$(date -u +%FT%TZ) from=$from to=$to previous=$previous"
+
+check_jobs || die "see deploy/README.md, \"Unreadable job entries\"."      # once more: the copy can take long
+confirm_rights "$new" || die "nothing was swapped."
 
 # ---- 3. close the site, swap, check behind the fence, then open or go back
 promote "$new" "$previous" "pixelvyne_failed_$stamp"
