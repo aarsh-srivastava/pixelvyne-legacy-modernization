@@ -57,7 +57,7 @@ from app.migration.features import (
     semantic_risks,
 )
 from app.migration.table_reach import with_unseen_uses
-from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unresolved_reference_kinds
+from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unclear_keys, unresolved_reference_kinds
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
 from app.contracts.readiness import redact
@@ -225,6 +225,12 @@ def build_readiness(
     unmapped = outside_schema_map(by_id)
     unmapped_refs = {o.object_id: refs for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
+    # And a table with a foreign key that does not tell which table it means: every one it may be is named.
+    unclear = unclear_keys(o for o in objects if o.type is ObjectType.TABLE)
+    said = {table: {ref for refs in reasons.values() for ref in refs} for table, reasons in unclear.items()}
+    for table, refs in said.items():
+        if refs:
+            stops[table] = sorted({*stops.get(table, ()), *refs})
     roots = {*stops, *unmapped_refs}
     tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
     reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
@@ -239,6 +245,8 @@ def build_readiness(
         for ref in sorted(refs):
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
+            if ref in said.get(root, ()):
+                continue                     # which table the key means is the problem: said below, for every such key
             note = (reference_notes or {}).get(root, {}).get(ref)
             if note is not None:             # what the id cannot say: never "in no uploaded file" for these
                 findings.append(_finding(
@@ -258,6 +266,16 @@ def build_readiness(
                       "where it goes in PostgreSQL")
             findings.append(_finding(FindingCode.EXTERNAL_REFERENCE, by_id[table], locations.get(table),
                                      hit.line if hit else None, hit.text if hit else None, detail, blocks(table)))
+
+    for table, reasons in unclear.items():
+        for why, refs in reasons.items():
+            if not refs:
+                continue                     # no id can hold the name: the table's own finding below says it
+            named = {*refs, *(f"table:{ref.split(':', 1)[1]}" for ref in refs)}
+            hit = next((r for r in references[table].references if r.target in named), None) if table in references else None
+            findings.append(_finding(FindingCode.EXTERNAL_REFERENCE, by_id[table], locations.get(table),
+                                     hit.line if hit else None, hit.text if hit else None,
+                                     f"requires a decision: {why}", blocks(table)))
 
     # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3);
     # and those declared with a quoted, case-sensitive name, which nothing downstream can check safely.

@@ -1156,8 +1156,17 @@ _FK_REFERENCE = re.compile(r'\bREFERENCES\s+((?:"[^"]+"|[\w$#]+)(?:\s*\.\s*(?:"[
 
 
 def _foreign_key_references(source: str) -> list[str]:
-    """Tables a CREATE TABLE's foreign keys reference, as written."""
-    return [re.sub(r"\s+", "", m.group(1)) for m in _FK_REFERENCE.finditer(_blank_strings(source))]
+    """Tables a CREATE TABLE's foreign keys reference, as written. One that no object id can hold ("MY DEPT",
+    "MY-DEPT") is left out, never read as a similar name: table_support.unclear_keys reports it."""
+    found = []
+    for match in _FK_REFERENCE.finditer(_blank_strings(source)):
+        reference = ".".join(split_reference(match.group(1)))
+        try:
+            _normalized(split_reference(reference))
+        except ValueError:
+            continue
+        found.append(reference)
+    return found
 
 
 def _column_block(table_source: str) -> str:
