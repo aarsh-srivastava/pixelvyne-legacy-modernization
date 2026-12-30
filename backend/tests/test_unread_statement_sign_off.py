@@ -331,7 +331,7 @@ def test_the_html_report_never_says_that_nothing_is_left():
     assert "ALTER TABLE (1.sql line 3)" in page and "passed, needs sign-off" in page
     assert "2 of 4 objects passed what could be checked but still need a person&#x27;s sign-off" in page \
         or "2 of 4 objects passed what could be checked but still need a person's sign-off" in page
-    assert "nothing needs a person" not in page and "Contract 0.9." in page
+    assert "nothing needs a person" not in page and "Contract 0.10." in page
     clean = render_run_report(result_of(TABLES))
     assert "nothing needs a person" in clean and "what could be checked" not in clean
 
@@ -354,7 +354,7 @@ def test_a_run_of_0_8_loads_and_renders_unchanged():
     loaded = MigrationRun.model_validate(stored)
     assert json.dumps(loaded.model_dump(mode="json"), sort_keys=True) == before        # its version too
     page = migration_runs.report_html(stored)
-    assert "Contract 0.8." in page and "Contract 0.9." not in page
+    assert "Contract 0.8." in page and "Contract 0.10." not in page
     assert json.dumps(stored, sort_keys=True) == before
 
 
