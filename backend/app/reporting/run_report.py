@@ -117,7 +117,7 @@ def evidence_lines(run) -> list[tuple[str, str]]:
         kinds[o.object_id.split(":")[0]].append(o)
     ready = sum(o.ready for o in schema.objects)
     code = [o for o in run.objects if o.route.value != "schema" and o.type.value != "package"]
-    converted = sum(1 for o in code if o.repair and o.repair.final_conversion)
+    converted = sum(1 for o in code if o.repair and o.repair.final_conversion and o.repair.final_conversion.target_code.strip())
     if schema.mode == "prepared":
         lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} were in the target before the run, as the uploaded DDL "
                                           "defines them. They were not compared with Oracle itself."),

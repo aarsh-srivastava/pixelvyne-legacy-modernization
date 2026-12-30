@@ -235,6 +235,7 @@ def test_db_the_worker_path_migrates_tables_and_code_and_never_runs_code_as_the_
     lines = dict(evidence_lines(run))
     assert "15 copied into 4 table(s)" in lines["Rows"] and "same on both databases" in lines["Rows"]
     assert "3 have a known difference" in lines["Tables and sequences"] and "live answers" in lines["Tests"]
+    assert lines["Conversion"].startswith("8 of 9 ")            # org_chart has no code
     page = render_run_report(run)
     assert "What this run shows" in page and "copied rows do not show that the code works" in page
     # a second run finds the first one's tables and touches nothing
