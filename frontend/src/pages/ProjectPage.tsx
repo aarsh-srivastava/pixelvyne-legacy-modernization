@@ -5,6 +5,7 @@ import { useCanWrite } from '../session'
 import { bytes, when } from '../format'
 import { go, href } from '../router'
 import { summaryText } from '../status'
+import { SchemaMapPanel } from './SchemaMapPanel'
 import type { Project, RunSummary, SourceFileInfo } from '../types'
 
 export function ProjectPage({ projectId }: { projectId: string }) {
@@ -67,6 +68,7 @@ export function ProjectPage({ projectId }: { projectId: string }) {
   if (!project) return <section><ErrorBox message={error} />{error ? null : <p className="muted">Loading…</p>}</section>
 
   const active = runs.find((r) => r.status === 'queued' || r.status === 'running')
+  const blocked = project.schema_map_state !== 'established'     // the server refuses too
   return (
     <section>
       <p className="crumbs"><a href={href.projects()}>Projects</a> / {project.name}</p>
@@ -74,6 +76,8 @@ export function ProjectPage({ projectId }: { projectId: string }) {
       <ErrorBox message={error} />
       {notice ? <div className="notice" role="status">{notice}</div> : null}
       {canWrite ? null : <ReadOnly />}
+      {blocked ? <div className="notice warn" id="map-blocked">{project.schema_map_blocked_reason ??
+        'This project has no established schema map, so no run or fix check can start.'}</div> : null}
 
       <div className="grid-2">
         <div className="card">
@@ -107,13 +111,17 @@ export function ProjectPage({ projectId }: { projectId: string }) {
           {active ? (
             <p>A run is already {active.status}: <a href={href.run(active.id)}>follow it</a>.</p>
           ) : canWrite ? (
-            <button onClick={start} disabled={busy !== null || files.length === 0}>
+            <button onClick={start} disabled={busy !== null || files.length === 0 || blocked}
+                    aria-describedby={blocked ? 'map-blocked' : undefined}
+                    title={blocked ? project.schema_map_blocked_reason ?? undefined : undefined}>
               {busy === 'start' ? 'Starting…' : 'Start migration'}
             </button>
           ) : null}
           {files.length === 0 && canWrite ? <p className="muted small">Upload the files first.</p> : null}
         </div>
       </div>
+
+      {canWrite ? <SchemaMapPanel projectId={projectId} onChanged={load} /> : null}
 
       <div className="card">
         <h2>Run history</h2>
