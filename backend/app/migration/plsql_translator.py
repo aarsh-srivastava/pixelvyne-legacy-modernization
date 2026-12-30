@@ -40,7 +40,6 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-import sqlglot
 from sqlglot import exp
 
 from app.migration.postgres_deployer import DeployTarget
@@ -202,28 +201,18 @@ def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
     hr.employees and finance.employees never overwrite each other (multi-schema uploads, 16 Dec),
     and an unqualified name, which code of the upload schema means, finds only its own schema's table.
     """
+    from app.migration.prepared_target import oracle_tables_by_schema      # which reads this module's type rule
     from app.schema.schema_map import upload_schema
 
     upload = upload_schema()
     columns: dict[str, str] = {}
     for source in sources:
-        try:
-            statements = sqlglot.parse(source, read="oracle")
-        except sqlglot.errors.ParseError:
-            continue
-        text = text_for_types(source)
-        for stmt in statements:
-            if isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE":
-                schema = stmt.this
-                table = schema.this.name.lower() if isinstance(schema, exp.Schema) else None
-                owner = (schema.this.args.get("db") if isinstance(schema, exp.Schema) else None)
-                owner = owner.name.lower() if owner is not None else upload
-                for col in getattr(schema, "expressions", []):
-                    if table and isinstance(col, exp.ColumnDef) and col.args.get("kind") is not None:
-                        kind = column_type_as_written(col, text)
-                        columns[f"{owner}.{table}.{col.name.lower()}"] = kind
-                        if owner == upload:
-                            columns[f"{table}.{col.name.lower()}"] = kind
+        for (owner, name), table in oracle_tables_by_schema([source]).items():
+            for column in table.columns.values():
+                if column.oracle_type:
+                    columns[f"{owner}.{name}.{column.name}"] = column.oracle_type
+                    if owner == upload:
+                        columns[f"{name}.{column.name}"] = column.oracle_type
     return columns
 
 

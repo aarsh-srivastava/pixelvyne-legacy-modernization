@@ -198,8 +198,23 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   are checked and converted like any other. Routines or triggers that need each other cannot all come after what
   they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence. Once that
   member is fixed, the fix check tests it again and counts the result.
-* These rules read the keys the parser finds inside `CREATE TABLE`. A key added by `ALTER TABLE` is not read
-  yet, so it is neither checked nor reported. A run checks foreign keys in a prepared target; it creates none.
+* **Constraints** are read wherever the upload declares them: in `CREATE TABLE`, on a column or on their own, named
+  or not; in `ALTER TABLE ... ADD` and `MODIFY (c NOT NULL)`; and as `CREATE UNIQUE INDEX`; also in another file,
+  before the table, or beside PL/SQL. A run compares each with the prepared target and creates none. One missing
+  there, and one Oracle does not have, is a difference that stops the run.
+  * A `CHECK` is compared by what it allows, however it is written: numbers and texts with a column of that kind, two
+    columns of one kind (numbers, texts, `DATE`s), `IN`, `BETWEEN`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`. Anything
+    whose meaning could differ (a function, arithmetic, `LIKE`, the order of texts, `''`, a date literal) has no rule.
+  * A unique index and a `UNIQUE` key over the same columns are the same rule, in any order of the columns.
+  * The **table** needs a person, and only what uses it waits, when a constraint has no rule: `DISABLE`,
+    `NOVALIDATE`, `DEFERRABLE`, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,
+    `DROP CONSTRAINT` and other changes that are not read, an `ALTER TABLE` that gives a constraint and also does
+    something that is not read, a partition clause or anything else but storage after the columns.
+  * SQL*Plus commands between the statements (`REM`, `PROMPT`, `SET`) are not read as SQL.
+  * An `ALTER TABLE` that names no schema means the upload schema's table. When there is none, a table of that name in
+    another schema needs a person.
+  * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. A
+    column added or changed by `ALTER TABLE` without a constraint is not read.
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a

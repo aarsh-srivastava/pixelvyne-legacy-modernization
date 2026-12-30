@@ -1152,27 +1152,29 @@ def _raw_table_references(source: str) -> list[str]:
     return [*reads, *writes]
 
 
-_FK_REFERENCE = re.compile(r'\bREFERENCES\s+((?:"[^"]+"|[\w$#]+)(?:\s*\.\s*(?:"[^"]+"|[\w$#]+))?)', re.IGNORECASE)
-
-
 def _foreign_key_references(source: str) -> list[str]:
     """Tables a CREATE TABLE's foreign keys reference, as written. One that no object id can hold ("MY DEPT",
     "MY-DEPT") is left out, never read as a similar name: table_support.unclear_keys reports it."""
-    found = []
-    for match in _FK_REFERENCE.finditer(_blank_strings(source)):
-        reference = ".".join(split_reference(match.group(1)))
-        try:
-            _normalized(split_reference(reference))
-        except ValueError:
-            continue
-        found.append(reference)
-    return found
+    from app.migration.table_reach import keys_of, nameable
+
+    return [key.target for key in keys_of(source) if all(map(nameable, split_reference(key.target)))]
+
+
+def _closing_bracket(source: str, start: int) -> int:
+    """Where the bracket opened at ``start`` closes; the last one of all when that cannot be told."""
+    masked = _blank_strings(source)
+    depth = 0
+    for match in re.compile(r"[()]").finditer(masked if len(masked) == len(source) else "", max(start, 0)):
+        depth += 1 if match.group(0) == "(" else -1
+        if depth == 0:
+            return match.start()
+    return source.rfind(")")
 
 
 def _column_block(table_source: str) -> str:
     """The text between a CREATE TABLE's outer brackets, one column or constraint per line."""
     start = table_source.find("(")
-    end = table_source.rfind(")")
+    end = _closing_bracket(table_source, start)
     if start < 0 or end <= start:
         return ""
     inner, depth, out = table_source[start + 1:end], 0, []
@@ -1764,6 +1766,8 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
             merged[key]["source_parts"].append(item["source"])
             merged[key]["part_places"].append((item["filename"], item["line"]))
 
+    _add_constraints(sources, merged)
+
     objects: list[IRObject] = []
     locations: dict[str, SourceLocation] = {}
     declared_names: dict[str, str] = {}
@@ -1885,6 +1889,24 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         reference_notes=reference_notes,
         joined_words=frozenset().union(*map(joined_words, sources.values())),
     )
+
+
+def _add_constraints(sources: dict[str, str], merged: dict[tuple[str, str, str], dict]) -> None:
+    """Adds each ALTER TABLE that gives an uploaded table a constraint, and each CREATE UNIQUE INDEX, to the table's
+    own source, wherever in the upload it stands: they define the table as much as its CREATE TABLE does."""
+    from app.migration.table_constraints import definitions, tables_meant
+
+    tables = {(item["schema"], item["declared"]): item for item in merged.values() if item["kind"] == "TABLE"}
+    if not tables:
+        return
+    for (filename, content), found in zip(sources.items(), definitions(sources.values()), strict=True):
+        for statement, text in found:
+            for place in tables_meant(statement, tables):
+                parts = tables[place]["source_parts"]
+                if not parts[0].endswith(";"):
+                    parts[0] += ";"
+                parts.append(text)
+                tables[place]["part_places"].append((filename, _line_at(content, statement.start, 1)))
 
 
 def _member_location(item: dict, start: int) -> SourceLocation:
