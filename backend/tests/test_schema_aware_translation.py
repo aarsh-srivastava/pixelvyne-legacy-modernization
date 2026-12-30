@@ -16,7 +16,7 @@ import pytest
 from app.migration.features import OUTSIDE_SCHEMA_MAP, Handling, detect_features, schema_map_findings
 from app.migration.plsql_translator import translate_plsql, translate_type
 from app.migration.sql_translator import translate_expression, translate_sql
-from app.schema.active import active_schema_map, schema_map_in_use
+from app.schema.active import NoSchemaMapInUse, active_schema_map, schema_map_in_use
 from app.schema.schema_map import SchemaMapError
 
 MAP = {"legacy": "public", "hr": "hr_target"}          # finance is deliberately left out
@@ -230,7 +230,10 @@ def test_each_thread_sees_only_its_own_map_and_nothing_survives_an_exception():
                 if name == "b":
                     raise RuntimeError("the run crashed")
         except RuntimeError:
-            seen[name + "_after"] = active_schema_map()
+            try:                                            # a fresh thread has no map once its block ends
+                seen[name + "_after"] = active_schema_map()
+            except NoSchemaMapInUse:
+                seen[name + "_after"] = "no map"
         except Exception as exc:  # noqa: BLE001
             errors.append(exc)
 
@@ -245,7 +248,7 @@ def test_each_thread_sees_only_its_own_map_and_nothing_survives_an_exception():
     assert seen["a"] == ({"hr": "hr_target", "legacy": "public"}, "SELECT NEXTVAL('hr_target.s')")
     assert seen["b"] == ({"hr": "hr_b", "legacy": "public"}, "SELECT NEXTVAL('hr_b.s')")
     assert seen["c"] == ({"legacy": "public"}, None)                       # hr is not in c's map
-    assert seen["b_after"] == {"legacy": "public"}
+    assert seen["b_after"] == "no map"                                     # never a default (0007)
     assert active_schema_map() == {"legacy": "public"}
 
 
@@ -343,7 +346,7 @@ def test_readiness_says_what_the_map_does_with_another_schema():
 
 psycopg = pytest.importorskip("psycopg")
 
-from app.database.models import MigrationRunRecord  # noqa: E402
+from app.database.models import MigrationRunRecord, Project  # noqa: E402
 from app.orchestration import migration_runs  # noqa: E402
 from tests.test_fix_api import fix_queue  # noqa: E402,F401 - fixture
 from tests.test_migration_runs import api, app_db, fake_engine, new_project, run_queued  # noqa: E402,F401
@@ -353,12 +356,13 @@ def test_a_run_is_translated_with_its_own_snapshot(api, app_db):
     project = new_project(api, {"a.sql": "CREATE TABLE t (x NUMBER);"})
     api.put(f"/api/v1/projects/{project}/schema-map", json={"schema_map": MAP, "version": 1})
     run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
-    api.put(f"/api/v1/projects/{project}/schema-map",                     # changed after the run was created
-            json={"schema_map": {"legacy": "public", "hr": "hr_other"}, "version": 2})
     seen = []
     engine = fake_engine()
 
     def recording(sources, **kw):
+        changed = api.put(f"/api/v1/projects/{project}/schema-map",       # changed while the run is running
+                          json={"schema_map": {"legacy": "public", "hr": "hr_other"}, "version": 2})
+        assert changed.status_code == 200
         seen.append((active_schema_map(), translate_sql("SELECT hr.s.NEXTVAL FROM dual").target_sql))
         return engine(sources, **kw)
 
@@ -400,26 +404,35 @@ def test_a_crashing_run_leaves_no_map_behind_and_the_next_run_uses_its_own(api, 
     assert seen == [{"legacy": "public"}]
 
 
-def test_runs_from_before_schema_maps_use_the_default(api, app_db):
+def test_a_queued_run_without_a_snapshot_is_refused_never_given_the_default(api, app_db):
+    """Migration 0007: it fails before the lease, instead of running with the upload schema -> public."""
+    from app.schema.map_state import RUN_WITHOUT_MAP
+
     project = new_project(api, {"a.sql": "CREATE TABLE t (x NUMBER);"})
     run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
     session, _ = app_db
     with session() as db:
-        db.get(MigrationRunRecord, uuid.UUID(run_id)).schema_map = None
+        run = db.get(MigrationRunRecord, uuid.UUID(run_id))
+        run.schema_map, run.schema_map_established = None, None
         db.commit()
-    seen, engine = [], fake_engine()
-    assert run_queued(api, run_id, lambda s, **kw: (seen.append(active_schema_map()), engine(s, **kw))[1]) == \
-        "completed"
-    assert seen == [{"legacy": "public"}]
+    called = []
+    assert run_queued(api, run_id, lambda *a, **k: called.append(1)) == "failed"
+    assert called == []
+    with session() as db:
+        run = db.get(MigrationRunRecord, uuid.UUID(run_id))
+        assert run.error == RUN_WITHOUT_MAP and run.lease is None and run.started_at is None
 
 
-def test_run_schema_map_refuses_with_a_message_safe_to_show():
-    class Run:
-        schema_map = {"legacy": "public", "hr": "hr; DROP TABLE x"}
-    got, refusal = migration_runs.run_schema_map(Run())
-    assert got == {} and refusal.startswith("The run's schema map cannot be used: ")
-    Run.schema_map = None
-    assert migration_runs.run_schema_map(Run()) == ({"legacy": "public"}, None)
+def test_run_schema_map_refuses_with_a_message_safe_to_show(api, app_db):
+    project = new_project(api, {"a.sql": "CREATE TABLE t (x NUMBER);"})
+    run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
+    session, _ = app_db
+    with session() as db:
+        run = db.get(MigrationRunRecord, uuid.UUID(run_id))
+        assert migration_runs.run_schema_map(db, run) == ({"legacy": "public"}, None)
+        run.schema_map = {"legacy": "public", "hr": "hr; DROP TABLE x"}
+        got, refusal = migration_runs.run_schema_map(db, run)
+        assert got == {} and refusal.startswith("The run's schema map cannot be used: ")
 
 
 # ------------------------------------------------------------------ a mapped name on real PostgreSQL
@@ -461,6 +474,7 @@ def test_a_fix_check_uses_its_runs_snapshot(api, app_db, fix_queue):
     with session() as db:
         run = db.get(MigrationRunRecord, db.get(FixVerificationRecord, uuid.UUID(fix_id)).run_id)
         run.schema_map = {"hr": "hr_target", "legacy": "public"}
+        db.get(Project, run.project_id).schema_map = {"legacy": "public", "hr": "hr_target"}
         db.commit()
     seen = []
 

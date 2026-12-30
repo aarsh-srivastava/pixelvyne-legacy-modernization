@@ -51,13 +51,17 @@ class ParsedSources:
     """Step 1's result. ``locations``: object_id -> where it starts, anything with ``file`` and
     ``line`` (1-based); every object needs one, because a ticket points at a file line.
     ``declared_names``: object_id -> the name as the source declared it. ``declared_schemas``: each
-    schema in the upload (as in object ids) -> as declared."""
+    schema in the upload (as in object ids) -> as declared. ``joined_words``: the words the parser made out
+    of two by removing the comment between them; None when it cannot say, and then any word may be one.
+    ``unread``: the statements of the upload that became no object (oracle_parser.UnreadStatement)."""
 
     objects: list[IRObject]
     locations: Mapping[str, Any] = field(default_factory=dict)
     declared_names: Mapping[str, str] = field(default_factory=dict)
     declared_schemas: Mapping[str, str] = field(default_factory=dict)
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] = field(default_factory=dict)
+    joined_words: frozenset[str] | None = None
+    unread: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -69,6 +73,10 @@ class Detection:
     routes: dict[str, Route]
     references: Mapping[str, Any]          # object_id -> parsers.references.ObjectReferences
     readiness: ReadinessReport
+    #: object_id -> the statements nobody read that can change it: neither it nor what uses it may end passed.
+    changed: Mapping[str, str] = field(default_factory=dict)
+    #: The foreign keys that such statements give a table: ((migration.table_reach.LaterKey, the statement), ...).
+    later_keys: tuple[tuple[Any, str], ...] = ()
     reach: Any = None                      # parsers.dependency_analyzer.DependencyGraph
 
 

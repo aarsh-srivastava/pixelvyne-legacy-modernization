@@ -12,15 +12,17 @@ whole table over a state such as NOT NULL ENABLE or USING INDEX, and because hal
 An ALTER TABLE that gives a constraint or a column and also does something that is not read is a problem too. SQL*Plus commands
 between the statements (REM, PROMPT, SET, ...) are no SQL (``sql_text``).
 
-What cannot be read, or has a state with no rule (DISABLE, NOVALIDATE, DEFERRABLE), is a ``problem``: the table
-needs a person (table_support). An ALTER TABLE that only does something else (DROP COLUMN, a partition) is not judged here.
+DEFERRABLE and NOVALIDATE on a foreign key are read, because PostgreSQL has the same (D3 PR E). What cannot be read, or
+has a state with no rule (DISABLE; DEFERRABLE on anything else), is a ``problem``: the table needs a
+person (table_support). An ALTER TABLE that only does something else (DROP COLUMN, a partition)
+is not judged here.
 """
 
 from __future__ import annotations
 
 import re
 from collections.abc import Iterable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 _ID = r'(?:"[^"]+"|[\w$#]+)'
 _NAME = rf"(?P<name>{_ID}(?:\s*\.\s*{_ID})?)"
@@ -64,6 +66,8 @@ class Constraint:
     on_delete: str = "no_action"
     text: str = ""                         # check: the expression
     not_validated: bool = False
+    deferrable: bool = False               # foreign only, as the next one
+    initially_deferred: bool = False
 
 
 @dataclass(slots=True)
@@ -100,6 +104,7 @@ class Statement:
     dropped: bool = False                  # a DROP INDEX names it
     changes: list[Change] = field(default_factory=list)  # ALTER TABLE: the columns it adds and changes
     gone: list[str] = field(default_factory=list)        # ALTER TABLE: the columns it drops or renames, as written
+    enables: bool = False                  # an ALTER TABLE that says ENABLE CONSTRAINT k, which also validates k
     unread: list[str] = field(default_factory=list)      # the other clauses of an ALTER TABLE that change no constraint
 
     @property
@@ -118,62 +123,13 @@ class Statement:
             self.problems.append(f"its unique index {self.index} is also dropped: PixelVyne cannot tell which of the two comes last")
 
 
-#: The SQL*Plus commands that can stand between two statements. SET ROLE, CONSTRAINTS and TRANSACTION are SQL.
-_COMMAND = re.compile(
-    r"(?:(?P<line>REM(?:ARK)?|PRO(?:MPT)?|PAU(?:SE)?|HO(?:ST)?|STA(?:RT)?)|SHO(?:W)?|SPO(?:OL)?|WHENEVER|EXIT|QUIT|COL(?:UMN)?"
-    r"|CL(?:EAR)?|TTI(?:TLE)?|BTI(?:TLE)?|BRE(?:AK)?|COMP(?:UTE)?|TIMI(?:NG)?|DESC(?:RIBE)?|DEF(?:INE)?|UNDEF(?:INE)?|ACC(?:EPT)?"
-    r"|EXEC(?:UTE)?|CONN(?:ECT)?|DISC(?:ONNECT)?|VAR(?:IABLE)?|PRINT|RUN|GET|COPY|SAVE|STORE|ED(?:IT)?|SET(?!\s+(?:ROLE|CONSTRAINTS?|TRANSACTION)\b))(?![\w$#])"
-    r"|(?P<sign>[@!])", re.I)
-_TO_SEMICOLON = re.compile(r"""(?:"[^"\n]*"|'[^'\n]*'|[^;\n])*""")
-_GAP = re.compile(r"(?:[\s\ufeff]+|--[^\n]*|/\*.*?\*/|;|/(?=[ \t]*(?:\n|\Z)))*", re.S)
-_UNIT = re.compile(r"(?:CREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?(?:PACKAGE|FUNCTION|PROCEDURE|TRIGGER|TYPE|LIBRARY|JAVA)"
-                   r"|DECLARE|BEGIN|<<)(?![\w$#])", re.I)
-_SPACE = re.compile(r"\s*")
-_SQL_STARTS = re.compile(r"\s*(?:CREATE|ALTER|DROP|COMMENT|GRANT|REVOKE|INSERT|UPDATE|DELETE|MERGE|SELECT|WITH|TRUNCATE|BEGIN|DECLARE"
-                         r"|COMMIT|ROLLBACK)(?![\w$#])", re.I)
-_LEXEME = re.compile(r"--[^\n]*|/\*.*?(?:\*/|\Z)|(?<![\w$#])[nN]?[qQ]'(?P<q>\S)|'[^']*(?:'|\Z)|\"[^\"]*(?:\"|\Z)"
-                     r"|(?P<slash>^[ \t]*/[ \t]*$)|(?P<end>;)", re.S | re.M)
-
-
-def _statement_end(source: str, at: int) -> int:
-    """Where the statement at ``at`` ends: at its semicolon, or at a line with only a slash; a PL/SQL unit only there."""
-    unit = _UNIT.match(source, at) is not None
-    while token := _LEXEME.search(source, at):
-        at = token.end()
-        if token.group("q"):
-            close = source.find({"[": "]", "{": "}", "(": ")", "<": ">"}.get(token.group("q"), token.group("q")) + "'", at)
-            at = len(source) if close < 0 else close + 2
-        elif token.group("slash") or token.group("end") and not unit:
-            return at
-    return len(source)
-
 
 def sql_text(source: str) -> str:
     """``source`` with every SQL*Plus command between its statements blanked in place: PROMPT don't opens no string, and
     REM ALTER TABLE ... changes nothing. Inside a statement such a word is a name (a column rem)."""
-    if "\n" not in source:                                  # a file with the line ends of old Macs
-        source = source.replace("\r", "\n")
-    source = source.replace("\r\n", " \n")
-    out, at = list(source), 0
-    while (at := _GAP.match(source, at).end()) < len(source):
-        command = _COMMAND.match(source, at)
-        if command is None:
-            at = _statement_end(source, at)
-            continue
-        whole_line = command.group("line") or command.group("sign")
-        while True:
-            end = source.find("\n", at)
-            end = len(source) if end < 0 else end
-            stop = end if whole_line else _TO_SEMICOLON.match(source, at, end).end()
-            out[at:stop] = " " * (stop - at)
-            goes_on = stop == end and source[at:end].rstrip().endswith("-")
-            at = stop
-            if not goes_on or _SQL_STARTS.match(source, end) or _COMMAND.match(source, _SPACE.match(source, end).end()):
-                break
-            at = min(end + 1, len(source))
-            if at == len(source):
-                break
-    return "".join(out)
+    from app.parsers.statements import scan
+
+    return scan(source.replace("\r\n", " \n"))[1]
 
 
 def without_comments(source: str) -> str:
@@ -295,31 +251,35 @@ class _Reader:
             made = Constraint("foreign", columns or (), tuple(target), ref_columns or (), on_delete)
         else:
             return None
-        at, problems, not_validated = self._state(tokens, at)
+        at, problems, state = self._state(tokens, at, made.kind)
         if columns is None:
             problems = ["names something other than columns", *problems]
-        if not_validated:
-            made = Constraint(made.kind, made.columns, made.target, made.ref_columns, made.on_delete, made.text, True)
         text = self.shown(tokens[first:at])
-        return made, at, [f"its constraint {text} {why}" for why in problems]
+        return replace(made, **state), at, [f"its constraint {text} {why}" for why in problems]
 
-    def _state(self, tokens: list[Token], at: int) -> tuple[int, list[str], bool]:
-        """Reads the states after a constraint: (the index after them, what has no rule, NOVALIDATE)."""
+    def _state(self, tokens: list[Token], at: int, kind: str) -> tuple[int, list[str], dict[str, bool]]:
+        """Reads the states after a constraint: (the index after them, what has no rule, Constraint's fields for them).
+        PostgreSQL has a DEFERRABLE key as Oracle does, but no such CHECK or NOT NULL, and a deferrable primary or unique
+        key there cannot be referenced or used by ON CONFLICT."""
         words = [t.word for t in tokens]
-        problems, not_validated = [], False
+        problems, not_validated, deferrable, deferred = [], False, False, False
+        said: set[tuple[str, str]] = set()                    # (what a state is about, what it says)
         while at < len(tokens):
             word, following = words[at], words[at + 1] if at + 1 < len(words) else ""
+            if word in ("VALIDATE", "NOVALIDATE"):
+                said.add(("validate", word))
+            elif word == "DEFERRABLE" or (word, following) == ("NOT", "DEFERRABLE"):
+                said.add(("deferrable", word))
+            elif word == "INITIALLY":
+                said.add(("initially", following))
             if word in ("ENABLE", "VALIDATE", "RELY", "NORELY"):
                 at += 1
             elif word == "NOT" and following == "DEFERRABLE":
                 at += 2
             elif word == "INITIALLY" and following in ("IMMEDIATE", "DEFERRED"):
-                if following == "DEFERRED":
-                    problems.append("is checked at the end of the transaction (INITIALLY DEFERRED), which has no rule yet")
-                at += 2
+                deferred, at = following == "DEFERRED", at + 2
             elif word == "DEFERRABLE":
-                problems.append("is DEFERRABLE, which has no rule yet")
-                at += 1
+                deferrable, at = True, at + 1
             elif word == "DISABLE":
                 problems.append("is DISABLE (not enforced at all), which has no rule yet, because PostgreSQL would enforce it")
                 at += 1
@@ -332,7 +292,13 @@ class _Reader:
                     at += 1
             else:
                 break
-        return at, problems, not_validated
+        if len({about for about, _ in said}) < len(said):
+            problems.append("has states that contradict each other")
+        if deferrable and kind != "foreign":
+            problems.append("is DEFERRABLE, which has a rule for foreign keys only")
+        elif deferred and not deferrable:
+            problems.append("is INITIALLY DEFERRED without DEFERRABLE, so PixelVyne cannot tell when Oracle checks it")
+        return at, problems, {"not_validated": not_validated, "deferrable": deferrable, "initially_deferred": deferred}
 
     # --- the statements -----------------------------------------------------------------
 
@@ -346,8 +312,7 @@ class _Reader:
                 at += 1
                 continue
             made, at, problems = found
-            statement.constraints.append(Constraint(made.kind, name, made.target, made.ref_columns, made.on_delete,
-                                                    made.text, made.not_validated))
+            statement.constraints.append(replace(made, columns=name))
             statement.problems += problems
         text, last = name[0], tokens[0].end
         for token in kept:
@@ -444,6 +409,7 @@ class _Reader:
                     break
                 at = end
             elif (after := self._changes_nothing(tokens, at)) is not None:
+                made.enables |= tokens[after - 2].word == "CONSTRAINT"
                 at = after
             else:
                 self._unread(tokens[at:], made)
@@ -454,7 +420,8 @@ class _Reader:
 
     @staticmethod
     def _changes_nothing(tokens: list[Token], at: int) -> int | None:
-        """The index after ENABLE CONSTRAINT k (what is declared enforced stays so) or RENAME CONSTRAINT a TO b."""
+        """The index after ENABLE CONSTRAINT k (what is declared enforced stays so; for a NOVALIDATE key see
+        ``Statement.enables``) or RENAME CONSTRAINT a TO b."""
         words = [t.word for t in tokens]
         if words[at:at + 2] == ["RENAME", "CONSTRAINT"] and words[at + 3:at + 4] == ["TO"] and at + 5 <= len(words):
             return at + 5
@@ -545,15 +512,17 @@ def upload_statements(sources: Iterable[str]) -> list[list[Statement]]:
 
 def definitions(sources: Iterable[str]) -> list[list[tuple[Statement, str]]]:
     """For each source, (statement, its text without comments) for each ALTER TABLE and CREATE UNIQUE INDEX that says
-    something about its table's columns or constraints. ``Statement.complete`` tells whether every clause of it was read."""
+    something about its table's columns or constraints; ENABLE CONSTRAINT only where the upload has a NOVALIDATE one.
+    ``Statement.complete`` tells whether every clause of it was read."""
     sources = list(sources)
     if not any(re.search(r"\b(?:ALTER\s|UNIQUE\s)", without_comments(sql_text(s)), re.I) for s in sources):
         return [[] for _ in sources]
-    found = []
-    for source, made in zip(sources, upload_statements(sources), strict=True):
+    found, files = [], upload_statements(sources)
+    unvalidated = any(c.not_validated for made in files for s in made for c in s.constraints)
+    for source, made in zip(sources, files, strict=True):
         text = without_comments(sql_text(source))
         found.append([(s, text[s.start:s.end].strip().rstrip(";") + ";" + (f'\nDROP INDEX "{s.index}";' if s.dropped else ""))
-                      for s in made if s.kind in ("alter", "index") and s.says_something])
+                      for s in made if s.kind in ("alter", "index") and (s.says_something or s.enables and unvalidated)])
     return found
 
 

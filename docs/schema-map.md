@@ -9,13 +9,66 @@ part of the schema-aware migration milestone; translation, routing and target pl
 {"legacy": "public", "hr": "hr_target"}
 ```
 
-* Kept with the project (`projects.schema_map`, with `projects.schema_map_version`). A new project
-  starts with the **upload schema to `public`**: `{"legacy": "public"}`, or the schema `ORACLE_USER`
-  names. The upload schema is the schema of every unqualified name in the uploaded files.
+* Kept with the project (`projects.schema_map`, with `projects.schema_map_version` and
+  `projects.schema_map_state`). A new project starts with the **upload schema to `public`**:
+  `{"legacy": "public"}`, or the schema `ORACLE_USER` names (`app/upload_schema.py`, the check the API and the
+  worker start with). If `ORACLE_USER` names no schema, the project has no map. The upload schema is the schema of every unqualified name in the uploaded files.
 * **Every run takes a snapshot** (`migration_runs.schema_map`) when it is created, and uses only that.
-  A map changed later never changes a run that is already queued, running or finished. Runs created
-  before schema maps existed have no snapshot (`null`) and used the upload schema to `public`.
+  Snapshots are never rewritten.
 * An Oracle schema that is **not in the map is never given a default**: its objects go to REVIEW.
+
+## The state: a run needs an established map
+
+| State | Meaning | Runs and fix checks |
+|---|---|---|
+| `established` | An engineer set or confirmed the map, or it came from a valid `ORACLE_USER` when the project was created. | allowed |
+| `unverified` | A map is stored, but nothing shows that it is right. | blocked |
+| `missing` | There is no map (`NULL`). | blocked |
+
+`app/schema/map_state.py` holds the rule. **A missing map is never read as a default**, and no map is worked
+out from a run's object ids.
+
+* Starting a run and submitting a fix answer 409 with the reason. The worker checks again before it takes the
+  lease, on every delivery and retry, and once more after it. What it refuses ends as `failed`, with the reason.
+* **Every queued run and every fix check needs a snapshot equal to the project's established map.** If the map
+  changed, start a new run. Maps are compared by their canonical contents: key order, spelling that normalises
+  to the same name, and the version number do not matter.
+* A run with no snapshot is never run or fix-checked: it may be one whose snapshot was lost.
+* `POST /projects/{id}/schema-map/confirm` with `{version, reason}` establishes the stored map as it is.
+  `PUT /projects/{id}/schema-map` establishes a new one. Both need the engineer role, and each stores its audit
+  event in the same transaction as the change. Reading a map never changes its state.
+
+### Migration 0007
+
+Revision 0006 gave every project a default map that nothing had shown to be right. Revision 0007 decides each
+project once, from the database alone, and records why (`audit_events`, action `schema_map_repair`):
+
+* A recorded change or confirmation is restored. If the current map is another one that no record explains, the
+  record of a change was lost: the current map is kept, unverified. A record counts only in the exact shape, and
+  with the exact actor, that the application or 0007 writes.
+* A project 0006 wrote gets `{schema: public}`, unverified, if its runs without a snapshot show exactly one
+  schema. Otherwise its map is missing, and the old map is kept in the audit entry.
+* Every other project keeps its map, unverified.
+
+After the upgrade, an engineer opens each blocked project and confirms or sets its map.
+
+These commands would lose data or let older code use an unconfirmed map, so they are refused. There is no override:
+
+| Command | Refused while |
+|---|---|
+| downgrade 0007 to 0006, or `alembic stamp 0006` | any project is missing or unverified (they are named) |
+| downgrade or stamp below 0006 | any run holds a snapshot, or the current map of any project has no trusted record (they are named; a default nobody changed may go) |
+| downgrade below 0004 | any map decision is recorded in `audit_events` |
+| `alembic stamp --purge` to anything but the newest revision | any of the above holds |
+| `--sql` scripts through 0007, or down through 0006 or 0004 | always: a script cannot check the data |
+
+`alembic stamp head` on a database at 0006 marks 0007 as applied without running it. This is not refused. A later
+downgrade then fails with an error and changes nothing. Use `alembic upgrade head`.
+
+A downgrade to 0006 does not bring back the column default that 0006 set, so older code that sends no map gets
+an error instead of an invented one. The check cannot stop a manual `DROP TABLE`, rows deleted by hand,
+or an older copy of the code. A revision that commits midway
+(`autocommit_block`) would break it.
 
 ## Rules (`app/schema/schema_map.py`)
 
@@ -32,7 +85,8 @@ Every problem is reported at once.
 ## Translation and routing (part B)
 
 A run, and every fix check of it, is analysed, translated and routed with the run's snapshot
-(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run the default map applies).
+(`app/schema/active.py`: `execute_run` and `execute_fix` set it; outside a run there is no map, and code that needs one raises
+`NoSchemaMapInUse`).
 A snapshot that no longer validates (for example, `ORACLE_USER` changed since the run was queued)
 fails the run before anything runs: "The run's schema map cannot be used: ...".
 
@@ -126,7 +180,8 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   or each table the key may mean as an unresolved reference.
   A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
   (`UNSUPPORTED_TABLE`). A table or view is not stopped only because its trigger is: the trigger and the code that
-  fires it are.
+  fires it are. That includes a compound trigger (always `COMPOUND_TRIGGER`, for review) and an `INSTEAD OF`
+  trigger on a nested table of a view.
 * **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
   routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
   changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
@@ -134,8 +189,10 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   brackets, with no space before a quoted name); and everything that uses those. An object that **fails in the
   run** blocks by the same rules, so a routine that can fire a failed trigger only through a cascade, a view, a
   package or another routine never passes. A `FROM` clause is not parsed form by form: a name in it that could
-  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. The
-  conversion order follows these links too, because a failure can stop only what comes after it; the impact
+  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. A
+  column, alias or longer name that only looks like the table (`status` in a select list, `ON` or `USING`; `dual`
+  beside a table `d`) does not count, except in code where removing a comment joined two words (`d/*c*/ual`), which
+  is read the wider way. The conversion order follows these links too, because a failure can stop only what comes after it; the impact
   analysis keeps the parser's.
 * **Cycles**: tables whose foreign keys reference each other (`dept` and `emp`) and everything that uses them
   are checked and converted like any other. Routines or triggers that need each other cannot all come after what
@@ -148,9 +205,13 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   * A `CHECK` is compared by what it allows, however it is written: numbers and texts with a column of that kind, two
     columns of one kind (numbers, texts, `DATE`s), `IN`, `BETWEEN`, `IS [NOT] NULL`, `AND`, `OR`, `NOT`. Anything
     whose meaning could differ (a function, arithmetic, `LIKE`, the order of texts, `''`, a date literal) has no rule.
+  * A foreign key must also work as Oracle's does. `DEFERRABLE`, `INITIALLY DEFERRED` and `NOVALIDATE` (PostgreSQL's
+    `NOT VALID`) are compared both ways. `ON UPDATE`, `MATCH FULL`, checks that are switched off, and a deferrable
+    primary or unique key are always differences, because Oracle has none. States that contradict each other, and a
+    `NOVALIDATE` key in a table whose `ALTER TABLE` says `ENABLE CONSTRAINT`, need a person.
   * A unique index and a `UNIQUE` key over the same columns are the same rule, in any order of the columns.
   * The **table** needs a person, and only what uses it waits, when a constraint has no rule: `DISABLE`,
-    `NOVALIDATE`, `DEFERRABLE`, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,
+    `NOVALIDATE` or `DEFERRABLE` on anything but a foreign key, a `CHECK` that is not read, a unique index on an expression or one that is also dropped,
     `DROP CONSTRAINT` and other changes that are not read, an `ALTER TABLE` that gives a constraint and also does
     something that is not read, a partition clause or anything else but storage after the columns.
   * SQL*Plus commands between the statements (`REM`, `PROMPT`, `SET`) are not read as SQL.
@@ -166,7 +227,7 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
     declared nowhere, given two types or defaults by several statements, or also dropped or renamed; and for
     everything that also needs one in a `CREATE TABLE` (identity, a type without a rule, a quoted mixed-case name).
   * An `ALTER TABLE` before its `CREATE TABLE` in the same file differs from the upload: an older table may be meant.
-  * An `ALTER TABLE` that only does something else (`DROP COLUMN`, a partition) is not read here.
+  * An `ALTER TABLE` that only does something else (`DROP COLUMN`, a partition) is not read here; the table then needs a sign-off (below).
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
@@ -200,7 +261,7 @@ are written by hand there (no live Oracle runs are authorised).
 * **D1** `--schema-map FILE` on `migrate.py` and `record_generic.py` (the scripts that take any folder): a
   JSON object validated as `PUT /schema-map` validates it, in force for the whole run. Without it, the
   default map (upload schema to `public`), as before. `run_repair.py`, `run_validation.py` and
-  `run_edge_cases.py` run the fixed single-schema sample, so they keep the default.
+  `run_edge_cases.py` run the fixed single-schema sample, so they use the sample's map.
 * **D2** An upload with no object in the upload schema (`ORACLE_USER`) is not reinterpreted: each schema
   keeps its name and needs its own map entry. Readiness adds one warning saying so.
 * **D3** A routine or package with `AUTHID CURRENT_USER` goes to review when several schemas are in play
@@ -208,6 +269,47 @@ are written by hand there (no live Oracle runs are authorised).
   schema, which is not known. Single-schema projects are unchanged.
 * **D4** `GET /schema-map` returns the upload schema to viewers: it is metadata, not a credential.
   Changing the map stays engineer-only.
+* **No statement is skipped silently** (`app/parsers/statements.py`). Each statement of the upload becomes an
+  object, or is a SQL*Plus command that only shows or formats, or the end of a transaction, or gives a warning
+  `STATEMENT_NOT_READ` with its file and line: `CREATE TYPE`, materialized views, temporary tables, indexes,
+  `ALTER TABLE ... ADD CONSTRAINT`, `GRANT`, seed rows, anonymous blocks, `@script`, and anything PixelVyne has
+  never heard of. Rows, grants and comments of one table share one warning. It stands on the object the statement
+  names, else on the first of the file. It stops nothing, so a person has to judge what the missing statement
+  means. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
+* **What an unread statement can have changed never ends plain `passed`** (`app/migration/unverified.py`, contract
+  0.9). It ends `passed_needs_review` at best, with a reason that names the statement, its file and line; a known
+  mismatch still ends `needs_human`. The rules, in this order:
+  * Statements that change no definition count for nothing: rows, grants, comments, transactions, `ANALYZE`, and
+    what only creates something new or something PixelVyne does not migrate (types, materialized views, temporary
+    tables, synonyms, `ALTER ... COMPILE`). Also a plain `CREATE INDEX` on columns, `RENAME CONSTRAINT`,
+    `ALTER TRIGGER ... ENABLE` of a trigger that is not created `DISABLE`d, `ALTER SESSION` with only settings that
+    change no definition (NLS formats, language, `EVENTS`, parallel DML; not `CURRENT_SCHEMA` or
+    `NLS_LENGTH_SEMANTICS`), and `@file` without parameters when that file is in the upload.
+  * `ALTER` or `DROP` of a table, view, sequence, trigger, routine or package, `RENAME`, and `CREATE [UNIQUE |
+    BITMAP | MULTIVALUE] INDEX` change the object they name. So does an object that was read only in part. What
+    changes a package changes its routines. `DROP` and `ALTER INDEX` change the table of a unique, bitmap or
+    expression index that the upload creates.
+  * A `DROP` that certainly runs before the `CREATE` is the usual clean-up and counts for nothing: earlier in the
+    same file, in a file that some script of the upload runs, if every script that runs it runs the `CREATE` after it;
+    or, when no script runs either file, in a file of the same folder with a lower leading number (`00_drop.sql`,
+    `01_tables.sql`), if sorting by name gives the same order (not `9_drop.sql`, `10_tables.sql`).
+  * A name that is not in the upload counts for nothing (unless the upload has synonyms: then any object). But when
+    the upload has nothing of the schema that the statement names, an object of that name is taken to be meant.
+  * A `REFERENCES` in such a statement also concerns the referenced table: that table keeps its result, and code
+    that deletes from it or updates its key needs the sign-off.
+  * Everything else can change anything: an anonymous block, `EXEC`, `CALL`, `@script`, `CONNECT`, `DEFINE`,
+    other `ALTER SESSION`, a statement PixelVyne does not know. Then every object of the upload needs the sign-off.
+  * When a statement of the second kind names no object that can be read, the upload is refused.
+  * What depends on such an object, in any way that would block it had the object failed, is still converted and
+    tested, and also ends `passed_needs_review` at best, naming the object. Everything else is untouched.
+* **An unclear end of a statement refuses the upload**, with the file and line: code after a PL/SQL unit without
+  a line with only `/` between them, another statement or a SQL*Plus command at the start of a line after SQL
+  without its `;`, a string or comment that is never closed, and a `CREATE` that would be lost for another
+  reason. Oracle's tools take such text as one statement. Two things may follow without a `/`: the other half of
+  the same package, and behind a package a `GRANT`, `REVOKE`, `COMMIT` or display command, which is only listed.
+  After SQL without its `;`, two things are not noticed: a statement on the same line, and a line that starts
+  with a word PixelVyne does not know, or with a rare SQL*Plus command (`GET`, `RUN`, `COPY`). Oracle rejects
+  both.
 * **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
   one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
 * **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is
@@ -251,11 +353,11 @@ detail:
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
-  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including one comment with
-  no space around it, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE` or `BEGIN/*c*/OPEN`; two comments inside
-  one word, such as `OPEN/*c*/rc/*c*/FOR/*c*/v_sql`, are not recognised. `FOR` is looked for up to about 600
-  characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor whose name
-  ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
+  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including comments with no
+  space around them, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE`, `BEGIN/*c*/OPEN` or
+  `OPEN/*c*/rc/*c*/FOR/*c*/v_sql` (the parser reads each comment as a separator). `FOR` is looked for up to
+  about 600 characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor
+  whose name ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
   qualified by another owner is **not** recognised (`XDB.DBMS_XMLSCHEMA`, `FLOWS_030000.WWV_FLOW_...`; an owner
@@ -270,8 +372,7 @@ detail:
   `SIMPLE_SQL_NAME`, `QUALIFIED_SQL_NAME`). Any other package or member, such as
   `DBMS_UTILITY.EXEC_DDL_STATEMENT` or `ANALYZE_SCHEMA`, counts until it is examined. A static
   `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks, also for a cursor named like
-  `rc_for`) does not count; only a comment glued between such a name and `SELECT` (`OPEN rc_for FOR/*c*/SELECT`)
-  makes it count, a cautious refusal.
+  `rc_for`, and also with a comment and no space around it: `OPEN rc_for FOR/*c*/SELECT`) does not count.
 * a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or
   bare (`'Emp'`) for human fixes, because code inside or outside the upload could run it
   (`util_pkg.exec_sql('DELETE FROM "Emp"')`). The one exception is a string passed straight to a message
