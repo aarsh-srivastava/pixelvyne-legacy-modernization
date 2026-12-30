@@ -433,4 +433,3 @@ def test_the_sample_names_a_column_for_every_use_of_its_sequences():
     oracle = Oracle()
     oracle.cursor().execute("SET TRANSACTION READ ONLY")
     assert [sequence_risks(oracle.cursor(), CATALOG, s, objects) for s in CATALOG.sequences.values()] == [([], []), ([], [])]
-
