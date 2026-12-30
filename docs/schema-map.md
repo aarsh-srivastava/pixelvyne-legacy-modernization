@@ -362,6 +362,8 @@ detail:
   `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks, also for a cursor named like
   `rc_for`) does not count; only a comment glued between such a name and `SELECT` (`OPEN rc_for FOR/*c*/SELECT`)
   makes it count, a cautious refusal.
+  In every upload, with or without a quoted name, such a routine also stops for a person, with everything that
+  uses it (`DYNAMIC_SQL`): nothing here can know what the text will do.
 * a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or
   bare (`'Emp'`) for human fixes, because code inside or outside the upload could run it
   (`util_pkg.exec_sql('DELETE FROM "Emp"')`). The one exception is a string passed straight to a message

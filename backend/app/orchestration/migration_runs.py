@@ -36,7 +36,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.contracts import MigrationInputError, MigrationRun, SourceFile, Stage
-from app.contracts.pipeline import READABLE_VERSIONS
+from app.contracts.pipeline import COMMIT_UNKNOWN, READABLE_VERSIONS
 from app.database.models import Job, MigrationRunRecord, SourceFile as SourceFileRow
 from app.database.session import SessionLocal
 from app.orchestration import leases
@@ -54,6 +54,11 @@ STALE_RUNNING_MESSAGE = ("The worker stopped before this run finished (no sign o
                          "{minutes} minutes). Start a new run.")
 REDELIVERED_MESSAGE = ("The worker stopped during this run and the task was delivered again; it was not "
                        "run twice. Start a new run.")
+#: Starts the error of a run that nobody saw the end of. The run page looks for these words.
+OUTCOME_UNKNOWN = "The outcome of this run is not known"
+OUTCOME_UNKNOWN_MESSAGE = (OUTCOME_UNKNOWN + ": the worker stopped before it finished. The target may already hold its tables, "
+                           "rows or converted code. Look into the target before you start another run. A run that creates "
+                           "the tables needs an empty target and refuses any other.")
 M = MigrationRunRecord
 
 EngineFn = Callable[..., MigrationRun]
@@ -175,8 +180,21 @@ def mark_if_stale(db: Session, run: MigrationRunRecord, *, now: datetime | None 
             return False
         minutes = max(1, int(leases.LEASE_TIMEOUT.total_seconds() // 60))
         return _finish(db, run, [M.status == "running", leases.not_alive(M, at)], status="failed",
-                       error=STALE_RUNNING_MESSAGE.format(minutes=minutes))
+                       error=_worker_gone(STALE_RUNNING_MESSAGE.format(minutes=minutes)))
     return False
+
+
+def _worker_gone(message: str) -> str:
+    """What to say of a running run whose worker is gone. The demo's target is thrown away with it; a live run may
+    have committed to a real one just before, and nothing here can tell."""
+    from app.config import settings
+    from app.orchestration.live_engine import LiveRunRefused, engine_name
+
+    try:
+        demo = engine_name(settings.PV_ENV, settings.PV_ENGINE) == "demo"
+    except LiveRunRefused:
+        demo = False
+    return message if demo else OUTCOME_UNKNOWN_MESSAGE
 
 
 def _finish(db: Session, run: MigrationRunRecord, where: list, *, status: str, error: str | None = None,
@@ -271,7 +289,8 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
             if leases.is_alive(run):
                 log.info("run %s: delivered again while its worker is alive; left to that worker", run.id)
                 return run.status
-            _finish(db, run, [M.status == "running", leases.not_alive(M)], status="failed", error=REDELIVERED_MESSAGE)
+            _finish(db, run, [M.status == "running", leases.not_alive(M)], status="failed",
+                    error=_worker_gone(REDELIVERED_MESSAGE))
             return run.status
         if run.status != "queued":            # completed, failed or cancelled: nothing to do
             return run.status
@@ -319,12 +338,20 @@ def summary(result: dict[str, Any] | None) -> dict[str, Any] | None:
     if not result:
         return None
     counts = result.get("metrics", {}).get("objects", {})
-    return {"outcome": result.get("status"), "objects": counts, "tickets": len(result.get("tickets", [])),
+    unknown = any(str(p).startswith(COMMIT_UNKNOWN) for p in result.get("problems", []))
+    return {"outcome": "outcome_unknown" if unknown else result.get("status"), "objects": counts, "tickets": len(result.get("tickets", [])),
             "problems": len(result.get("problems", []))}
 
 
 class UnreadableRun(ValueError):
     """The stored run was written for a contract this version does not read."""
+
+
+def unknown_report_html(error: str) -> str:
+    """The report of a run that nobody saw the end of (OUTCOME_UNKNOWN): it has no result to show."""
+    from app.reporting.run_report import unknown_outcome_html
+
+    return unknown_outcome_html(error)
 
 
 def report_html(result: dict[str, Any]) -> str:

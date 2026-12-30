@@ -37,6 +37,8 @@ from app.migration.prepared_target import (
     DEPLOYER_TABLE_PRIVILEGES, RUNNER_SEQUENCE_PRIVILEGES, RUNNER_TABLE_PRIVILEGES, PreparedTargetSchema, preflight,
 )
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE, SCHEMA_OWNER_ROLE, role_report, schema_owner_excess
+from app.migration.sequence_flow import generated_columns, passed_on
+from app.migration.target_settings import settings_problems
 from app.schema.data_copy import CopyRefused, copy_problems, copy_rows, oracle_fingerprint, start_read_only, target_fingerprint
 from app.schema.ddl import SchemaPlan, UnsafeTargetSchema, plan_schema
 from app.schema.oracle_catalog import OracleCatalog, read_oracle_catalog
@@ -45,7 +47,6 @@ from app.schema.structure_check import (
 )
 
 _PACKAGE_BODY = re.compile(r'\bPACKAGE\s+BODY\s+(?:"?[\w$#]+"?\s*\.\s*)?"?([\w$#]+)', re.I)
-_DYNAMIC_SQL = re.compile(r"\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\b", re.I)
 SETUP_HINT = "run scripts/setup_target_roles.py --schema-owner on an empty target"
 #: Every catalogue whose objects live in a schema: (catalogue, schema column, name column, what it is).
 _IN_A_SCHEMA = (
@@ -230,6 +231,7 @@ class LiveSchemaMigrator:
             if any(conn.execute(where).fetchone() != here for conn in (deployer, runner)):
                 problems.append("the target connections do not reach the same database: check TARGET_SCHEMA_OWNER_URL, "
                                 "TARGET_DEPLOYER_URL and TARGET_RUNNER_URL")
+            problems += settings_problems(owner, SCHEMA_OWNER_ROLE, skip=("search_path",))    # its own: pg_catalog
             problems += preflight(deployer, runner, database=env.database_name, tables=[], sequences=[])
         for role in (SCHEMA_OWNER_ROLE, DEPLOYER_ROLE, RUNNER_ROLE):
             facts = role_report(owner, role)
@@ -289,6 +291,15 @@ def contents(conn, target: str) -> list[str]:
     return problems
 
 
+def _runs_text(obj) -> bool:
+    from app.migration.features import runs_sql_text
+
+    try:
+        return runs_sql_text(obj.source_code) is not None
+    except ValueError:              # cannot be read, so nothing is ruled out
+        return True
+
+
 def sequence_risks(cursor, catalog: OracleCatalog, sequence, objects) -> tuple[list[str], list[str]]:
     """(why its next number is not safe, what about it nobody could check).
 
@@ -317,8 +328,13 @@ def sequence_risks(cursor, catalog: OracleCatalog, sequence, objects) -> tuple[l
     elif len(columns) < uses:
         unknown.append("the code also uses it in another way than to fill a column with its plain next number, so a "
                        "collision there was not ruled out")
-    if any(_DYNAMIC_SQL.search(_code(o)) for o in code):
+    if any(_runs_text(o) for o in code):
         unknown.append("the code runs dynamic SQL, which could use it too, so a collision there was not ruled out")
+    generated = generated_columns(objects)
+    if keeps := sorted(o.object_id for o in code if o.type is not ObjectType.PACKAGE
+                       and passed_on(_code(o), generated)):
+        unknown.append(f"{', '.join(keeps[:3])}{' and more' if len(keeps) > 3 else ''} keeps a sequence number and passes "
+                       "it on, so a collision in another table was not ruled out")
     for table, column in sorted(set(columns)):
         found = catalog.tables.get(table.split(".")[-1].upper())
         source = next((c for c in found.columns if c.name == column.upper()), None) if found else None

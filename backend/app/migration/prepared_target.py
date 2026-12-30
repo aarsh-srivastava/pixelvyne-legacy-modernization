@@ -59,6 +59,7 @@ from app.migration.features import mask_oracle
 from app.migration.plsql_translator import column_type_as_written, text_for_types, translate_type
 from app.migration.table_constraints import Constraint, Item, tables_meant, upload_statements
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
+from app.migration.target_settings import settings_problems
 
 TARGET_SCHEMA = "public"   # phase 1 (D8): the sample's tables live in public under their source names
 
@@ -142,6 +143,7 @@ def preflight(deployer, runner, *, database: str, tables: list, sequences: list)
             if db != database:
                 problems.append(f"the {role} connection is on database {db}, not {database}: check {variable} "
                                 "and TARGET_DATABASE_NAME")
+            problems += settings_problems(conn, role)
 
         wanted = [f"{schema}.{name}" for schema, name in tables + sequences]
         rows = deployer.execute(

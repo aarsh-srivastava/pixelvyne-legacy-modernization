@@ -80,6 +80,7 @@ from app.contracts import (  # noqa: E402
     Stage,
     TargetEnvironment,
 )
+from app.contracts.pipeline import COMMIT_UNKNOWN  # noqa: E402
 from app.orchestration.dialect import dialect_for  # noqa: E402
 from app.orchestration.live_engine import (  # noqa: E402
     LiveRunRefused, LiveTargetUnreachable, confirmed_non_production, live_target_lock, schema_migrator,
@@ -172,6 +173,9 @@ class PrintProgress:
 
 
 def exit_status(run: MigrationRun) -> tuple[int, str]:
+    if run.status is RunStatus.FAILED and any(p.startswith(COMMIT_UNKNOWN) for p in run.problems):
+        return EXIT_FAILED, ("Exit 4 (NOT KNOWN): the target may already hold the tables; look into it before another run. "
+                             "Nothing was converted.")
     if run.status is RunStatus.FAILED:
         return EXIT_FAILED, "Exit 4 (FAILED): the tables could not be migrated; nothing was converted."
     if run.status is RunStatus.NOT_RUN:
@@ -314,7 +318,9 @@ def _migrate(args, dialect) -> int:
         return EXIT_FAILED
 
     if run.problems:
-        print("\nThe tables could not be migrated. Nothing was converted and Gemini was not called:"
+        print("\nIt is not known whether the tables were migrated. Nothing was converted and Gemini was not called:"
+              if any(p.startswith(COMMIT_UNKNOWN) for p in run.problems) else
+              "\nThe tables could not be migrated. Nothing was converted and Gemini was not called:"
               if run.status is RunStatus.FAILED else
               "\nThe target is not ready. Nothing was converted and Gemini was not called:")
         for problem in run.problems:

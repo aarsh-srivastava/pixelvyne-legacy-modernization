@@ -708,6 +708,22 @@ def filled_columns(objects: Iterable[IRObject], pattern: re.Pattern[str]) -> lis
     return found
 
 
+def identity_columns(objects: Iterable[IRObject]) -> list[tuple[str, str]]:
+    """(table, column) for each IDENTITY column, from each CREATE TABLE's column list."""
+    found = []
+    for obj in objects:
+        if obj.type != ObjectType.TABLE:
+            continue
+        code = _code(obj)
+        body = re.search(r"\bCREATE\s+TABLE\s+(?:\w+\.)?(\w+)\s*\(", code, re.I)
+        if body:
+            for definition in _split_top(code, body.end()):
+                words = definition.split()
+                if words and _IDENTITY.search(definition):
+                    found.append((key_of_object(obj.object_id), words[0].lower()))
+    return found
+
+
 def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
     """{table: columns whose values differ run to run}, from the upload itself (step B3).
 
@@ -729,18 +745,8 @@ def noise_columns(objects: Iterable[IRObject]) -> dict[str, set[str]]:
     def mark(table: str, column: str) -> None:
         found.setdefault(table.lower(), set()).add(column.strip().lower())
 
-    for table, column in filled_columns(objects, _NOISE):
+    for table, column in [*filled_columns(objects, _NOISE), *identity_columns(objects)]:
         mark(table, column)
-    for obj in objects:   # IDENTITY columns, from each CREATE TABLE's column list
-        if obj.type != ObjectType.TABLE:
-            continue
-        code = _code(obj)
-        body = re.search(r"\bCREATE\s+TABLE\s+(?:\w+\.)?(\w+)\s*\(", code, re.I)
-        if body:
-            for definition in _split_top(code, body.end()):
-                words = definition.split()
-                if words and _IDENTITY.search(definition):
-                    mark(key_of_object(obj.object_id), words[0])
     return {t: found[t] for t in sorted(found)}
 
 

@@ -36,3 +36,28 @@ it.each([['failed', 'failed', 'tone-bad'], ['not_run', 'not run', 'tone-warn'], 
     render(<ProjectPage projectId="p1" />)
     expect(await screen.findByText(words)).toHaveClass(tone)
   })
+
+const RUN = { id: 'r1', project_id: 'p1', status: 'failed', created_at: '2026-12-30T05:00:00Z', started_at: null, finished_at: null,
+  error: null, contract_version: null, summary: null, job_id: 'j1', stage: 'stopped', progress: 10, inputs: [], result: null }
+
+it('does not call a run failed when its worker was gone before anybody saw the end', async () => {
+  vi.spyOn(api, 'getRun').mockResolvedValue({ ...RUN,
+    error: 'The outcome of this run is not known: the worker stopped. The target may already hold its tables.' } as unknown as Run)
+  render(<RunPage runId="r1" tab="objects" />)
+  expect(await screen.findByText('The outcome is not known: look into the target before another run')).toBeInTheDocument()
+  expect(screen.getByText(/may already hold its tables/)).toBeInTheDocument()
+  expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Migration run outcome unknown')
+  expect(screen.getByText('outcome unknown')).toHaveClass('tone-warn')
+  expect(screen.getByRole('link', { name: 'Download report (HTML)' })).toBeInTheDocument()
+  expect(screen.queryByText('The run failed')).toBeNull()
+})
+
+it('does not call the tables failed when only the answer to the commit was lost', async () => {
+  const result = structuredClone(sample) as unknown as MigrationRun
+  Object.assign(result, { status: 'failed', problems: ['PostgreSQL did not confirm the commit: look whether the target is still empty'] })
+  vi.spyOn(api, 'getRun').mockResolvedValue({ ...RUN, status: 'completed', result } as unknown as Run)
+  render(<RunPage runId="r1" tab="objects" />)
+  expect(await screen.findByText(/It is not known whether the tables were migrated/)).toBeInTheDocument()
+  expect(screen.getByRole('heading', { level: 1 })).toHaveTextContent('Migration run outcome unknown')
+  expect(screen.queryByText(/The migration of the tables failed/)).toBeNull()
+})

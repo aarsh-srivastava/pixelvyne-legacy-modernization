@@ -20,10 +20,11 @@ from pydantic import SecretStr, ValidationError
 
 from app.config import Settings, settings
 from app.contracts import MigrationOptions, MigrationRun, ObjectStatus, RunStatus, SourceFile, TargetEnvironment
+from app.migration.prepared_target import PreparedTargetSchema
 from app.migration.target_roles import DEPLOYER_ROLE, SCHEMA_OWNER_ROLE, ensure_roles, ensure_schema_owner
 from app.orchestration import live_engine
 from app.orchestration.live_engine import NO_SCHEMA_OWNER, UNKNOWN_PREPARATION, LiveRunRefused, schema_migrator
-from app.orchestration.migration_runs import SHOWN_REFUSALS
+from app.orchestration.migration_runs import SHOWN_REFUSALS, summary
 from app.orchestration.oracle_dialect import OracleDialect
 from app.orchestration.pipeline import PipelineEngine, StoppedWithTables, analyse
 from app.orchestration.source_guard import NOT_DISPOSABLE
@@ -406,6 +407,9 @@ def test_db_after_a_lost_answer_the_report_does_not_say_what_is_in_the_target(ta
     run = _run(target, connect=lambda url: (_LostAnswer if SCHEMA_OWNER_ROLE in url else psycopg.Connection).connect(url))
     assert run.status is RunStatus.FAILED and target.relations()
     assert all(text.startswith("Not known: ") for _, text in evidence_lines(run)[:3])
+    page = render_run_report(run)
+    assert "It is not known whether the tables were migrated" in page and "The tables could not be migrated" not in page
+    assert summary(json.loads(run.model_dump_json()))["outcome"] == "outcome_unknown"
 
 
 def test_db_gemini_without_its_key_is_refused_before_anything_is_created(target):
@@ -442,6 +446,44 @@ def test_db_an_owner_who_may_create_schemas_through_public_is_refused(target):
     with target.admin() as conn:
         conn.execute(f'GRANT CREATE ON DATABASE "{target.name}" TO PUBLIC')
     _refused(target, target.migrate(), f"{SCHEMA_OWNER_ROLE} has CREATE on the database")
+
+
+@pytest.mark.parametrize("statement, words", [
+    ("ALTER ROLE pv_runner IN DATABASE {db} SET session_replication_role = replica",
+     ["for pv_runner", "session_replication_role is 'replica'"]),
+    ("ALTER ROLE pv_schema_owner IN DATABASE {db} SET session_replication_role = replica", ["for pv_schema_owner"]),
+    ("ALTER ROLE pv_deployer IN DATABASE {db} SET check_function_bodies = off", ["for pv_deployer", "check_function_bodies"]),
+    ("ALTER ROLE pv_runner IN DATABASE {db} SET plpgsql.variable_conflict = use_column", ["plpgsql.variable_conflict"]),
+    ("ALTER ROLE pv_runner IN DATABASE {db} SET search_path = other, public", ["for pv_runner", "search_path"]),
+    ("ALTER ROLE pv_runner IN DATABASE {db} SET session_preload_libraries = 'auto_explain'", ["session_preload_libraries is set"]),
+])
+def test_db_a_setting_that_changes_how_code_runs_is_refused(target, statement, words):
+    with target.admin() as conn:
+        conn.execute(statement.format(db=f'"{target.name}"'))
+    _refused(target, target.migrate(), *words)
+    with target.admin() as conn:            # the check a prepared target gets has the same answer
+        problems = PreparedTargetSchema().migrate(SOURCES, target.env, expected_tables=[], expected_sequences=[]).problems
+    assert "pv_schema_owner" in statement or any(words[-1] in p for p in problems)
+
+
+def test_db_a_right_to_change_a_superuser_setting_is_refused(target):
+    with target.admin() as conn:
+        conn.execute("GRANT SET ON PARAMETER session_replication_role TO pv_runner")
+    try:
+        _refused(target, target.migrate(), "pv_runner may change the PostgreSQL setting session_replication_role")
+    finally:
+        with target.admin() as conn:
+            conn.execute("REVOKE SET ON PARAMETER session_replication_role FROM pv_runner")
+
+
+def test_db_the_report_says_that_the_uploaded_rows_were_not_converted(target):
+    inserts = SourceFile.of("90_rows.sql", "INSERT INTO departments (dept_id, dept_name) VALUES (77, 'only in the file');\n")
+    run = _run(target, sources=[*SOURCES, inserts])
+    rows = dict(evidence_lines(run))["Rows"]
+    assert "2 table(s)" not in rows and "were not converted or run" in rows and "both databases" in rows
+    assert "were not converted or run" in render_run_report(run)
+    with target.admin() as conn:
+        assert conn.execute("SELECT count(*) FROM departments WHERE dept_id = 77").fetchone() == (0,)
 
 
 def test_db_a_package_body_that_only_oracle_has_is_refused(target):

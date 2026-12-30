@@ -100,6 +100,7 @@ without `TARGET_SCHEMA_OWNER_URL` is refused; neither falls back to the other.
 | --- | --- |
 | Run `not_run`, tables `not_run` | Refused in step 1. Nothing was created. |
 | Run `failed`, tables `failed` | Step 2 began and did not finish. It was rolled back. If only the answer to the commit was lost, the result says that the target has to be looked at. |
+| Run page and report "outcome not known" | The worker was killed, or the answer to the commit was lost. The target may already hold the tables, rows or converted code: **look into it before another run.** Nothing is run again by itself. |
 | Table `created` | Committed, and every check passed. With a known difference it needs a sign-off. |
 
 **Sequences.** PostgreSQL goes on from Oracle's `LAST_NUMBER`, which is above every number Oracle gave out; numbers
@@ -108,11 +109,56 @@ every value in the columns the code fills with the plain `seq.NEXTVAL`. If the c
 other way (an expression, a variable, `CURRVAL`, a string), or the code runs dynamic SQL, a collision is not ruled out and the
 sequence needs a sign-off. This says that future numbers are safe, not which ones Oracle gave out before.
 
+**A number that the code keeps and passes on** can reach another table, where a copied row may already have it. The object
+stops for a person, with everything that depends on it, on a prepared target too. It is found in: `NEXTVAL` in a variable,
+a `RETURN` or an argument; any `CURRVAL`; `INSERT ALL`; `RETURNING ... INTO` of a column that a sequence, a trigger or a default
+fills; and a trigger that reads or changes `:NEW.id` of such a column. Not found: a number that the code reads back from a
+table with a query (`SELECT id INTO v FROM t`). SQL that is built when it runs (`EXECUTE IMMEDIATE`, `OPEN c FOR` a string or a
+variable, `DBMS_SQL`, `DBMS_UTILITY.EXEC_DDL_STATEMENT`) stops its object the same way.
+
+**Rows and the uploaded files.** `INSERT` and other statements in the files that change rows are not converted and not run. The
+rows come from Oracle's tables, and those are what is checked. A successful copy says nothing about the scripts.
+
 **The tests afterwards** run the original code on the Oracle copy. Its changes to rows are rolled back, but
 sequence numbers it draws are used up, on both databases.
 
 **Not shown by a run:** that the code in the Oracle copy is the code that was uploaded (only the names and
 kinds of objects are compared), and anything about another schema than the one migrated.
+
+## PostgreSQL settings
+
+A superuser can change how triggers and converted code run without touching a table: for the server, for all roles, a
+database, a role, or a role in one database. Before every run, prepared or migrated, each connection is asked for the
+value it really has, wherever that comes from. Another value than the one below refuses the run.
+
+| Checked on every connection | Must be | Because it |
+| --- | --- | --- |
+| `session_replication_role` | `origin` | switches triggers and foreign keys off |
+| `search_path` (not for `pv_schema_owner`) | `"$user", public` | decides which object a name means |
+| `plpgsql.variable_conflict` | `error` or not set | decides what a name in PL/pgSQL means |
+| `transform_null_equals`, `array_nulls` | `off`, `on` | change what NULL means |
+| `standard_conforming_strings` | `on` | changes what a backslash means |
+| `row_security` | `on` | changes what a row policy does |
+| `check_function_bodies` | `on` | otherwise a function with a wrong body is accepted |
+| `default_transaction_isolation`, `default_transaction_read_only` | `read committed`, `off` | change what a transaction sees or may write |
+| `DateStyle`, `IntervalStyle`, `bytea_output` | ISO, `postgres`, `hex` | change values written as text |
+| `zero_damaged_pages`, `allow_system_table_mods` | `off` | hide damaged rows, allow changes to the catalogue |
+| `local_preload_libraries` | empty | loads other code into the connection |
+
+`session_preload_libraries` is hidden from these roles, so the run is only refused when it is set for a role or the database. A
+role that was given the right to change a superuser setting (`GRANT SET ON PARAMETER`) is refused too. In an empty target,
+any setting made for the whole database counts as "not empty".
+
+**Not checked, and nothing is claimed about them:**
+
+- `session_preload_libraries` in the server's own configuration, and `shared_preload_libraries`: the roles may not read them.
+  An extension loaded there can change any statement.
+- `TimeZone`: it decides what the current date and time are.
+- `lc_numeric`, `lc_time`, `lc_monetary` and the database's collation: they decide how `to_char` writes, and how text sorts.
+- Timeouts, memory, planner and durability settings (`fsync`, `synchronous_commit`): they can stop a statement, change the
+  order of rows without an ORDER BY, or lose a commit in a crash.
+- Every setting that is not named here, and every change made after the check. Whoever later runs the code with another
+  role or other settings has to check them again.
 
 ## The role that owns the tables
 

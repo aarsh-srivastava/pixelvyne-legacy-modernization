@@ -4,7 +4,7 @@ import { Badge, Empty, ErrorBox, ReadOnly } from '../components/ui'
 import { useCanWrite } from '../session'
 import { bytes, when } from '../format'
 import { go, href } from '../router'
-import { shownStatus, summaryText } from '../status'
+import { outcomeUnknown, shownStatus, summaryText } from '../status'
 import { SchemaMapPanel } from './SchemaMapPanel'
 import type { Project, RunSummary, SourceFileInfo } from '../types'
 
@@ -131,7 +131,7 @@ export function ProjectPage({ projectId }: { projectId: string }) {
             <tbody>{runs.map((r) => (
               <tr key={r.id}>
                 <td>{when(r.created_at)}</td>
-                <td><Badge status={shownStatus(r.status, r.summary?.outcome)} /></td>
+                <td><Badge status={shownStatus(r.status, r.summary?.outcome, outcomeUnknown(r.error))} /></td>
                 <td>{r.summary ? summaryText(r.summary.objects) : (r.error ?? '—')}</td>
                 <td>{r.summary ? r.summary.tickets : '—'}</td>
                 <td><a href={href.run(r.id)}>Open</a></td>

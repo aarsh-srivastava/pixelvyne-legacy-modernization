@@ -109,6 +109,10 @@ def coverage_html(run) -> str:
     return f"<section class='coverage'><h2>Evidence coverage</h2><p>{escape(line)}</p>{warning}</section>"
 
 
+def _commit_unknown(run) -> bool:
+    return any(p.startswith(COMMIT_UNKNOWN) for p in run.schema_result.problems)
+
+
 def evidence_lines(run) -> list[tuple[str, str]]:
     """What this run shows, one line for each kind of evidence, so that none stands in for another (0.11)."""
     schema = run.schema_result
@@ -121,11 +125,11 @@ def evidence_lines(run) -> list[tuple[str, str]]:
     if schema.mode == "prepared":
         lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} were in the target before the run, as the uploaded DDL "
                                           "defines them. They were not compared with Oracle itself."),
-                 ("Rows", "Not compared. The target was prepared before the run, and this run copied nothing."),
+                 ("Rows", "Not compared. The target was prepared before the run, and this run copied nothing. Statements in the "
+                          "files that insert or change rows were not converted or run."),
                  ("Next sequence numbers", "Not compared with Oracle.")]
     elif ready < len(schema.objects):
-        unknown = any(p.startswith(COMMIT_UNKNOWN) for p in schema.problems)
-        said = (f"Not known: {COMMIT_UNKNOWN}, so look into the target." if unknown else
+        said = (f"Not known: {COMMIT_UNKNOWN}, so look into the target." if _commit_unknown(run) else
                 "Nothing from this run is in the target.")
         lines = [(name, said) for name in ("Tables and sequences", "Rows", "Next sequence numbers")]
     else:
@@ -136,7 +140,8 @@ def evidence_lines(run) -> list[tuple[str, str]]:
         note = f" {known} have a known difference that needs a sign-off." if known else ""
         lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} created, and equal to Oracle's own dictionary and "
                                           f"the uploaded DDL.{note}"),
-                 ("Rows", f"{rows} copied into {len(kinds['table'])} table(s), as the Oracle user of the run sees them. {same}"),
+                 ("Rows", f"{rows} copied into {len(kinds['table'])} table(s), as the Oracle user of the run sees them. {same} "
+                         "Statements in the files that insert or change rows were not converted or run."),
                  ("Next sequence numbers", f"{len(kinds['sequence'])} sequence(s) go on after Oracle's last number. Some numbers "
                                            "may be skipped.")]
     return lines + [
@@ -200,7 +205,9 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
         return _insert_before_footer(_insert_after_header(page, evidence_html(run) + coverage_html(run)), extra)
     when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
     problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
-    stopped = ("The tables could not be migrated, so nothing was converted:" if run.status.value == "failed"
+    stopped = ("It is not known whether the tables were migrated. The target may already hold them: look into it before "
+               "another run. Nothing was converted:" if _commit_unknown(run) else
+               "The tables could not be migrated, so nothing was converted:" if run.status.value == "failed"
                else "The run did not start:")
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
@@ -210,6 +217,15 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
         f"<p class='muted'>No object was converted in this run.</p></header>"
         f"{f'<div class=banner><b>{stopped}</b><ul>' + problems + '</ul></div>' if problems else ''}"
         f"{evidence_html(run)}{extra}<footer>Contract {escape(run.contract_version)}.</footer></main></body></html>")
+
+
+def unknown_outcome_html(error: str) -> str:
+    """The report of a run whose worker stopped: no result, so nothing is said to have failed or passed."""
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>PixelVyne migration report</title><style>{_CSS}</style></head><body><main>"
+            f"<header><h1>PixelVyne migration report</h1><p class='muted'>This run has no result.</p></header>"
+            f"<div class=banner><b>{escape(error)}</b></div></main></body></html>")
 
 
 def _insert_after_header(page: str, section: str) -> str:
