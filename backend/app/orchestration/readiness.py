@@ -190,6 +190,7 @@ def build_readiness(
     locations: Mapping[str, object] | None = None,
     *,
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
+    joined_words: frozenset[str] | None = None,
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -210,7 +211,7 @@ def build_readiness(
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
     roots = {*stops, *unmapped_refs}
     tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
-    reach = with_unseen_uses(objects, graph) if roots else graph
+    reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
     downstream = {root: _stopped_with(reach, root, tables) for root in roots}
     stopped_by = _root_causes(stops, unmapped_refs, downstream)
 
