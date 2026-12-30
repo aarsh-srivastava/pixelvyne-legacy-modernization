@@ -109,8 +109,9 @@ def test_nothing_that_starts_with_either_stack_migrates_the_database():
         assert not [li for li in lines if li.startswith(("CMD", "ENTRYPOINT", "RUN")) and "alembic" in li], dockerfile.name
 
 
-def test_restore_and_upgrade_migrate_while_the_api_and_worker_are_stopped():
-    for name in ("restore.sh", "upgrade.sh"):
+def test_upgrade_migrates_while_the_api_and_worker_are_stopped():
+    """restore.sh migrates a copy while the site runs on: test_restore_scripts.py runs it."""
+    for name in ("upgrade.sh",):
         script = ROOT / "deploy" / name
         assert script.exists(), name
         lines = [li for li in script.read_text(encoding="utf-8").splitlines() if not li.lstrip().startswith("#")]
