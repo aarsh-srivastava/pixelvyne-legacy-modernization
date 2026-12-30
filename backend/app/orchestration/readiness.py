@@ -73,6 +73,19 @@ def _file_line(location, object_line: int | None) -> int | None:
     return location.line + object_line - 1
 
 
+#: A path or cycle of more names than this is shortened in a message; ``blocked_by`` and the findings are not.
+LISTED = 20
+
+
+def listed(names: list[str], separator: str) -> str:
+    """The names joined; of a long list the first and last ones, and how many are left out. Each object of a
+    long chain or cycle gets such a message, so naming all of them in each would be n * n names."""
+    if len(names) <= LISTED:
+        return separator.join(names)
+    half = LISTED // 2
+    return separator.join([*names[:half], f"... ({len(names) - 2 * half} more) ...", *names[-half:]])
+
+
 def _finding(code: FindingCode, obj: IRObject, location, object_line: int | None, text: str | None,
              detail: str, blocks: list[str] | None = None) -> ReadinessFinding:
     line = _file_line(location, object_line)
@@ -135,13 +148,16 @@ def _stopped_with(graph: DependencyGraph, root: str, tables: frozenset[str]) -> 
     stop the table too."""
     reached = set(graph.downstream(root)) - {root}
     waiting, stopped = reached & tables, reached - tables
-    uses: dict[str, set[str]] = {t: set() for t in waiting}
+    users: dict[str, list[str]] = {}                   # each link is looked at once, however long the chain
     for link in graph.links if waiting else ():
-        if link.source in uses:
-            uses[link.source].add(link.target)
-    while by_use := {t for t in waiting if uses[t] & (stopped | {root})}:
+        if link.source in waiting:
+            users.setdefault(link.target, []).append(link.source)
+    queue = [root, *stopped]
+    while queue:
+        by_use = waiting.intersection(users.get(queue.pop(), ()))
         stopped |= by_use
         waiting -= by_use
+        queue.extend(by_use)
     return sorted(stopped)
 
 
@@ -190,6 +206,7 @@ def build_readiness(
     locations: Mapping[str, object] | None = None,
     *,
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
+    joined_words: frozenset[str] | None = None,
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -216,7 +233,7 @@ def build_readiness(
             stops[table] = sorted({*stops.get(table, ()), *refs})
     roots = {*stops, *unmapped_refs}
     tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
-    reach = with_unseen_uses(objects, graph) if roots else graph
+    reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
     downstream = {root: _stopped_with(reach, root, tables) for root in roots}
     stopped_by = _root_causes(stops, unmapped_refs, downstream)
 
@@ -310,10 +327,11 @@ def build_readiness(
             f"{', '.join(s.upper() for s in schemas)}. PixelVyne does not treat another schema as the upload "
             "schema: check ORACLE_USER, or map those schemas in the project's schema map"))
 
-    for cycle in graph.cycles:
+    for cycle in graph.cycles:                 # each member has its own finding, so a long cycle names them all
+        detail = "in a dependency cycle: " + listed([*cycle, cycle[0]], " -> ")
         for object_id in cycle:
             findings.append(_finding(FindingCode.DEPENDENCY_CYCLE, by_id[object_id], locations.get(object_id),
-                                     None, None, "in a dependency cycle: " + " -> ".join([*cycle, cycle[0]])))
+                                     None, None, detail))
 
     entries = []
     for obj in objects:
@@ -438,6 +456,8 @@ def build_tickets(
     """One open ticket per needs_human outcome. ``tests_for(object_id)`` gives its golden tests."""
     by_id = {o.object_id: o for o in objects}
     statuses = {o.object_id: o.status for o in outcomes}
+    tables = frozenset(i for i, o in by_id.items() if o.type in (ObjectType.TABLE, ObjectType.VIEW))
+    blocked_by = {o.object_id: o.blocked_by for o in outcomes}
     tickets = []
     for outcome in outcomes:
         if outcome.status is not ObjectStatus.NEEDS_HUMAN:
@@ -460,6 +480,8 @@ def build_tickets(
         last = attempts[-1] if attempts else None
         last_error = (last.compile_error or last.feedback_summary) if last else None
         tests = tests_for(outcome.object_id)
+        relying = {*_stopped_with(graph, outcome.object_id, tables),              # and what the run stopped by other paths
+                   *(i for i, roots in blocked_by.items() if outcome.object_id in roots)}
         failing = set(last.failing_tests) if last else set()
 
         on_line = refs.on_line(object_line) if refs else ()
@@ -496,7 +518,7 @@ def build_tickets(
                     for r in on_line],
                 fired_by=_firing_lines(outcome.object_id, references, by_id),
                 dependents=[Dependent(object_id=d, distance=n)
-                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d != outcome.object_id],
+                            for d, n in sorted(graph.downstream(outcome.object_id).items()) if d in relying],
                 impact_complete=refs.impact_complete if refs else True,
                 incomplete_reasons=[redact(r) for r in refs.incomplete_reasons] if refs else []),
             causes=causes,
