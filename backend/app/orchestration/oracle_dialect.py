@@ -26,6 +26,7 @@ class OracleDialect:
 
     # 1 ------------------------------------------------------------------ parse
     def parse(self, sources: Mapping[str, str]) -> ParsedSources:
+        from app.migration.package_ddl import changes
         from app.parsers.oracle_parser import (
             DuplicateDefinitionError,
             AmbiguousSchemaError,
@@ -37,7 +38,7 @@ class OracleDialect:
         except (DuplicateDefinitionError, AmbiguousSchemaError, ObjectIdCollisionError) as exc:
             raise MigrationInputError(str(exc)) from exc
         return ParsedSources(parsed.objects, parsed.locations, parsed.declared_names, parsed.declared_schemas,
-                             parsed.reference_notes)
+                             parsed.reference_notes, changes(sources, parsed.objects, parsed.locations))
 
     # 2 ------------------------------------------------------------------ detect
     def detect(self, parsed: ParsedSources, graph) -> Detection:
@@ -49,7 +50,7 @@ class OracleDialect:
                                         parsed.declared_schemas)
         routes = routes_for(parsed.objects)
         readiness = build_readiness(parsed.objects, routes, graph, references, parsed.locations,
-                                    reference_notes=parsed.reference_notes)
+                                    reference_notes=parsed.reference_notes, changes=parsed.changes)
         return Detection(routes=routes, references=references, readiness=readiness)
 
     # 3 ------------------------------------------------------------------ translate

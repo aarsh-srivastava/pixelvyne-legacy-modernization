@@ -58,6 +58,7 @@ class ParsedSources:
     declared_names: Mapping[str, str] = field(default_factory=dict)
     declared_schemas: Mapping[str, str] = field(default_factory=dict)
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] = field(default_factory=dict)
+    changes: Any = None                    # package_ddl.Changes: what scripts do to objects after their CREATE
 
 
 @dataclass(frozen=True)

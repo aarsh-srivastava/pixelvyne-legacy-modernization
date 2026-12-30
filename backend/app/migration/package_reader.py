@@ -14,6 +14,7 @@ compiles one by one cannot conflict. Boolean and plain values are told apart, an
 from __future__ import annotations
 
 import datetime
+import decimal
 import itertools
 import re
 from collections import defaultdict
@@ -35,7 +36,7 @@ _STRUCTURE = ORACLE_RESERVED | frozenset("""
     OUTER RETURNING BULK COLLECT FORALL EXECUTE OPEN CLOSE COMMIT ROLLBACK SAVEPOINT MERGE FUNCTION PROCEDURE PACKAGE
     BODY RECORD NOCOPY REVERSE LIMIT OFFSET OVER PARTITION TRUE FALSE NVL DECODE ANY SOME ESCAPE OTHERS CAST EXTRACT
     INTERVAL TIMESTAMP DETERMINISTIC PIPELINED RESULT_CACHE PARALLEL_ENABLE AUTHID LANGUAGE EXTERNAL REF VARRAY
-    PIVOT UNPIVOT MODEL SAMPLE LATERAL CONNECT_BY_ROOT SYS_CONNECT_BY_PATH NEXTVAL CURRVAL SYSTIMESTAMP BOOLEAN
+    COLUMN_VALUE NESTED_TABLE_ID PIVOT UNPIVOT MODEL SAMPLE LATERAL CONNECT_BY_ROOT SYS_CONNECT_BY_PATH NEXTVAL CURRVAL SYSTIMESTAMP BOOLEAN
 """.split())
 
 #: Data types: name -> (length needed for a variable, most numbers in brackets).
@@ -83,6 +84,8 @@ class Type:
     fields: tuple[tuple[str, Type], ...] | None = None      # a record's; None: not known
     element: Type | None = None                             # a collection's
     keyed: bool = False                                     # INDEX BY: no constructor, no EXTEND
+    text_keys: bool = False                                 # INDEX BY VARCHAR2: no BULK COLLECT
+    varray: bool = False                                    # no DELETE of one element
     tag: int | None = None                                  # its declaration: two equal types are still two types
 
 
@@ -161,7 +164,8 @@ def canonical(word: str) -> str:
 class World:
     """The objects of the upload, each read once and only when code uses it."""
 
-    def __init__(self, objects: Iterable[IRObject]):
+    def __init__(self, objects: Iterable[IRObject], changes=None):
+        self.changes = changes                                          # package_ddl.Changes, or None
         self.schemas: dict[str, dict[str, list[IRObject]]] = defaultdict(lambda: defaultdict(list))
         self.package_specs: dict[str, tuple[str, str] | None] = {}      # package id -> (source, masked) of the spec
         self._read: dict[str, object] = {}
@@ -171,6 +175,16 @@ class World:
 
     def find(self, schema: str, name: str) -> list[IRObject]:
         return self.schemas[schema].get(name, []) if schema in self.schemas else []
+
+    def only(self, schema: str, name: str, at: int) -> IRObject | None:
+        """The one object of that name. Tables, views, sequences, packages and standalone routines share their names,
+        so Oracle takes no second one."""
+        found = self.find(schema, name)
+        if len(found) > 1:
+            raise NotUnderstood(at, f"the upload has more than one object called {name.lower()}")
+        if found and self.changes is not None and found[0].object_id in self.changes.lost:
+            raise NotUnderstood(at, f"{name.lower()} does not stay as it was created: {self.changes.lost[found[0].object_id]}")
+        return found[0] if found else None
 
     def failure(self, key: str) -> NotUnderstood:
         """What ``once`` caught for ``key``, with its place in that object's own source."""
@@ -200,35 +214,6 @@ def _declared_name(obj: IRObject) -> str:
     return canonical(match.group(1)) if match else obj.name.upper()
 
 
-def _table_columns(source: str) -> tuple[tuple[str, ...], frozenset[str]]:
-    """(columns in order, the virtual ones) of a CREATE TABLE."""
-    reader = _tokens_of(source)
-    words = reader.up
-    if "(" not in words or "AS" in words[:words.index("(")]:
-        raise NotUnderstood(0, "its columns are not listed")
-    i, depth, start, parts = words.index("("), 0, None, []
-    for k in range(i, len(words)):
-        depth += (words[k] == "(") - (words[k] == ")")
-        if start is None:
-            start = k + 1
-        if depth == 0 or words[k] == "," and depth == 1:
-            parts.append((start, k))
-            start = k + 1
-        if depth == 0:
-            break
-    names, virtual = [], set()
-    for first, last in parts:
-        if first >= last or words[first] in ("CONSTRAINT", "PRIMARY", "FOREIGN", "UNIQUE", "CHECK", "SUPPLEMENTAL"):
-            continue
-        name = canonical(reader.raw[first])
-        names.append(name)
-        if any(words[k] == "AS" for k in range(first, last)):
-            virtual.add(name)
-    if not names or len(set(names)) != len(names):
-        raise NotUnderstood(0, "its columns cannot be read")
-    return tuple(names), frozenset(virtual)
-
-
 def _tokens_of(source: str) -> _Tokens:
     try:
         return _Tokens(source, mask_oracle(source, keep_positions=True))
@@ -245,6 +230,9 @@ class _Tokens:
         self.at = [m.start() for m in found]
         self.end = [m.end() for m in found]
         self.i = 0
+
+    def word(self, ahead: int = 0) -> str:
+        return self.up[self.i + ahead] if self.i + ahead < len(self.up) else ""
 
 
 # ---------------------------------------------------------------- the reader
@@ -265,12 +253,12 @@ class Reader(_Tokens):
         self.handler = False
         self.view = False
         self.routine_level = False                            # in the declarations of a routine itself
+        self.autonomous = False                               # that routine has its PRAGMA already
+        self.specification = False                            # reading a package specification
+        self.wall = 0                                         # the queries before it are out of sight of an inline view
         self.itself: tuple = (None, None)                     # a standalone routine that may call itself
 
     # -- tokens
-
-    def word(self, ahead: int = 0) -> str:
-        return self.up[self.i + ahead] if self.i + ahead < len(self.up) else ""
 
     def fail(self, why: str, i: int | None = None):
         i = self.i if i is None else i
@@ -340,7 +328,10 @@ class Reader(_Tokens):
                 if not most:
                     self.expected(f"no size after {word}")
                 self.i += 1
-                top = {"NUMBER": 38, "NUMERIC": 38, "DECIMAL": 38, "FLOAT": 126, "TIMESTAMP": 9}.get(word, 32767)
+                top = {"NUMBER": 38, "NUMERIC": 38, "DECIMAL": 38, "FLOAT": 126, "TIMESTAMP": 9,
+                       "NVARCHAR2": 16383, "NCHAR": 16383}.get(word, 32767)
+                if self.in_sql:
+                    top = min(top, {"VARCHAR2": 4000, "CHAR": 2000}.get(word, top))
                 self.whole_number(0 if word == "TIMESTAMP" else 1, top)
                 if most == 2 and self.accept(","):
                     self.whole_number(-84, 127)
@@ -473,14 +464,19 @@ class Reader(_Tokens):
         return False
 
     def fits(self, wanted: Type, given: Type, i: int) -> None:
+        if given.kind == ANY and wanted.kind == BOOL and self.in_sql:
+            self.fail("NULL is not a condition in SQL", i)
         if given.kind == ANY and wanted.kind in (TABLE, CURSOR):
             self.fail(f"NULL cannot be used as a {wanted.kind} here", i)
         if ANY in (wanted.kind, given.kind):
             return
         same = wanted.kind == given.kind
         if same and wanted.kind == RECORD:
-            same = (None in (wanted.tag, given.tag) or wanted.tag == given.tag) and \
-                len(wanted.fields or ()) == len(given.fields or ())
+            # A row fits a record type of the code, or a row with the same columns; a record of such a type fits only
+            # its own type.
+            columns = [[name for name, _ in t.fields or ()] for t in (wanted, given)]
+            same = wanted.tag == given.tag if given.tag is not None else \
+                len(columns[0]) == len(columns[1]) and (wanted.tag is not None or columns[0] == columns[1])
         elif same and wanted.kind == TABLE:
             same = wanted.tag is not None and wanted.tag == given.tag
         if not same:
@@ -490,6 +486,9 @@ class Reader(_Tokens):
         if self.accept("AUTONOMOUS_TRANSACTION", ";"):
             if not self.routine_level:
                 self.fail("PRAGMA AUTONOMOUS_TRANSACTION belongs to the declarations of a routine", self.i - 2)
+            if self.autonomous:
+                self.fail("PRAGMA AUTONOMOUS_TRANSACTION is given twice", self.i - 2)
+            self.autonomous = True
             return
         self.expect("EXCEPTION_INIT", "(")
         i = self.i
@@ -528,15 +527,16 @@ class Reader(_Tokens):
         if self.accept("VARRAY", "("):
             self.whole_number(1, 2147483647)
             self.expect(")", "OF")
-            return Type(TABLE, element=self.element_type())
+            return Type(TABLE, element=self.element_type(), varray=True)
         self.expect("TABLE", "OF")
-        element, keyed = self.element_type(), False
+        element, keyed, text_keys = self.element_type(), False, False
         if self.accept("INDEX", "BY"):
             keyed = True
             if self.word() not in ("PLS_INTEGER", "BINARY_INTEGER", "VARCHAR2"):
                 self.expected("PLS_INTEGER, BINARY_INTEGER or VARCHAR2(n)")
+            text_keys = self.word() == "VARCHAR2"
             self.type()
-        return Type(TABLE, element=element, keyed=keyed)
+        return Type(TABLE, element=element, keyed=keyed, text_keys=text_keys)
 
     def element_type(self) -> Type:
         i, found = self.i, self.type()
@@ -655,10 +655,11 @@ class Reader(_Tokens):
         saved = self.returns, self.loops, self.handler
         self.returns, self.loops, self.handler = routine.returns, [], False
         level, self.routine_level = self.routine_level, True
+        autonomous, self.autonomous = self.autonomous, False
         self.declarations()
         self.routine_level = False
         self.block(name)
-        self.routine_level = level
+        self.routine_level, self.autonomous = level, autonomous
         self.returns, self.loops, self.handler = saved
 
     # -- statements
@@ -863,15 +864,25 @@ class Reader(_Tokens):
                 return Symbol("index", symbol.type)
             self.i = i
         self.accept("REVERSE")
-        self.plain()
+        self.certain()
         self.expect("..")
-        self.plain()
+        self.certain()
         return Symbol("index")
 
     def plain(self) -> None:
         """An expression that is a plain value."""
         i = self.i
         self.fits(PLAIN, self.additive(), i)
+
+    def certain(self) -> None:
+        """A plain value that is not a bare NULL: Oracle would have to choose a type for it."""
+        i = self.i
+        self.not_null(self.additive(), i)
+
+    def not_null(self, found: Type, i: int) -> None:
+        if found.kind == ANY:
+            self.fail("whether Oracle takes a bare NULL here is not certain", i)
+        self.fits(PLAIN, found, i)
 
     # cursors
 
@@ -902,7 +913,7 @@ class Reader(_Tokens):
             if self.word() == "SELECT":
                 self.query("cursor")
             else:
-                self.plain()
+                self.certain()
                 self.using()
         self.expect(";")
 
@@ -910,9 +921,7 @@ class Reader(_Tokens):
         if self.accept("USING"):
             while True:
                 self.accept("IN")
-                if self.word() == "NULL":
-                    self.expected("a value that has a type")
-                self.plain()
+                self.certain()
                 if not self.accept(","):
                     break
 
@@ -946,7 +955,7 @@ class Reader(_Tokens):
     def execute(self) -> None:
         self.expect("EXECUTE", "IMMEDIATE")
         i = self.i
-        self.plain()
+        self.certain()
         if self.word() == "INTO":
             self.into(None, i)
         self.using()
@@ -962,6 +971,8 @@ class Reader(_Tokens):
         if bulk:
             if any(t.kind != TABLE for t in targets):
                 self.fail("BULK COLLECT needs a collection", i)
+            if any(t.text_keys for t in targets):
+                self.fail("BULK COLLECT cannot fill a collection with INDEX BY VARCHAR2", i)
             targets = [t.element for t in targets]
         if any(kind != VALUE for t in targets if t.kind == RECORD for kind in (f.kind for _, f in t.fields or ())):
             self.fail("INTO a record with fields that are no plain values is not understood", i)
@@ -1044,13 +1055,17 @@ class Reader(_Tokens):
             self.plain_arguments(f"DBMS_OUTPUT.{name}", _OUTPUT[name], _OUTPUT[name], first)
             return self.expect(";")
         parts = self.dotted()
+        if self.word() == "." and self.word(1) == "DELETE":              # a reserved word, but also a method
+            self.i += 2
+            parts.append("DELETE")
         written = ".".join(self.raw[first:self.i:2])
         symbol = self.scope.find(parts[0])
         if len(parts) == 2 and symbol is not None and symbol.type.kind == TABLE and symbol.kind == "variable" \
                 and parts[1] in ("DELETE", "EXTEND", "TRIM"):
             if parts[1] != "DELETE" and symbol.type.keyed:
                 self.fail(f"{written}: not for a collection with INDEX BY", first)
-            self.plain_arguments(written, 0, 2 if parts[1] != "TRIM" else 1, first)
+            self.plain_arguments(written, 0, 0 if parts[1] == "DELETE" and symbol.type.varray
+                                 else 2 if parts[1] != "TRIM" else 1, first)
             return self.expect(";")
         routines = [r for r in self.routines(parts, written, first) if r.kind == "PROCEDURE"]
         if not routines:
@@ -1064,8 +1079,13 @@ class Reader(_Tokens):
             while self.word() != ")" or count:
                 k = self.i
                 given = self.expression()
-                if given.kind not in (VALUE, ANY) and not (name == "RAISE_APPLICATION_ERROR" and count == 2):
+                if name == "RAISE_APPLICATION_ERROR" and count == 2:
+                    if given.kind != BOOL:
+                        self.fail(f"the third argument of {name} is TRUE or FALSE", k)
+                elif given.kind not in (VALUE, ANY):
                     self.fail(f"{name} does not take a {given.kind}", k)
+                if given.kind == ANY and count == 0 and name in _BUILTIN:
+                    self.not_null(given, k)
                 count += 1
                 if not self.accept(","):
                     break
@@ -1081,10 +1101,13 @@ class Reader(_Tokens):
         if symbol is not None:
             if symbol.kind != "routine":
                 self.fail(f"{written} is not a routine", i)
+            if self.specification and symbol in self.package_scope.names.values():
+                self.fail(f"the specification calls its own {written} before the body exists", i)
             return symbol.routines
         schema, rest = self.split_schema(parts)
-        found = [o for o in self.world.find(schema, rest[0]) if o.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE)]
-        if len(rest) != 1 or len(found) != 1:
+        one = self.world.only(schema, rest[0], self.at[i])
+        found = [one] if one is not None and one.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE) else []
+        if len(rest) != 1 or not found:
             self.fail(f"{written} is declared nowhere PixelVyne can see: not in the routine, not in the package, not in "
                       "the upload", i)
         if found[0].object_id == self.itself[0]:
@@ -1104,12 +1127,12 @@ class Reader(_Tokens):
             if symbol is None:
                 self.fail(f"package {rest[0].lower()} declares no {rest[1].lower()} before this place", i)
             return symbol
-        found = [o for o in self.world.find(schema, rest[0]) if o.type is ObjectType.PACKAGE] if rest else []
-        if not found or len(rest) == 1:
+        if len(rest) < 2 or not any(o.type is ObjectType.PACKAGE for o in self.world.find(schema, rest[0])):
             return None
+        found = self.world.only(schema, rest[0], self.at[i])
         if len(rest) != 2:
             self.fail(f"{'.'.join(parts).lower()} is not understood", i)
-        names = package_scope(self.world, found[0], self.at[i]).names
+        names = package_scope(self.world, found, self.at[i]).names
         if rest[1] not in names:
             self.fail(f"the specification of package {rest[0].lower()} does not declare {rest[1].lower()}", i)
         return names[rest[1]]
@@ -1151,6 +1174,8 @@ class Reader(_Tokens):
                     self.fail(f"parameter {param.name.lower()} of {written} gives a value back, so it needs a variable "
                               "that can be assigned", start)
                 self.fits(param.type, found, start)
+                if param.type.kind == RECORD and found.kind == ANY:
+                    self.fail("whether Oracle takes a bare NULL for a record is not certain", start)
         return fitting[0]
 
     @staticmethod
@@ -1203,6 +1228,8 @@ class Reader(_Tokens):
                 self.expected("a value")
             i = self.i
             right = self.additive()
+            if left.kind == right.kind == ANY:
+                self.not_null(left, first)
             if left.kind not in (VALUE, BOOL, ANY) or right.kind not in (VALUE, BOOL, ANY):
                 self.fail(f"a {left.kind} cannot be compared", first)
             self.fits(left, right, i)
@@ -1216,9 +1243,13 @@ class Reader(_Tokens):
             self.expect("NULL")
             if left.kind not in (VALUE, BOOL, ANY):
                 self.fail(f"a {left.kind} cannot be tested for NULL", first)
+            if self.in_sql and left.kind == BOOL:
+                self.fail("a condition cannot be tested for NULL in SQL", first)
+            if left.kind == ANY:
+                self.not_null(left, first)
             return FLAG
         if self.word() in ("BETWEEN", "IN", "LIKE") or self.word() == "NOT" and self.word(1) in ("BETWEEN", "IN", "LIKE"):
-            self.fits(PLAIN, left, first)
+            self.not_null(left, first)
             self.accept("NOT")
             if self.accept("BETWEEN"):
                 self.plain()
@@ -1243,7 +1274,7 @@ class Reader(_Tokens):
     def subquery(self) -> None:
         """A query inside a condition or value: one column, and no groups."""
         i = self.i
-        if not self.in_sql or self.queries[-1].clause == "ON":
+        if not self.in_sql or self.queries[-1].clause in ("ON", "RETURNING"):
             self.fail("a query is not understood here")
         self.queries[-1].subqueries += 1
         if len(self.query("value")) != 1:
@@ -1252,20 +1283,21 @@ class Reader(_Tokens):
     def additive(self) -> Type:
         first, found = self.i, self.term()
         while self.word() in ("+", "-", "||"):
-            self.fits(PLAIN, found, first)
+            check = (lambda given, at: self.fits(PLAIN, given, at)) if self.word() == "||" else self.not_null
+            check(found, first)
             self.i += 1
             i = self.i
-            self.fits(PLAIN, self.term(), i)
+            check(self.term(), i)
             found = PLAIN
         return found
 
     def term(self) -> Type:
         first, found = self.i, self.factor()
         while self.word() in ("*", "/"):
-            self.fits(PLAIN, found, first)
+            self.not_null(found, first)
             self.i += 1
             i = self.i
-            self.fits(PLAIN, self.factor(), i)
+            self.not_null(self.factor(), i)
             found = PLAIN
         return found
 
@@ -1276,13 +1308,14 @@ class Reader(_Tokens):
             if not _NUMBER.match(self.word()) and self.up[sign - 1:sign] and self.up[sign - 1] in ("+", "-", "*", "/", "||"):
                 self.expected("a number after two operators")
             i = self.i
-            self.fits(PLAIN, self.primary(), i)
+            self.not_null(self.primary(), i)
             return PLAIN
         return self.primary()
 
     def primary(self) -> Type:
         word = self.word()
         if _NUMBER.match(word) or word.startswith("'"):
+            self.check_literal(word)
             self.i += 1
             return PLAIN
         if self.accept("NULL"):
@@ -1305,6 +1338,13 @@ class Reader(_Tokens):
         if self.accept("CASE"):
             return self.case_expression()
         return self.named()
+
+    def check_literal(self, word: str) -> None:
+        if word.startswith("'"):
+            if len(self.literal_text().encode()) - 2 > (4000 if self.in_sql else 32767):
+                self.fail("this text is too long")
+        elif not (value := decimal.Decimal(word)).is_zero() and not -130 <= value.adjusted() <= 125:
+            self.fail(f"{word} is outside the range of NUMBER")
 
     def dated_literal(self, word: str) -> Type:
         self.i += 1
@@ -1354,6 +1394,8 @@ class Reader(_Tokens):
         self.expect("END")
         if found is None or found.kind == ANY:
             self.fail("every result of this CASE is NULL", self.i - 1)
+        if found.kind not in (VALUE, BOOL):
+            self.fail(f"a CASE with a {found.kind} as its result is not understood", self.i - 1)
         return found
 
     def named(self) -> Type:
@@ -1432,9 +1474,12 @@ class Reader(_Tokens):
         if not k or self.word(k) not in ("NEXTVAL", "CURRVAL") or self.word(k + 1) not in ends:
             return False
         schema, rest = self.split_schema([canonical(w) for w in self.raw[self.i:self.i + k:2]])
-        if len(rest) != 1 or self.scope.find(rest[0]) is not None or not any(
-                o.type is ObjectType.SEQUENCE for o in self.world.find(schema, rest[0])):
+        found = self.world.only(schema, rest[0], self.at[self.i]) if len(rest) == 1 else None
+        if found is None or self.scope.find(rest[0]) is not None or found.type is not ObjectType.SEQUENCE:
             self.fail(f"{self.word()} is not a sequence PixelVyne can find")
+        from app.migration.package_ddl import check_sequence
+
+        self.world.once(found.object_id, self.at[self.i], f"sequence {found.name}", lambda: check_sequence(found))
         self.i += k + 1
         return True
 
@@ -1525,8 +1570,11 @@ class Reader(_Tokens):
             if self.word() not in _UNITS:
                 self.expected("YEAR, MONTH, DAY, HOUR, MINUTE or SECOND")
             self.i += 1
+            clock = self.word(-1) in ("HOUR", "MINUTE", "SECOND")
             self.expect("FROM")
-            self.plain()
+            if clock and self.word() == "SYSDATE":
+                self.fail("a DATE has no hour, minute or second for EXTRACT")
+            self.certain()
             self.expect(")")
             return PLAIN
         if word in _SQL_ONLY and not self.in_sql:
@@ -1535,8 +1583,6 @@ class Reader(_Tokens):
         if counts is None:
             return None
         self.i += 1
-        if word == "NULLIF" and self.word(1) == "NULL":
-            self.fail("NULLIF does not take NULL as its first argument")
         self.plain_arguments(word, *counts, first)
         return PLAIN
 
@@ -1565,14 +1611,14 @@ class Reader(_Tokens):
     def table(self, parts: list[str], i: int) -> tuple[IRObject, tuple[str, ...], frozenset[str]]:
         """(object, columns, virtual columns) of an uploaded table or view."""
         schema, rest = (parts[0], parts[1:]) if len(parts) == 2 else (self.schema, parts)
-        found = [o for o in self.world.find(schema, rest[0]) if o.type in (ObjectType.TABLE, ObjectType.VIEW)] \
-            if len(rest) == 1 else []
-        if len(found) != 1:
+        obj = self.world.only(schema, rest[0], self.at[i]) if len(rest) == 1 else None
+        if obj is None or obj.type not in (ObjectType.TABLE, ObjectType.VIEW):
             self.fail(f"{'.'.join(parts).lower()} is not a table or view of the upload", i)
-        obj = found[0]
         what = f"{obj.type.value} {obj.name}"
         if obj.type is ObjectType.TABLE:
-            columns, virtual = self.world.once(obj.object_id, self.at[i], what, lambda: _table_columns(obj.source_code))
+            from app.migration.package_ddl import read_table
+
+            columns, virtual = self.world.once(obj.object_id, self.at[i], what, lambda: read_table(self.world, obj))
             return obj, columns, virtual
         return obj, self.world.once(obj.object_id, self.at[i], what, lambda: read_view(self.world, obj)), frozenset()
 
@@ -1588,7 +1634,7 @@ class Reader(_Tokens):
         after = self.word(2 * len(parts) - 1)
         if after in ("(", ".", "%"):
             return False
-        for query in reversed(self.queries):
+        for level, query in reversed(list(enumerate(self.queries))):
             if len(parts) == 1:
                 found = [s for s in query.sources if parts[0] in s.columns]
                 if len(found) > 1:
@@ -1598,6 +1644,8 @@ class Reader(_Tokens):
                 if found and parts[-1] not in found[0].columns:
                     self.fail(f"{'.'.join(parts).lower()}: there is no such column")
             if found:
+                if level < self.wall or level < len(self.queries) - 2:
+                    self.fail(f"the column {'.'.join(parts).lower()} belongs to a query further out than Oracle surely looks")
                 if not query.in_aggregate:
                     query.used.append((found[0].alias or found[0].table or "", parts[-1]))
                 self.i += 2 * len(parts) - 1
@@ -1754,9 +1802,11 @@ class Reader(_Tokens):
     def from_item(self, query: Query) -> None:
         i = self.i
         if self.accept("("):
-            around, self.queries = self.queries, self.queries[:-1] or [Query()]    # it does not see its neighbours
+            around, wall = self.queries, self.wall
+            self.queries = self.queries[:-1] or [Query()]                          # it does not see its neighbours,
+            self.wall = len(self.queries)                                          # nor surely the queries around
             columns = self.query("rows")
-            self.queries = around
+            self.queries, self.wall = around, wall
             self.expect(")")
             table, named, real = None, tuple(columns), False
         elif self.accept("DUAL"):
@@ -2031,7 +2081,7 @@ def read_specification(world: World, obj: IRObject, source: str, masked: str) ->
     schema = parse_object_id(obj.object_id).schema.upper()
     reader = Reader(world, schema, source, masked)
     name = read_header(reader, body=False)
-    reader.package, reader.package_scope = name, reader.scope
+    reader.package, reader.package_scope, reader.specification = name, reader.scope, True
     while reader.word() not in ("END", ""):
         package_item(reader, public=True)
     package_end(reader, name)

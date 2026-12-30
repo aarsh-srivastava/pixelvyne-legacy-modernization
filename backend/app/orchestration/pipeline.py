@@ -383,6 +383,7 @@ class PipelineEngine:
                             paths = {**more, **paths}
                             for package in packages:
                                 broken.setdefault(package, []).append(obj.object_id)
+                        paths = units.first_use(obj.object_id, paths)
                         failed[obj.object_id] = (status, paths)
                 tell(Stage.OBJECTS, None, len(plan), len(plan))
             # A routine can pass before another one of its package fails: then its pass does not count.

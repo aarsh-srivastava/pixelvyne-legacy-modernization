@@ -206,6 +206,74 @@ FAULTS = {
     "two exceptions of one number": (
         "e1 EXCEPTION; e2 EXCEPTION; PRAGMA EXCEPTION_INIT(e1, -20001); PRAGMA EXCEPTION_INIT(e2, -20001);",
         "BEGIN NULL; EXCEPTION WHEN e1 THEN NULL; WHEN e2 THEN NULL; END;"),
+    # found by the reviews of 1f61937: NULL and conditions in SQL
+    "null as a condition": ("", "SELECT COUNT(*) INTO q FROM {t} WHERE NULL;"),
+    "not null as a condition": ("", "SELECT COUNT(*) INTO q FROM {t} WHERE NOT NULL;"),
+    "null in brackets as a condition": ("", "UPDATE {t} SET {c} = 1 WHERE (NULL);"),
+    "or null": ("", "SELECT COUNT(*) INTO q FROM {t} WHERE {c} = 1 OR NULL;"),
+    "null and": ("", "DELETE FROM {t} WHERE NULL AND {c} = 1;"),
+    "join on null": ("", "SELECT COUNT(*) INTO q FROM {t} x JOIN {t} y ON NULL;"),
+    "case when null in a query": ("", "SELECT CASE WHEN NULL THEN 1 ELSE 2 END INTO q FROM {t};"),
+    "null as an inner condition": ("", "SELECT COUNT(*) INTO q FROM {t} WHERE EXISTS (SELECT 1 FROM {t} WHERE NULL);"),
+    "cursor where null": ("CURSOR c IS SELECT {c} FROM {t} WHERE NULL;", "NULL;"),
+    "condition is null in a query": ("", "SELECT COUNT(*) INTO q FROM {t} WHERE ({c} = 1) IS NULL;"),
+    "condition is not null in a query": ("", "SELECT CASE WHEN ({c} IN (1, 2)) IS NOT NULL THEN 1 END INTO q FROM {t};"),
+    # the third argument of RAISE_APPLICATION_ERROR is a BOOLEAN
+    "error with a number": ("", "RAISE_APPLICATION_ERROR(-20001, 'x', 1);"),
+    "error with a text": ("", "RAISE_APPLICATION_ERROR(-20001, 'x', 'TRUE');"),
+    "error with a record": ("r {t}%ROWTYPE;", "RAISE_APPLICATION_ERROR(-20001, 'x', r);"),
+    "error with a collection": ("TYPE l IS TABLE OF NUMBER; a l;", "RAISE_APPLICATION_ERROR(-20001, 'x', a);"),
+    # BULK COLLECT needs whole numbers as the index
+    "bulk collect by text": ("TYPE m IS TABLE OF NUMBER INDEX BY VARCHAR2(10); a m;", "SELECT {c} BULK COLLECT INTO a FROM {t};"),
+    "bulk fetch by text": ("TYPE m IS TABLE OF NUMBER INDEX BY VARCHAR2(10); a m; CURSOR c IS SELECT {c} FROM {t};",
+                           "OPEN c; FETCH c BULK COLLECT INTO a; CLOSE c;"),
+    "bulk returning by text": ("TYPE m IS TABLE OF NUMBER INDEX BY VARCHAR2(10); a m;",
+                               "DELETE FROM {t} RETURNING {c} BULK COLLECT INTO a;"),
+    # RETURNING
+    "subquery in returning": ("", "UPDATE {t} SET {c} = 1 RETURNING (SELECT 1 FROM dual) INTO q;"),
+    "subquery in a function in returning": ("", "DELETE FROM {t} RETURNING NVL((SELECT 1 FROM dual), 2) INTO q;"),
+    "exists in returning": ("", "DELETE FROM {t} RETURNING CASE WHEN EXISTS (SELECT 1 FROM dual) THEN 1 ELSE 0 END INTO q;"),
+    # records
+    "own record into a row": ("TYPE rt IS RECORD (a NUMBER, b NUMBER); u rt; CURSOR c IS SELECT {c}, {d} FROM {t}; r c%ROWTYPE;",
+                              "r := u;"),
+    "own record as a row argument": (
+        "TYPE rt IS RECORD (a NUMBER, b NUMBER); u rt; CURSOR c IS SELECT {c}, {d} FROM {t}; "
+        "PROCEDURE z (p c%ROWTYPE) IS BEGIN NULL; END;", "z(u);"),
+    "row of other columns": ("CURSOR c IS SELECT {c} FROM {t}; r c%ROWTYPE; CURSOR e IS SELECT {d} FROM {t}; z e%ROWTYPE;", "r := z;"),
+    "null for a record parameter": ("PROCEDURE z (p {t}%ROWTYPE) IS BEGIN NULL; END;", "z(NULL);"),
+    # sizes
+    "char too long for sql": ("", "SELECT LENGTH(CAST({c} AS CHAR(3000))) INTO q FROM {t};"),
+    "varchar2 too long for sql": ("", "SELECT LENGTH(CAST({c} AS VARCHAR2(32767))) INTO q FROM {t};"),
+    "number out of range": ("", "q := 1e200;"),
+    "number too small": ("", "q := 1e-200;"),
+    "text too long for sql": ("", "SELECT LENGTH('" + "a" * 4001 + "') INTO q FROM dual;"),
+    "column_value as an alias": ("", "FOR r IN (SELECT {c} AS COLUMN_VALUE FROM {t}) LOOP NULL; END LOOP;"),
+    "nested_table_id as an alias": ("", "FOR r IN (SELECT {c} NESTED_TABLE_ID FROM {t}) LOOP NULL; END LOOP;"),
+    # not certain without Oracle: refused
+    "to_char of null": ("s VARCHAR2(9);", "s := TO_CHAR(NULL);"),
+    "trunc of null": ("", "q := TRUNC((NULL));"),
+    "nvl of null": ("", "q := NVL(NULL, 1);"),
+    "greatest of null": ("", "q := GREATEST(NULL, NULL);"),
+    "nullif of null in brackets": ("", "q := NULLIF((NULL), 1);"),
+    "coalesce of nulls": ("", "q := COALESCE(NULL, NULL);"),
+    "extract from null": ("", "q := EXTRACT(YEAR FROM NULL);"),
+    "minus null": ("", "q := -NULL;"),
+    "null plus null": ("", "q := NULL + NULL;"),
+    "date plus null": ("", "IF SYSDATE + NULL > SYSDATE THEN NULL; END IF;"),
+    "null times": ("", "q := NULL * 2;"),
+    "null compared with null": ("", "IF NULL = NULL THEN NULL; END IF;"),
+    "null between": ("", "IF NULL BETWEEN 1 AND 2 THEN NULL; END IF;"),
+    "loop to null": ("", "FOR i IN 1..NULL LOOP NULL; END LOOP;"),
+    "null as a bind value": ("", "EXECUTE IMMEDIATE 'BEGIN NULL; END;' USING (NULL);"),
+    "null run as sql": ("", "EXECUTE IMMEDIATE NULL;"),
+    "autonomous twice": ("PRAGMA AUTONOMOUS_TRANSACTION; PRAGMA AUTONOMOUS_TRANSACTION;", "NULL;"),
+    "column from two levels up": (
+        "", "SELECT COUNT(*) INTO q FROM {t} o WHERE EXISTS (SELECT 1 FROM (SELECT x.{c} FROM {t} x WHERE x.{c} = o.{c}) i);"),
+    "column from two queries up": (
+        "", "SELECT COUNT(*) INTO q FROM {t} o WHERE EXISTS (SELECT 1 FROM {t} x WHERE EXISTS "
+            "(SELECT 1 FROM {t} y WHERE y.{c} = o.{c}));"),
+    "varray element deleted": ("TYPE v IS VARRAY(5) OF NUMBER; a v;", "a.DELETE(1);"),
+    "case of records": ("r {t}%ROWTYPE; z {t}%ROWTYPE;", "z := CASE WHEN b THEN r ELSE r END;"),
     "record with a boolean as into target": ("TYPE x IS RECORD (a NUMBER, f BOOLEAN); r x;", "SELECT 1, 2 INTO r FROM dual;"),
 }
 #: Faults of the package itself: (pattern, replacement) on its text, {p} is its name.

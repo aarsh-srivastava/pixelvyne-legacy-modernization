@@ -164,6 +164,10 @@ INVALID_PACKAGES = [
     dict(spec='PROCEDURE good (p_n NUMBER);'),
     dict(spec='PRAGMA NOPE; x y z;'),
     dict(spec='FUNCTION body_in_spec RETURN NUMBER IS BEGIN RETURN 1; END;'),
+    dict(spec='CURSOR c RETURN t%ROWTYPE;', body='CURSOR c RETURN v%ROWTYPE IS SELECT * FROM v;'),
+    dict(spec='CURSOR c (k NUMBER) RETURN t%ROWTYPE;', body='CURSOR c RETURN t%ROWTYPE IS SELECT * FROM t;'),
+    dict(spec='CURSOR c (k NUMBER) RETURN t%ROWTYPE;', body='CURSOR c (k DATE) RETURN t%ROWTYPE IS SELECT * FROM t;'),
+    dict(spec='FUNCTION m RETURN NUMBER; g NUMBER := m;', after='FUNCTION m RETURN NUMBER IS BEGIN RETURN 1; END;'),
     dict(spec='PROCEDURE q(a nope);', after='PROCEDURE q(a nope) IS BEGIN NULL; END;'),
 ]
 VALID_STATEMENTS = [
@@ -178,7 +182,7 @@ VALID_STATEMENTS = [
     "EXECUTE IMMEDIATE 'select 1 from t where id = :1' INTO x USING p_n;",
     'SELECT DISTINCT amt INTO x FROM t ORDER BY amt;',
     'x := x * -1 + (-p_n);',
-    'x := NVL(NULL, 1);',
+    'x := NVL(x, NULL);',
     'x := f(1);',
     'x := f(b => 1, a => 2);',
     'x := f(1, b => 2);',
@@ -213,6 +217,18 @@ VALID_STATEMENTS = [
     'SELECT CAST(id AS VARCHAR2(10)) INTO x FROM t;',
     "SELECT TRUNC(SYSDATE) - DATE '2020-01-01' INTO x FROM dual;",
     'DELETE t WHERE id = 1;',
+    'ns := n_list(1, 2); ns.DELETE; ns.DELETE(1);',
+    'DECLARE TYPE v IS VARRAY(5) OF NUMBER; a v := v(1); BEGIN a.DELETE; END;',
+    'SELECT id BULK COLLECT INTO ns FROM t;',
+    'DECLARE TYPE m IS TABLE OF NUMBER INDEX BY PLS_INTEGER; a m; BEGIN SELECT id BULK COLLECT INTO a FROM t; END;',
+    "RAISE_APPLICATION_ERROR(-20001, 'x', TRUE);",
+    "RAISE_APPLICATION_ERROR(-20001, 'x', x = 1);",
+    'IF (x = 1) IS NULL THEN NULL; END IF;',
+    'SELECT COUNT(*) INTO x FROM t WHERE amt IS NULL OR NVL(amt, 0) = 0;',
+    'DECLARE r t%ROWTYPE; BEGIN FOR k IN (SELECT * FROM t) LOOP r := k; END LOOP; END;',
+    'DECLARE TYPE rt IS RECORD (a NUMBER, b NUMBER, c VARCHAR2(10), d NUMBER); u rt; r t%ROWTYPE; BEGIN u := r; END;',
+    'UPDATE t SET amt = (SELECT MAX(b.amt) FROM t b WHERE b.id = t.id) WHERE id = 1 RETURNING NVL(amt, 0) INTO x;',
+    'SELECT COUNT(*) INTO x FROM (SELECT a.id FROM t a WHERE EXISTS (SELECT 1 FROM t b WHERE b.id = a.id)) i;',
 ]
 VALID_DECLARATIONS = [
     'e EXCEPTION; PRAGMA EXCEPTION_INIT(e, -20001);',
@@ -363,6 +379,142 @@ def test_functions_that_call_each_other_are_not_understood(second):
 def test_a_function_that_calls_itself_is_understood():
     itself = "CREATE FUNCTION down (n NUMBER) RETURN NUMBER IS BEGIN IF n < 1 THEN RETURN 0; END IF; RETURN down(n - 1); END;\n/\n"
     assert GOOD in readiness(itself + package(stmt="x := down(3);")).can_proceed
+
+
+# --- the tables and sequences a package uses
+
+
+def with_ddl(before="", after="", table="", stmt="SELECT u.amount INTO x FROM u;") -> dict[str, str]:
+    """An upload whose package p uses table u and sequence us; ``before`` and ``after`` stand around their CREATE."""
+    return {"a.sql": f"""{before}
+CREATE TABLE u (id NUMBER(6) PRIMARY KEY, amount NUMBER(8,2){table});
+CREATE SEQUENCE us;
+{after}
+""" + package(stmt=stmt)}
+
+
+def good_goes_on(files: dict[str, str]) -> bool:
+    return GOOD in analyse([SourceFile.of(name, text) for name, text in files.items()]).readiness.can_proceed
+
+
+@pytest.mark.parametrize("statement", [
+    "ALTER TABLE u DROP COLUMN amount;", "ALTER TABLE u DROP (amount);", "alter table legacy.u\n  drop column amount\n/",
+    "ALTER TABLE u RENAME COLUMN amount TO total;", "ALTER TABLE u RENAME TO w;", "RENAME u TO w;", "DROP TABLE u;",
+    "DROP TABLE u CASCADE CONSTRAINTS PURGE;", "ALTER TABLE u SET UNUSED (amount);", "ALTER TABLE u MODIFY (amount INVISIBLE);",
+    "ALTER TABLE u ADD (id NUMBER);", "ALTER TABLE u ADD COLUMN extra NUMBER;", "REM it's\nDROP TABLE u;", 'DROP TABLE "U";',
+    "ALTER TABLE u ADD CONSTRAINT c CHECK (id > 0) DROP COLUMN amount;"])
+def test_a_table_that_is_dropped_renamed_or_loses_a_column_stops_the_package(statement):
+    assert not good_goes_on(with_ddl(after=statement))
+    files = with_ddl()
+    assert not good_goes_on({**files, "b.sql": statement})                # nothing says which file runs first
+
+
+def test_the_reason_names_the_statement_that_drops_the_table():
+    report = analyse([SourceFile.of(n, t) for n, t in with_ddl(after="DROP TABLE u;").items()]).readiness
+    assert any("a.sql line 4 has DROP TABLE" in f.detail for f in report.findings if f.object_id == A)
+
+
+def test_other_dropped_objects_stop_the_package():
+    assert not good_goes_on(with_ddl(after="DROP SEQUENCE us;", stmt="x := us.NEXTVAL;"))
+    assert not good_goes_on({"a.sql": package(stmt="x := f(1);") + "DROP FUNCTION f;\n"})
+    assert not good_goes_on({"a.sql": package(stmt="SELECT vid INTO x FROM v;") + "DROP VIEW v;\n"})
+    for what in ("PACKAGE", "PACKAGE BODY"):
+        assert not good_goes_on({"a.sql": package() + f"DROP {what} p;\n"})
+
+
+@pytest.mark.parametrize("statement", [
+    "ALTER TABLE u ADD CONSTRAINT u_ck CHECK (amount > 0);", "ALTER TABLE u ADD PRIMARY KEY (amount);",
+    "ALTER TABLE u ADD (note VARCHAR2(5), CONSTRAINT u_n UNIQUE (note));", "ALTER TABLE u ADD note VARCHAR2(5);",
+    "ALTER TABLE u DROP CONSTRAINT u_ck;", "ALTER TABLE u RENAME CONSTRAINT a TO b;", "ALTER TABLE u MODIFY (amount NOT NULL);",
+    "ALTER TABLE u ENABLE ROW MOVEMENT;", "-- DROP TABLE u;", "PROMPT DROP TABLE u;", "DROP TABLE other;", "DROP INDEX u;",
+    "ALTER TABLE t DROP COLUMN nm;", "COMMENT ON TABLE u IS 'DROP TABLE u;';"])
+def test_other_changes_stop_nothing(statement):
+    assert good_goes_on(with_ddl(after=statement))
+
+
+def test_a_drop_before_the_create_in_the_same_file_stops_nothing():
+    assert good_goes_on(with_ddl(before="DROP TABLE u;\nDROP SEQUENCE us;"))
+
+
+def test_added_columns_count():
+    note = "ALTER TABLE u ADD (note VARCHAR2(5));"
+    assert good_goes_on(with_ddl(after=note, stmt="SELECT note INTO x FROM u;"))
+    assert good_goes_on(with_ddl(after=note, stmt="INSERT INTO u VALUES (1, 2, 'a');"))
+    assert not good_goes_on(with_ddl(after=note, stmt="INSERT INTO u VALUES (1, 2);"))
+    assert not good_goes_on(with_ddl(after="ALTER TABLE u ADD amt NUMBER;",
+                                     stmt="SELECT amt INTO x FROM u JOIN t ON t.id = u.id;"))
+
+
+@pytest.mark.parametrize("table", [
+    ", n NUMBRE(5)", ", n SERIAL", ", n VARCHAR2", ", n VARCHAR2(5000)", ", n NUMBER(50)", ", level NUMBER", ", n NUMBER PRIMARY KEY",
+    ", n NUMBER, PRIMARY KEY (n)", ", UNIQUE (nope)", ", ", ", n NUMBER INVISIBLE", ", n LONG", ", n NUMBER REFERENCES nope (id)",
+    ", n NUMBER REFERENCES t (amt)", ", n NUMBER, FOREIGN KEY (n) REFERENCES t (id, amt)", ", FOREIGN KEY (nope) REFERENCES t (id)",
+    ", n NUMBER, n NUMBER"])
+def test_a_table_that_oracle_would_refuse_stops_the_package(table):
+    assert not good_goes_on(with_ddl(table=table))
+
+
+@pytest.mark.parametrize("table", [
+    ", n NUMBER(*, 2) DEFAULT 0 NOT NULL", ", type VARCHAR2(4000 CHAR)", ", n TIMESTAMP(6) WITH LOCAL TIME ZONE",
+    ", n NUMBER(5) REFERENCES t", ", n NUMBER CONSTRAINT fk REFERENCES legacy.t (id) ON DELETE CASCADE",
+    ", up NUMBER, CONSTRAINT s FOREIGN KEY (up) REFERENCES u (id)",
+    ", n INTERVAL DAY(2) TO SECOND(6)", ", n CLOB, m BLOB, k RAW(16), CHECK (id > 0)", ", n DATE DEFAULT SYSDATE, UNIQUE (id, n)",
+    ", n AS (id * 2)", ", n DOUBLE PRECISION, k INTEGER"])
+def test_an_ordinary_table_stops_nothing(table):
+    assert good_goes_on(with_ddl(table=table))
+
+
+@pytest.mark.parametrize("options, valid", [
+    ("START WITH 10 INCREMENT BY -1 MAXVALUE 10 MINVALUE -99 NOCACHE NOCYCLE ORDER", True), ("CACHE 20 NOMAXVALUE", True),
+    ("INCREMENT BY 0", False), ("FOO", False), ("CACHE 1", False), ("START WITH", False)])
+def test_the_options_of_a_sequence(options, valid):
+    text = package(stmt="x := sq.NEXTVAL;").replace("CREATE SEQUENCE sq;", f"CREATE SEQUENCE sq {options};")
+    assert good_goes_on({"a.sql": text}) is valid
+
+
+def test_a_routine_named_like_a_table_stops_the_package():
+    text = package(stmt="x := u;") + "CREATE FUNCTION u RETURN NUMBER IS BEGIN RETURN 1; END;\n/\n"
+    assert good_goes_on({"a.sql": text})
+    assert not good_goes_on({"a.sql": "CREATE TABLE u (id NUMBER);\n" + text})
+
+
+def test_a_package_variable_that_starts_with_a_value_of_a_stopped_package():
+    """The specification of the other package is broken, so this one does not compile either."""
+    other = "CREATE PACKAGE bad AS k CONSTANT NUMBER := nope; END;\n/\n"
+    assert not good_goes_on({"a.sql": other + package(body="g NUMBER := bad.k;")})
+    assert not good_goes_on({"a.sql": other + package(spec="g NUMBER := bad.k;")})
+
+
+OTHER = """CREATE PACKAGE z AS FUNCTION f RETURN NUMBER; v NUMBER := 1; END;
+/
+CREATE PACKAGE BODY z AS FUNCTION f RETURN NUMBER IS BEGIN RETURN 1; END; END;
+/
+CREATE FUNCTION h RETURN NUMBER IS BEGIN RETURN z.f; END;
+/
+"""
+OWN = "FUNCTION own RETURN NUMBER IS BEGIN RETURN h; END;"
+
+
+@pytest.mark.parametrize("parts", [
+    dict(body="g NUMBER := z.f;"), dict(spec="g NUMBER := z.f;"), dict(spec="g NUMBER := h;"), dict(body="g NUMBER := z.v;"),
+    dict(init="BEGIN good(z.f); "), dict(init="BEGIN good(own); ", after=OWN),
+    dict(body="FUNCTION own RETURN NUMBER; g NUMBER := own;", after=OWN)], ids=str)
+def test_what_runs_when_a_package_is_first_used_stops_all_of_it(parts):
+    """The start values and the BEGIN block of a package run before any of its routines."""
+    broken = OTHER.replace("IS BEGIN RETURN 1; END; END;", "IS BEGIN RETURN nope; END; END;")
+    assert good_goes_on({"a.sql": OTHER + package(**parts)})
+    report = readiness(broken + package(**parts) + CALLER)
+    assert {A, GOOD, PACKAGE, "procedure:legacy.caller"} <= set(report.cannot_proceed)
+    # and when the other routine fails only during the run, before or after this package is converted
+    result = run({"a.sql": OTHER + package(**parts) + CALLER}, stages=FakeStages(fail={"function:legacy.z.f"}))
+    if "z.v" not in str(parts):
+        assert {i for i, s in statuses(result).items() if s == "passed"} & {A, GOOD, "procedure:legacy.caller"} == set()
+
+
+def test_a_routine_that_uses_a_stopped_package_stops_no_other_routine():
+    broken = OTHER.replace("IS BEGIN RETURN 1; END; END;", "IS BEGIN RETURN nope; END; END;")
+    assert good_goes_on({"a.sql": broken + package(stmt="x := z.f;")})
+    assert good_goes_on({"a.sql": broken + package(after=OWN)})
 
 
 # --- a failure found only while converting, deploying or testing

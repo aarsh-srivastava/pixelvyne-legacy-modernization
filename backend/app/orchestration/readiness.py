@@ -152,6 +152,7 @@ def build_readiness(
     locations: Mapping[str, object] | None = None,
     *,
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
+    changes=None,
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -168,7 +169,7 @@ def build_readiness(
         for object_id in unresolved.referenced_by:
             stops.setdefault(object_id, []).append(unresolved.reference)
     # Oracle compiles a package body as one unit: what breaks one routine stops the whole package.
-    checks = check_packages(objects, graph, stops)
+    checks = check_packages(objects, graph, stops, changes)
     for problem in checks.problems:
         obj = by_id[problem.object_id]
         package = obj.package or obj.name

@@ -10,7 +10,8 @@ although Oracle would not compile the body it is in. A list of what Oracle refus
 
 Everything else stops the whole package for a person, with the first place that was not understood. So valid Oracle
 in a form the reader does not know stops the package too: it cannot be told from invalid code. Oracle is never asked.
-Not checked: the types of plain values, privileges, and tables changed by ALTER.
+The tables and sequences it uses are read as strictly (package_ddl), with what the scripts do to them after their CREATE.
+Not checked: the types of plain values and privileges.
 """
 
 from __future__ import annotations
@@ -167,7 +168,7 @@ def _declaration(text: str, start: int, end: int) -> Item:
         return Item("pragma", "", start, end)
     if first in ("TYPE", "SUBTYPE", "CURSOR") and second:
         return Item("cursor" if first == "CURSOR" else "type", _canonical(second), start, end,
-                    implemented="IS" in (w.upper() for w in raw))
+                    implemented="IS" in (w.upper() for w in raw), heading=_heading_end(text, start, end))
     kind = {"CONSTANT": "constant", "EXCEPTION": "exception"}.get(second.upper(), "variable")
     return Item(kind, _canonical(raw[0]), start, end)
 
@@ -214,14 +215,15 @@ def not_a_table(source: str, reference: str) -> bool:
 
 
 def check_packages(objects: Iterable[IRObject], graph: DependencyGraph,
-                   stops: Mapping[str, Iterable[str]]) -> PackageChecks:
+                   stops: Mapping[str, Iterable[str]], changes=None) -> PackageChecks:
     """What breaks each package of the upload. ``stops``: the missing and external references of each object
-    that has some; a package with one is broken already, so its other problems are not listed."""
+    that has some; a package with one is broken already, so its other problems are not listed. ``changes``: what the
+    scripts do to uploaded objects after their CREATE (package_ddl.changes)."""
     objects = list(objects)
     packages = [o for o in objects if o.type is ObjectType.PACKAGE]
     if not packages:
         return PackageChecks()
-    world, by_id = World(objects), {o.object_id: o for o in objects}
+    world, by_id = World(objects, changes), {o.object_id: o for o in objects}
     sections = {p.object_id: _sections(p.source_code) for p in packages}
     for package in packages:
         spec = sections[package.object_id].get("spec")
@@ -268,8 +270,51 @@ def check_packages(objects: Iterable[IRObject], graph: DependencyGraph,
             elif user not in seen and by_id[user].type is not ObjectType.TRIGGER:
                 seen.add(user)
                 invalid.append(user)
+    _first_use(graph, breakers, members, owner, seen, used_at_first(objects, graph, members, sections))
     return PackageChecks(tuple(dict.fromkeys(problems)), members,
                          {p: tuple(sorted(ids)) for p, ids in breakers.items() if ids})
+
+
+def _first_use(graph: DependencyGraph, breakers: dict[str, set[str]], members: Mapping[str, tuple[str, ...]],
+               owner: Mapping[str, str], invalid: set[str], first: Mapping[str, frozenset[str]]) -> None:
+    """The start values and the BEGIN block of a package run before any of its routines: when they use something
+    that is broken, directly or not, no routine of the package works."""
+    uses: dict[str, set[str]] = defaultdict(set)
+    for link in graph.links:
+        uses[link.source].add(link.target)
+    changed = True
+    while changed:
+        changed = False
+        broken = {p for p, ids in breakers.items() if ids}
+        bad = invalid | broken | {m for p in broken for m in members[p]}
+        for package in members.keys() - broken:
+            found = set(first[package])
+            queue = list(found)
+            while queue:
+                node = queue.pop()
+                following = first.get(node, uses[node]) | ({owner[node]} if node in owner else set())
+                queue += following - found
+                found |= following
+            if found & bad:
+                breakers[package] |= {package, *(m for m in first[package] if owner.get(m) == package)}
+                changed = True
+
+
+def used_at_first(objects: Iterable[IRObject], graph: DependencyGraph, members: Mapping[str, Iterable[str]],
+                  sections: Mapping[str, Mapping[str, Section]] | None = None) -> dict[str, frozenset[str]]:
+    """{package id: what its start values and its BEGIN block name}: its own routines, and other objects it uses."""
+    by_id, targets = {o.object_id: o for o in objects}, defaultdict(set)
+    for link in graph.links:
+        targets[link.source].add(link.target)
+    found = {}
+    for package in members:
+        parts = sections[package] if sections is not None else _sections(by_id[package].source_code)
+        pieces = [part.text[i.start:i.end] for part in parts.values() for i in part.items if not i.routine]
+        pieces += [part.text[slice(*part.initialisation)] for part in parts.values() if part.initialisation is not None]
+        names = {_canonical(w.group()).upper() for piece in pieces for w in _words(piece)}
+        found[package] = frozenset(i for i in {*members[package], *targets[package]}
+                                   if i in by_id and by_id[i].name.upper() in names)
+    return found
 
 
 def _same_schema(a: IRObject, b: IRObject) -> bool:
@@ -302,6 +347,10 @@ def _package_problems(world: World, package: IRObject, sections: Mapping[str, Se
 
     if not sections:
         add("the package cannot be read", None, package.name, outside=True)
+        return found
+    if world.changes is not None and package.object_id in world.changes.lost:
+        add(f"the package does not stay as it was created: {world.changes.lost[package.object_id]}", None, package.name,
+            outside=True)
         return found
     if spec is None:
         add(f"the upload has the body of package {package.name} but not its specification, and Oracle compiles no "
@@ -350,9 +399,14 @@ def _check_announced(package: IRObject, spec: Section | None, body: Section | No
         elif not any(words(i) == words(item) for i in same):
             add(f"{what} is declared and implemented with different headings, so Oracle may refuse the body (PLS-00323)",
                 same[0].start, path, same[0])
-    cursors = {i.name for i in body.items if i.kind == "cursor" and i.implemented} if body else set()
+    cursors = {i.name: i for i in body.items if i.kind == "cursor" and i.implemented} if body else {}
     for item in spec.items if spec else ():
-        if item.kind == "cursor" and not item.implemented and item.name not in cursors:
+        if item.kind != "cursor" or item.implemented:
+            continue
+        if item.name in cursors and words(cursors[item.name]) != words(item):
+            add(f"cursor {item.name.lower()} is declared and defined with different headings, so Oracle may refuse the body",
+                cursors[item.name].start, f"{package.name}.{item.name}")
+        if item.name not in cursors:
             add(f"cursor {item.name.lower()} is declared, but no body defines it", item.start, f"{package.name}.{item.name}")
 
 

@@ -21,6 +21,7 @@ from app.contracts import (
     ReadinessReport,
     parse_object_id,
 )
+from app.migration.package_checks import used_at_first
 
 #: Failure codes that may come from invalid Oracle code ("gemini." is dropped first).
 _MAYBE_INVALID = frozenset({"translator_gap", "deploy_failed", "deploy_refused", "refused", "converter_error"})
@@ -52,7 +53,28 @@ class PackageUnits:
         self.members: dict[str, list[str]] = defaultdict(list)
         for member, package in sorted(self.package_of.items()):
             self.members[package].append(member)
+        self.starts: dict[str, list[str]] = defaultdict(list)           # object id -> the packages that start with it
+        for package, used in used_at_first(objects, graph, self.members).items():
+            for object_id in used:
+                self.starts[object_id].append(package)
         self.triggers = {o.object_id for o in objects if o.type is ObjectType.TRIGGER}
+
+    def first_use(self, root: str, paths: dict[str, list[str]]) -> dict[str, list[str]]:
+        """``paths`` from ``root``, and with a package whose start values or BEGIN block use something in them every
+        routine of that package: Oracle runs those before any of its routines."""
+        paths, queue, opened = dict(paths), [root, *paths], set()
+        while queue:
+            node = queue.pop(0)
+            for package in self.starts.get(node, ()):
+                if package in opened:
+                    continue
+                opened.add(package)
+                for member in self.members[package]:
+                    for hit, rest in {member: [member], **self.paths_from(self.graph, member)}.items():
+                        if hit != root and hit not in paths:
+                            paths[hit] = [*paths.get(node, [root]), package, *rest]
+                            queue.append(hit)
+        return paths
 
     def reach(self, root: str) -> tuple[dict[str, list[str]], list[str]]:
         """What else stops when ``root`` failed and its Oracle code may be invalid, each with the path from it;
