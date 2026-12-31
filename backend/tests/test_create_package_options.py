@@ -179,12 +179,22 @@ def test_a_whole_run_of_a_package_with_options():
     ("create or replace package /* 23ai */ if\nnot -- x\n exists", "CREATE PACKAGE BODY"), ("CREATE PACKAGE IF NOT EXISTS", None)])
 @pytest.mark.parametrize("name", ["p", '"P"', "legacy.p"])
 def test_if_not_exists_refuses_the_upload(spec, body, name, options):
-    """The parser takes such a package as one called "if", so nothing of its real header would be known."""
+    """Specification and body forms: every object of the upload stops with it, the package's routines too."""
     text = f"{spec} {name}{options} AS\n  g NUMBER := 1;\n  FUNCTION f RETURN NUMBER;\nEND p;\n/\n"
     if body:
         text += f"{body} {name} AS\n  FUNCTION f RETURN NUMBER IS\n  BEGIN\n    RETURN g;\n  END f;\nEND p;\n/\n"
     with pytest.raises(MigrationInputError, match="IF NOT EXISTS"):
         read(text)
+
+
+@pytest.mark.parametrize("package", [
+    upload().replace("CREATE PACKAGE p", "CREATE PACKAGE IF NOT EXISTS p"),
+    upload().replace("PACKAGE BODY", "PACKAGE BODY IF NOT EXISTS")])
+def test_if_not_exists_stops_the_callers_in_other_files_too(package):
+    caller = "CREATE FUNCTION u RETURN NUMBER IS\nBEGIN\n  RETURN p.f(1);\nEND;\n/\n"
+    assert "IF NOT EXISTS" in package
+    with pytest.raises(MigrationInputError, match="IF NOT EXISTS"):
+        analyse([SourceFile.of("p.sql", package), SourceFile.of("u.sql", caller)])
 
 
 @pytest.mark.parametrize("text", [

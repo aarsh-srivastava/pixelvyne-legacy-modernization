@@ -289,7 +289,7 @@ _PKG_HEADER = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE(?:\s+(BODY)(?![\w$#]))?"
     rf"(?:\s+|(?=\"))(?:{_HEADER_ID}\s*\.\s*)?({_HEADER_ID})"
     r"((?:\"[^\"]*\"|(?!(?<![\w$#])(?:AS|IS)(?![\w$#]))[^;\"])*)(?<![\w$#])(?:AS|IS)(?![\w$#])", re.I)
-#: Oracle 23ai. The parser takes "IF" as the package's name, so its real name, options and variables would be lost.
+#: Oracle 23ai. The parser refuses it too; this finds the half that shares a statement with the other half.
 _PKG_IF_NOT_EXISTS = re.compile(r"\bPACKAGE(?:\s+BODY)?\s+IF\s+NOT\s+EXISTS(?![\w$#])", re.I)
 _ACCESSOR = rf"(?:(?:FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+)?(?:{_HEADER_ID}\s*\.\s*)?{_HEADER_ID}"
 #: The options Oracle takes in a specification. A body takes SHARING only.

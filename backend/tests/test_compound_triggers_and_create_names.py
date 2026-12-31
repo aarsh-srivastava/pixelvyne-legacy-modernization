@@ -139,7 +139,7 @@ def test_objects_with_glued_names_take_part_in_a_run():
     passed(result, "table:legacy.t", "view:legacy.w", "function:legacy.g")
 
 
-@pytest.mark.parametrize("kind", list(BODY))
+@pytest.mark.parametrize("kind", [k for k in BODY if k != "PACKAGE"])       # refused: test_create_package_options.py
 def test_if_not_exists_is_not_the_name(kind):
     objects = parse_sources({"1.sql": DDL + f"CREATE {kind} IF NOT EXISTS thing {BODY[kind]}"})
     assert f"{kind.lower()}:legacy.thing" in {o.object_id for o in objects}
