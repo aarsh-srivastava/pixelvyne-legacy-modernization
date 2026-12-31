@@ -65,7 +65,8 @@ class OracleDialect:
         keys = later_keys(parsed.unread, parsed.objects)
         return Detection(routes=routes, references=references, readiness=readiness,
                          reach=with_unseen_uses(parsed.objects, graph, parsed.joined_words, [key for key, _ in keys]),
-                         changed=changed_by_unread(parsed.unread, parsed.objects, parsed.locations), later_keys=keys,
+                         changed=changed_by_unread(parsed.unread, parsed.objects, parsed.locations, parsed.reenabled_triggers),
+                         later_keys=keys,
                          looser_keys=nullable_unique_keys(parsed.objects))
 
     # 3 ------------------------------------------------------------------ translate

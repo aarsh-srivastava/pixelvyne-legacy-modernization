@@ -6,7 +6,7 @@ import random
 
 import pytest
 
-from app.contracts import Route
+from app.contracts import MigrationInputError, Route
 from app.migration.converter import OracleToPostgresConverter
 from app.orchestration.pipeline import analyse
 from app.orchestration.run_result import routes_for
@@ -317,8 +317,8 @@ def test_only_the_named_trigger_or_table_is_affected():
 def test_an_alter_after_a_missing_slash_is_seen():
     """The statement is part of the text of the unit before it."""
     other = "CREATE OR REPLACE FUNCTION one RETURN NUMBER IS\nBEGIN\n  RETURN 1;\nEND one;\n" + OFF
-    objects = parse_sources({"1.sql": TABLES, "2.sql": trigger(), "3.sql": other})
-    assert "disabled" in routing_reasons(objects)["trigger:legacy.emp_trg"]
+    with pytest.raises(MigrationInputError, match='without a "/"'):
+        parse_sources({"1.sql": TABLES, "2.sql": trigger(), "3.sql": other})
 
 
 def test_a_table_or_column_called_disable_is_not_the_option():
