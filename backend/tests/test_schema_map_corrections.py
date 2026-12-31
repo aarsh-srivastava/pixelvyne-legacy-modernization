@@ -286,7 +286,7 @@ def _record(monkeypatch, tmp_path, schema_map: dict | None, folder: Path = MULTI
     seen = {}
 
     def stop(objects, columns, data, **_kw):          # after sampling: what was read, and from where
-        seen["data"] = data
+        seen["data"], seen["objects"] = data, {o.object_id for o in objects}
         seen["watched"] = m.watched_tables(objects)
         raise _Stop
 
@@ -322,8 +322,58 @@ def test_record_generic_reads_the_scenarios_hr_tables_from_hr(monkeypatch, tmp_p
 
 
 def test_record_generic_without_a_map_keeps_the_single_schema_default(monkeypatch, tmp_path):
+    folder = tmp_path / "twins"
+    folder.mkdir()
+    for name, text in TWIN_TABLES.items():
+        (folder / name).write_text(text, encoding="utf-8")
+    _, seen = _record(monkeypatch, tmp_path, None, folder)
+    assert seen["watched"] == ["employees"]                   # only the upload schema is mapped by default
+
+
+def test_record_generic_skips_routines_using_a_table_that_cannot_be_migrated(monkeypatch, tmp_path, capsys):
+    """Without a map, legacy.employees references HR, which is unmapped: it is not watched, so an answer
+    recorded for a routine using it would silently miss its row changes (28 Dec)."""
     _, seen = _record(monkeypatch, tmp_path, None)
-    assert seen["watched"] == ["employees", "payroll"]        # only the upload schema is mapped by default
+    assert seen["watched"] == []
+    assert "function:legacy.local_count" not in seen["objects"]
+    out = capsys.readouterr().out
+    assert "Not recorded: function:legacy.local_count uses table:legacy.employees" in out
+    assert "hr.employees, in Oracle schema hr, which is not in the project's schema map" in out
+
+
+def test_record_generic_skips_what_reaches_a_table_that_cannot_be_migrated(monkeypatch, tmp_path, capsys):
+    """The run blocks these too, so their answers could never be used (review of PR 58, finding 7): a caller of
+    a routine using emp, what fires a trigger writing it, a %ROWTYPE and a delete that cascades to it."""
+    folder = tmp_path / "indirect"
+    folder.mkdir()
+    (folder / "1.sql").write_text(
+        "CREATE TABLE lone (id NUMBER(4) PRIMARY KEY);\nCREATE TABLE logs (id NUMBER(4) PRIMARY KEY);\n"
+        "CREATE TABLE emp (id NUMBER(4) PRIMARY KEY, x XMLTYPE, l NUMBER(4) REFERENCES lone (id) ON DELETE CASCADE);\n",
+        encoding="utf-8")
+    bodies = {"uses": ("n NUMBER;", "SELECT COUNT(*) INTO n FROM emp;"), "calls": ("n NUMBER;", "n := uses();"),
+              "fires": ("", "INSERT INTO logs (id) VALUES (1);"), "typed": ("n emp%ROWTYPE;", "NULL;"),
+              "purges": ("", "DELETE FROM lone;"), "fine": ("n NUMBER;", "SELECT COUNT(*) INTO n FROM logs;")}
+    (folder / "2.sql").write_text(
+        "CREATE OR REPLACE TRIGGER trg AFTER INSERT ON logs FOR EACH ROW BEGIN INSERT INTO emp (id) VALUES (:NEW.id); "
+        "END;\n/\n" + "".join(f"CREATE OR REPLACE FUNCTION {name} RETURN NUMBER AS {declare} BEGIN {body} RETURN 0; "
+                              "END;\n/\n" for name, (declare, body) in bodies.items()), encoding="utf-8")
+    import oracledb
+
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+    m = _script("record_generic")
+    monkeypatch.setattr(oracledb, "connect", lambda **_kw: _Conn())
+    seen = {}
+
+    def stop(objects, columns, data, **_kw):
+        seen["routines"] = {o.name for o in objects if o.type.value == "function"}
+        raise _Stop
+
+    monkeypatch.setattr(m.generic, "generate", stop)
+    with pytest.raises(_Stop):
+        m.main([str(folder), "-o", str(tmp_path / "out.json")])
+    assert seen["routines"] == {"fine"}
+    out = capsys.readouterr().out
+    assert "Not recorded: function:legacy.calls uses table:legacy.emp (through function:legacy.uses)" in out
 
 
 def test_record_generic_refuses_a_bad_map_before_connecting(monkeypatch, tmp_path, capsys):
@@ -692,7 +742,7 @@ def test_the_m3a_plan_never_creates_a_quoted_case_table_under_its_folded_name():
     assert [t.object_id for t in plan.tables] == ["table:legacy.dept"] and plan.sequences == []
     assert 'declared as "Emp"' in plan.refused["table:legacy.emp"]
     assert 'declared as "EmpSeq"' in plan.refused["sequence:legacy.empseq"]
-    assert plan.refused["table:legacy.pay"] == "references a table that is not created: table:legacy.emp"
+    assert 'references "Emp", a quoted, case-sensitive name' in plan.refused["table:legacy.pay"]
     assert not any(" public.emp " in f" {s} " or "public.empseq" in s for s in plan.statements)
 
 
@@ -810,7 +860,7 @@ def test_tables_whose_foreign_keys_lead_to_a_quoted_table_are_found_directly_or_
 
 def test_a_table_referencing_a_quoted_table_is_missing_with_the_reason_and_never_stops_the_run():
     from app.contracts.schema_defs import ColumnDef, SchemaMigrationResult, SchemaObjectOutcome, TableDef
-    from app.orchestration.pipeline import _not_supported_names
+    from app.orchestration.pipeline import _cannot_migrate
     from app.orchestration.stages import _tables
 
     objects = _fk_objects()
@@ -820,7 +870,7 @@ def test_a_table_referencing_a_quoted_table_is_missing_with_the_reason_and_never
             object_id=i, target_name=i.rsplit(".", 1)[1],
             columns=[ColumnDef(name="id", oracle_type="NUMBER", pg_type="numeric")])) for i in ids])
     with schema_map_in_use({"legacy": "public"}):
-        result, affected = _not_supported_names(present, objects)
+        result, affected = _cannot_migrate(present, objects)
         assert _tables(objects) == ["plain"]          # neither "Emp" nor its referrers are watched
     got = {o.object_id: o for o in result.objects}
     assert affected == {"table:legacy.emp", "table:legacy.ok_t", "table:legacy.ok_t2"}
@@ -1173,7 +1223,7 @@ def test_a_cursor_opened_for_sql_text_goes_to_review_while_quoted_names_are_uplo
                                                  "END;\n/\n"}).objects
         without_quoted = routes_for(plain)
     assert routes["function:legacy.f_x"].value == "review"
-    assert without_quoted["function:legacy.f_x"].value == "gemini"      # no quoted names: unchanged
+    assert without_quoted["function:legacy.f_x"].value == "review"      # since 30 Dec for every upload
 
 
 def test_a_newline_first_string_is_seen():
@@ -1263,11 +1313,14 @@ def test_a_static_cursor_with_no_space_after_for_never_counts(cursor):
 
 
 @pytest.mark.parametrize("statement", [
-    "OPEN rc FOR/*c*/v_sql",                 # the parser deletes the comment: "FORv_sql"
+    "OPEN rc FOR/*c*/v_sql",                 # the parser deleted the comment: "FORv_sql" (now a space)
     "OPEN rc/*c*/FOR v_sql",                 # "rcFOR v_sql"
     "OPEN/*c*/rc FOR v_sql",                 # "OPENrc FOR v_sql"
     "EXECUTE/*c*/IMMEDIATE v_sql",           # "EXECUTEIMMEDIATE v_sql"
     "EXECUTE IMMEDIATE/*c*/v_sql",           # "IMMEDIATEv_sql"
+    "OPEN/*c*/rc/*c*/FOR/*c*/v_sql",         # two comments in one word: missed at 233623f
+    "OPEN rc/*c*/FOR/*c*/v_sql",
+    "EXECUTE/*a*/IMMEDIATE/*b*/v_sql",
     "OPEN \"Rc\"FOR(v_sql)",
     "OPEN\"RC\" FOR v_sql",
 ])
@@ -1293,6 +1346,8 @@ def test_sql_text_counts_when_a_comment_or_quote_leaves_no_space(statement):
     ("BEGIN/*c*/DBMS_OUTPUT.PUT_LINE('done'); END", "v NUMBER;"),
     ("OPEN c FOR SELECT id FROM plain FOR UPDATE; CLOSE c", "c SYS_REFCURSOR;"),
     ("opened_for := 1", "opened_for NUMBER;"),
+    ("OPEN rc_for FOR/*c*/SELECT id FROM plain; CLOSE rc_for", "rc_for SYS_REFCURSOR;"),   # counted at 233623f
+    ("OPEN rc_for/*c*/FOR/*c*/(/*c*/SELECT id FROM plain); CLOSE rc_for", "rc_for SYS_REFCURSOR;"),
 ])
 def test_a_static_or_explicit_cursor_never_counts_however_comments_fall(statement, declare):
     from app.orchestration.human_fix import _quoted_reach
@@ -1316,6 +1371,22 @@ def test_sql_text_counts_with_a_reused_cursor_name_or_a_comment_glued_to_a_keywo
 
     assert _quoted_reach(_with_routine(statement, declare=declare))["function:legacy.f_x"].startswith(
         "has dynamic SQL (")
+
+
+@pytest.mark.parametrize("statement", [
+    "v_sql := /*c*/'DELETE FROM \"Emp\"'/*c*/; EXECUTE IMMEDIATE v_sql",
+    "v_sql := q'[it's -- \"Emp\"]'; EXECUTE IMMEDIATE v_sql",          # unreadable at 233623f (closed)
+    "v_sql := q'{DELETE /* x */ FROM \"Emp\"}'; util_exec(v_sql)",
+])
+def test_a_string_naming_a_quoted_table_still_counts_beside_comments(statement):
+    # remove_comments keeps strings, q-quoted ones included, exactly as written (28 Dec)
+    from app.orchestration.human_fix import _quoted_reach
+    from app.orchestration.run_result import routes_for
+
+    objects = _with_routine(statement)
+    assert _quoted_reach(objects)["function:legacy.f_x"].startswith("has a string naming table:legacy.emp")
+    with schema_map_in_use({"legacy": "public"}):
+        assert routes_for(objects)["function:legacy.f_x"].value == "review"
 
 
 def test_the_cursor_check_stays_linear_on_one_huge_statement():

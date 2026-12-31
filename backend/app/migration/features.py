@@ -40,6 +40,7 @@ from app.migration.allow_list import (
     SYNTAX_WORDS,
     UNRESOLVED,
 )
+from app.migration.sequence_flow import PASSED_ON, passed_on, passed_on_detail
 
 
 class Handling(str, Enum):
@@ -431,6 +432,8 @@ _PATTERNS: list[tuple[str, Handling, re.Pattern, str]] = [
         r"\b(?:MONTHS_BETWEEN|NEXT_DAY|LISTAGG|NVL2|INSTR|SYS_GUID|REGEXP_\w+)\s*\(", re.I),
      "Oracle-only function"),
     # Never converted automatically (D5).
+    ("COMPOUND_TRIGGER", Handling.REVIEW, re.compile(r"\bCOMPOUND\s+TRIGGER\b", re.I),
+     "compound trigger (several timing points in one trigger)"),
     ("DYNAMIC_SQL", Handling.REVIEW, re.compile(r"\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\s*\.", re.I),
      "dynamic SQL (EXECUTE IMMEDIATE / DBMS_SQL)"),
     ("AUTONOMOUS_TRANSACTION", Handling.REVIEW, re.compile(r"\bPRAGMA\s+AUTONOMOUS_TRANSACTION\b", re.I),
@@ -505,6 +508,7 @@ def detect_features(
     references: Iterable[str] | None = None,
     unsupported: Mapping[str, str] | None = None,
     effects: RoutineEffects | None = None,
+    generated: Mapping[str, set[str]] | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -524,6 +528,9 @@ def detect_features(
     ``effects`` says what the uploaded routines and triggers can do (``RoutineEffects(objects)``), to find a
     handler that would undo changes Oracle keeps (``CAUGHT_ERROR_UNDO``, see caught_errors.py). Without it
     a called procedure counts as changing data.
+
+    ``generated`` are the uploaded tables' columns that a sequence fills (``sequence_flow.generated_columns``):
+    code that keeps such a number and passes it on goes to review.
 
     Each finding carries the line of its first occurrence in ``source``.
     """
@@ -565,6 +572,12 @@ def detect_features(
         if match:
             report.add(feature, Handling.REVIEW, detail, *where(match))
 
+    if not report.features & {"DYNAMIC_SQL", "SYSTEM_PACKAGE"} and (runs := runs_sql_text(source)):
+        # OPEN rc FOR v_sql, SYS."DBMS_UTILITY".EXEC_DDL_STATEMENT(v): what it runs is only known when it runs
+        report.add("DYNAMIC_SQL", Handling.REVIEW, f"dynamic SQL ({runs})")
+    kept = passed_on(masked, generated or {})
+    if kept:
+        report.add(PASSED_ON, Handling.REVIEW, passed_on_detail(kept[0]), line_of(masked, kept[1]), kept[0])
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)
@@ -640,7 +653,15 @@ INVOKER_RIGHTS = "INVOKER_RIGHTS"
 QUOTED_NAME = "QUOTED_NAME"
 _QUOTED_HEAD = re.compile(
     r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
-    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(?:\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\"|[\w$#]+)", re.I)
+
+
+def _case_sensitive(owner: str | None, name: str) -> str | None:
+    """The part of a declared name that is quoted and not all upper case: the name itself, else its schema
+    ("Hr"."DEPT" is no table of the schema HR); None when Oracle folds both."""
+    from app.schema.schema_map import quoted_lookalike
+
+    return next((part for part in (name, owner) if part and quoted_lookalike(part)), None)
 
 
 def quoted_case_names(objects: Iterable) -> dict[str, str]:
@@ -648,7 +669,7 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
     case-sensitive name ("Emp", "emp"): to Oracle not EMP. Object ids, test keys, target checks and the
     M3a plan fold names to lower case, so such an object cannot be checked or tested safely: it and
     everything that uses it go to review (17 Dec validation of #53). A quoted upper-case name ("EMP") is
-    EMP, and fine."""
+    EMP, and fine. The same for one in a schema declared so ("Hr"."DEPT"), which gives the schema's name."""
     found: dict[str, str] = {}
     for obj in objects:
         if getattr(obj.type, "value", obj.type) not in ("table", "view", "sequence"):
@@ -657,16 +678,15 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
             head = _QUOTED_HEAD.match(mask_oracle(obj.source_code))
         except ValueError:
             continue
-        if head:
-            inner = head.group(1)[1:-1].replace('""', '"')
-            if inner != inner.upper():
-                found[obj.object_id] = head.group(1)
+        if head and (declared := _case_sensitive(*head.groups())):
+            found[obj.object_id] = declared
     return found
 
 
 _QUOTED_ANYWHERE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
-    r"(TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+    r"(TABLE|VIEW|SEQUENCE)(?:\s+|(?=\"))(?:IF\s+NOT\s+EXISTS(?:\s+|(?=\")))?"
+    r"(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\"|[\w$#]+)", re.I)
 
 
 def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
@@ -683,13 +703,13 @@ def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
         except ValueError:
             continue
         for match in _QUOTED_ANYWHERE.finditer(masked):
-            declared = match.group(3)
-            inner = declared[1:-1].replace('""', '"')
-            if inner == inner.upper():
+            declared = _case_sensitive(match.group(2), match.group(3))
+            if declared is None:
                 continue
             try:
                 schema = normalize_identifier(match.group(2)) if match.group(2) else upload_schema()
-                found[make_object_id(match.group(1).lower(), normalize_identifier(declared), schema=schema)] = declared
+                found[make_object_id(match.group(1).lower(), normalize_identifier(match.group(3)),
+                                     schema=schema)] = declared
             except ValueError:
                 continue
     return found
@@ -702,7 +722,11 @@ def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "
     name = object_id.split(':', 1)[1]
     what = ("it is" if own else f"a string in it (dynamic SQL) names {name}, which is" if how == "names in a string"
             else f"it {how} {name}, which is")
-    return (f"{what} declared as {declared}, a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
+    if declared.strip('"').lower() != name.split(".")[-1]:
+        what += f" in the schema {declared} ({declared}.{name.split('.')[-1]}),"            # the schema is the quoted one
+    else:
+        what += f" declared as {declared},"
+    return (f"{what} a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
             "and test data fold names to lower case, so it cannot check or test this safely: quoted mixed-case "
             "names are not supported yet")
 _INVOKER_RIGHTS = re.compile(r"\bAUTHID\s+CURRENT_USER\b", re.I)
@@ -730,12 +754,13 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
 
 
 #: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
-#: cursor FOR a string or a variable (_opens_for_text). The parser deletes a one-line block comment without
-#: leaving a space (remove_comments), so "EXECUTE/*c*/IMMEDIATE" reaches us as "EXECUTEIMMEDIATE",
-#: "BEGIN/*c*/OPEN" as "BEGINOPEN" and "FOR/*c*/v_sql" as "FORv_sql": all are matched (28 Dec).
+#: cursor FOR a string or a variable (_opens_for_text). The parser used to delete a one-line block comment
+#: without leaving a space, so "EXECUTE/*c*/IMMEDIATE" reached us as "EXECUTEIMMEDIATE", "BEGIN/*c*/OPEN" as
+#: "BEGINOPEN" and "FOR/*c*/v_sql" as "FORv_sql". remove_comments now leaves a space there, and the glued
+#: forms are still matched, so source text glued that way (hand-built, or kept from before) still counts.
 _DYNAMIC_SQL = re.compile(r"EXECUTE\s*IMMEDIATE", re.I)
 
-#: Where a statement can start: after a non-word character, or glued to a keyword a removed comment left
+#: Where a statement can start: after a non-word character, or glued to a keyword a removed comment once left
 #: in front of it (BEGIN/*c*/OPEN, THEN/*c*/DBMS_SQL.PARSE, RETURN/*c*/DBMS_XMLGEN.GETXML).
 _STATEMENT_START = (r"(?:(?<![\w$#])|(?<=BEGIN)|(?<=THEN)|(?<=ELSE)|(?<=LOOP)|(?<=RETURN)|(?<=WHEN)|(?<=AND)"
                     r"|(?<=OR)|(?<=NOT)|(?<=IF))")
@@ -753,7 +778,7 @@ _LOOKAHEAD = 400            # a cursor reference is short: FOR is looked for onl
 def _opens_for_text(masked: str) -> bool:
     """Whether ``masked`` has OPEN cursor FOR something other than a static SELECT / WITH: a string, a
     variable or an expression, with any spacing (FOR v_sql, FOR(v_sql), FOR'...', FOR"V", across line
-    breaks and comments, also where a removed comment glued words: "FORv_sql", "rcFOR v_sql",
+    breaks and comments, also where a removed comment once glued words: "FORv_sql", "rcFOR v_sql",
     "OPENrc FOR", "BEGINOPEN rc FOR"). A FOR standing on its own decides; only without one is a FOR glued
     to a neighbour tried. A FOR inside one word (OPEN c_forecast) and a word that starts with OPEN and holds
     FOR (opened_for) do not count; each would need two removed comments. Linear: each OPEN looks only
@@ -780,7 +805,7 @@ def _opens_for_text(masked: str) -> bool:
 
 #: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
 #: (PL/SQL Web Toolkit), CTX_ (Oracle Text), HTMLDB_ and WWV_ (older APEX); also SYS. and quoted, with the
-#: member called; a letter may be glued in front, which a removed comment leaves after a keyword
+#: member called; a letter may be glued in front, which a removed comment once left after a keyword
 #: (SELECT/*c*/DBMS_XMLGEN..., WHILE/*c*/DBMS_SQL..., DEFAULT/*c*/DBMS_SQL...). Many run SQL text (DBMS_SQL,
 #: DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC, OWA_UTIL.CELLSPRINT,
 #: DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted

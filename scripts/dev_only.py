@@ -63,3 +63,32 @@ def require_non_production(script: str) -> None:
     if not confirmed_non_production(os.getenv("PV_ORACLE_NON_PRODUCTION")):
         print(NON_PRODUCTION_REFUSED.format(script=script))
         raise SystemExit(2)
+
+
+def require_disposable_copy(conn, script: str) -> None:
+    """Stop with exit code 2, before any code runs on ``conn``, unless its schema is marked as a
+    throwaway copy (app/orchestration/source_guard.py): the same check as a live run's."""
+    from app.orchestration.live_engine import LiveRunRefused
+    from app.orchestration.source_guard import require_disposable_copy as check
+
+    try:
+        check(conn)
+    except LiveRunRefused as exc:
+        print(f"{script}: {exc}")
+        raise SystemExit(2) from None
+
+
+def require_oracle_user(script: str) -> None:
+    """Stop with exit code 2, before any Oracle connection, unless ORACLE_USER is a name Oracle could
+    have: the one the scripts connect with (the shell's, or their default, the sample's user) and the
+    one the parser uses (also from .env). The demo engine accepts a placeholder in development; these
+    scripts connect, so they never do."""
+    from app.config import settings
+    from app.upload_schema import require_oracle_user_name
+
+    try:
+        for name in (os.getenv("ORACLE_USER", "legacy"), settings.ORACLE_USER):
+            require_oracle_user_name(name)
+    except ValueError as exc:
+        print(f"{script}: {exc}. Nothing was run on Oracle.")
+        raise SystemExit(2) from None
