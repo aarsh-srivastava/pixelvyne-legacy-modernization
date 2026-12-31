@@ -40,7 +40,6 @@ import re
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 
-import sqlglot
 from sqlglot import exp
 
 from app.migration.postgres_deployer import DeployTarget
@@ -160,6 +159,8 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
         return "text", "text"
     if t == "DATE":
         return "timestamp(0)", "date"
+    # SQLGlot writes TIMESTAMP(p) WITH LOCAL TIME ZONE as TIMESTAMPLTZ(p) when it reads a table's DDL
+    t = re.sub(r"^TIMESTAMPLTZ\s*(\(\s*\d\s*\))?$", lambda m: f"TIMESTAMP{m.group(1) or ''} WITH LOCAL TIME ZONE", t)
     m = re.fullmatch(r"TIMESTAMP\s*(?:\(\s*(\d)\s*\))?(\s+WITH\s+(?:LOCAL\s+)?TIME\s+ZONE)?", t)
     if m:
         base = "timestamptz" if m.group(2) else "timestamp"
@@ -171,6 +172,27 @@ def translate_type(oracle_type: str, column_types: Mapping[str, str] | None = No
     raise ValueError(f"Oracle type {raw} has no rule")
 
 
+#: SQLGlot reads LONG as a whole number and the binary types as other ones: these are taken from the text.
+_AS_WRITTEN = re.compile(r'\s*"?(LONG|BINARY_DOUBLE|BINARY_FLOAT)"?(?![\w$#.])', re.I)
+
+
+def text_for_types(source: str) -> str:
+    """``source`` with comments and strings blanked in place, for column_type_as_written."""
+    from app.migration.features import mask_oracle   # features reads this module's column types
+
+    try:
+        return mask_oracle(source, keep_positions=True)
+    except ValueError:
+        return source
+
+
+def column_type_as_written(column: exp.ColumnDef, text: str) -> str:
+    """The Oracle type of a parsed column. ``text``: the source it was parsed from, through text_for_types."""
+    end = column.this.meta.get("end")
+    written = _AS_WRITTEN.match(text, end + 1) if end is not None else None
+    return written.group(1).upper() if written else column.args["kind"].sql(dialect="oracle")
+
+
 def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
     """{"table.column": Oracle type} from Oracle CREATE TABLE statements.
 
@@ -179,27 +201,18 @@ def column_types_from_ddl(sources: Iterable[str]) -> dict[str, str]:
     hr.employees and finance.employees never overwrite each other (multi-schema uploads, 16 Dec),
     and an unqualified name, which code of the upload schema means, finds only its own schema's table.
     """
+    from app.migration.prepared_target import oracle_tables_by_schema      # which reads this module's type rule
     from app.schema.schema_map import upload_schema
 
     upload = upload_schema()
     columns: dict[str, str] = {}
     for source in sources:
-        try:
-            statements = sqlglot.parse(source, read="oracle")
-        except sqlglot.errors.ParseError:
-            continue
-        for stmt in statements:
-            if isinstance(stmt, exp.Create) and (stmt.kind or "").upper() == "TABLE":
-                schema = stmt.this
-                table = schema.this.name.lower() if isinstance(schema, exp.Schema) else None
-                owner = (schema.this.args.get("db") if isinstance(schema, exp.Schema) else None)
-                owner = owner.name.lower() if owner is not None else upload
-                for col in getattr(schema, "expressions", []):
-                    if table and isinstance(col, exp.ColumnDef) and col.args.get("kind") is not None:
-                        kind = col.args["kind"].sql(dialect="oracle")
-                        columns[f"{owner}.{table}.{col.name.lower()}"] = kind
-                        if owner == upload:
-                            columns[f"{table}.{col.name.lower()}"] = kind
+        for (owner, name), table in oracle_tables_by_schema([source]).items():
+            for column in table.columns.values():
+                if column.oracle_type:
+                    columns[f"{owner}.{name}.{column.name}"] = column.oracle_type
+                    if owner == upload:
+                        columns[f"{name}.{column.name}"] = column.oracle_type
     return columns
 
 

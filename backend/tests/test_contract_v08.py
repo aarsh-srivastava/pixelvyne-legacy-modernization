@@ -73,7 +73,7 @@ def stop(data: dict, object_id: str, code: str = "UNRESOLVED_REFERENCE", blocks=
 
 def test_this_is_contract_0_8_and_the_fixture_round_trips():
     run = load_sample_run()
-    assert CONTRACT_VERSION == run.contract_version == "0.8"
+    assert CONTRACT_VERSION == run.contract_version == "0.11"
     assert MigrationRun.model_validate_json(run.model_dump_json()) == run
 
 
@@ -86,6 +86,9 @@ def test_the_fixture_readiness_report_is_the_sample_as_analysed():
     report = load_sample_run().readiness
     assert len(report.objects) == 16 and report.cannot_proceed == [] and len(report.can_proceed) == 16
     assert [(f.severity, f.code, f.object_id, f.source_file, f.line) for f in report.findings] == [
+        # the seed rows, which PixelVyne does not read (one warning for each table)
+        (Severity.WARNING, FindingCode.ANALYSIS_INCOMPLETE, "table:legacy.departments", "02_seed_data.sql", 4),
+        (Severity.WARNING, FindingCode.ANALYSIS_INCOMPLETE, "table:legacy.employees", "02_seed_data.sql", 10),
         (Severity.WARNING, FindingCode.SEMANTIC_RISK, MONTHLY, "05_procedures.sql", 81),
         (Severity.REVIEW_REQUIRED, FindingCode.UNSUPPORTED_CONSTRUCT, ORG_CHART, "07_views.sql", 9),
     ]

@@ -203,7 +203,8 @@ def test_the_watched_tables_are_by_key_and_only_where_the_map_puts_them():
 
     objects = parse_sources_detailed({"d.sql": DDL}).objects
     with schema_map_in_use(MAP):
-        assert _tables(objects) == ["costs", "employees", "hr.departments", "hr.employees"]
+        # costs references finance.ledger, which the map leaves out: the plan refuses it, so it is not watched
+        assert _tables(objects) == ["employees", "hr.departments", "hr.employees"]
 
 
 def test_key_columns_follow_the_schema_a_routine_reads():

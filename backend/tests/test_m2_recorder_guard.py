@@ -86,7 +86,8 @@ def test_the_recorder_refuses_a_schema_without_the_marker_table_and_reads_nothin
     code, out, conn = _run(monkeypatch, capsys, has_marker=False)
     assert code == 2
     assert "REFUSED" in out and "PV_DISPOSABLE_COPY" in out and "Nothing was run" in out
-    assert [sql for sql, _ in conn.log] == ["SELECT COUNT(*) FROM user_tables WHERE table_name = :t"]
+    [(sql, _)] = conn.log                 # one query, on the list of the schema's tables only
+    assert sql.startswith("SELECT COUNT(*) FROM user_tables WHERE table_name = :t ")
     assert conn.log[0][1] == {"t": "PV_DISPOSABLE_COPY"}
     assert conn.closed
 

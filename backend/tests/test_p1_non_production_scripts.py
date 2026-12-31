@@ -100,6 +100,86 @@ def test_seed_oracle_refuses_before_dropping_or_writing(oracle, monkeypatch, cap
     assert stop.value.code == 2 and touched == [] and oracle == []
 
 
+class SeedConnection:
+    """An Oracle schema for seed_oracle: marked or not, with some objects, in its own schema or another."""
+
+    def __init__(self, marked, objects, elsewhere=False):
+        self.marked, self.objects, self.elsewhere, self.log = marked, objects, elsewhere, []
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_):
+        return False
+
+    def cursor(self):
+        return self
+
+    def commit(self):
+        pass
+
+    def execute(self, sql, **_binds):
+        if "user_tables" in sql:
+            self.answer = int(self.marked)
+        elif "user_objects WHERE object_name" in sql:
+            self.answer = self.objects
+        elif "FROM dual" in sql:
+            self.answer = int(self.elsewhere)
+        else:
+            self.log.append(sql)
+
+    def fetchone(self):
+        return (self.answer,)
+
+
+@pytest.mark.parametrize("marked, objects, elsewhere, allowed", [
+    (True, 20, False, True), (False, 0, False, True), (False, 1, False, False), (False, 0, True, False)])
+@pytest.mark.parametrize("argv", [[], ["--drop"]])
+def test_seed_oracle_never_drops_in_a_schema_that_is_not_known_to_be_a_copy(marked, objects, elsewhere, allowed, argv,
+                                                                          monkeypatch, capsys):
+    monkeypatch.syspath_prepend(str(ROOT / "scripts"))
+    monkeypatch.setenv("PV_ENV", "development")
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+    module, conn = _load("seed_oracle"), SeedConnection(marked, objects, elsewhere)
+    monkeypatch.setattr(module, "connect", lambda: conn)
+    monkeypatch.setattr(module, "seed", lambda *_: conn.log.append("seed") or 0)
+    monkeypatch.setattr(module, "summary", lambda *_: None)
+    monkeypatch.setattr(sys, "argv", ["seed_oracle.py", *argv])
+    assert module.main() == (0 if allowed else 2)
+    if not allowed:
+        assert conn.log == [] and "REFUSED" in capsys.readouterr().out
+        return
+    assert conn.log[:len(module.DROPS)] == module.DROPS and "pv_disposable_copy" in module.DROPS[-1]
+    if not argv:            # marked before anything is loaded, so that a load that stops can be repeated
+        assert conn.log[len(module.DROPS)] == module.MARKER_DDL and conn.log[-1] == "seed"
+
+
+@pytest.mark.parametrize("name", ["run_repair", "run_validation", "run_edge_cases"])
+def test_a_script_stops_at_an_oracle_without_the_marker(name, oracle, monkeypatch, capsys):
+    """Connected, but nothing ran there: the cursor answers the marker's query only."""
+    import contextlib
+
+    import oracledb
+
+    from tests.marked_oracle import MarkerCursor
+
+    class Unmarked(contextlib.nullcontext):
+        def __enter__(self):
+            return self
+
+        def cursor(self):
+            return MarkerCursor(marked=False)
+
+        def close(self):
+            pass
+
+    monkeypatch.setattr(oracledb, "connect", lambda *a, **k: Unmarked())
+    monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
+    monkeypatch.setattr("psycopg.connect", lambda *a, **k: contextlib.nullcontext())
+    assert _run(name, monkeypatch) == 2
+    assert "PV_DISPOSABLE_COPY" in capsys.readouterr().out
+
+
 def test_dry_runs_need_no_confirmation(oracle, monkeypatch, capsys):
     """Paths that never touch Oracle are not gated: seed_oracle --dry-run parses files only."""
     monkeypatch.delenv("PV_ORACLE_NON_PRODUCTION", raising=False)

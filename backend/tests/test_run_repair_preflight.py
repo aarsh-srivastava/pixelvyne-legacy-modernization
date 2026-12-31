@@ -68,6 +68,7 @@ def test_the_calls_report_sits_next_to_the_json_report():
 psycopg = pytest.importorskip("psycopg")
 
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE, ensure_roles  # noqa: E402
+from tests.marked_oracle import MarkerCursor  # noqa: E402
 from tests.target_pg import ADMIN_URL, DEPLOYER_PASSWORD, RUNNER_PASSWORD, _admin_connect  # noqa: E402
 
 
@@ -262,7 +263,7 @@ def test_db_the_preflight_leaves_no_transaction_open(target):
 class _NoOracle:
     @staticmethod
     def connect(**kwargs):
-        return contextlib.nullcontext(types.SimpleNamespace())     # takes call_timeout like a connection
+        return contextlib.nullcontext(types.SimpleNamespace(cursor=MarkerCursor))     # takes call_timeout like a connection
 
 
 @pytest.fixture

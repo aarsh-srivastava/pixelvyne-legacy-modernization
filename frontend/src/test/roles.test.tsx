@@ -15,7 +15,7 @@ const RESULT = sample as unknown as MigrationRun
 const as = (role: Role) => ({ children }: { children: ReactNode }) =>
   <UserContext.Provider value={{ email: 'x@example.test', name: 'X', role, auth_enabled: true } as Me}>{children}</UserContext.Provider>
 const PROJECT = { id: 'p1', name: 'Payroll', file_count: 1, source_dialect: 'oracle', target_dialect: 'postgresql',
-  created_at: '2026-12-07T05:00:00Z' } as Project
+  created_at: '2026-12-07T05:00:00Z', schema_map_state: 'established', schema_map_blocked_reason: null } as Project
 
 afterEach(() => vi.restoreAllMocks())
 
@@ -23,6 +23,8 @@ function mockProject() {
   vi.spyOn(api, 'getProject').mockResolvedValue(PROJECT)
   vi.spyOn(api, 'listFiles').mockResolvedValue([{ id: 'f1', path: 'a.sql', size_bytes: 10, sha256: 'x', uploaded_at: '2026-12-07T05:00:00Z' }] as never)
   vi.spyOn(api, 'listRuns').mockResolvedValue([])
+  vi.spyOn(api, 'getSchemaMap').mockResolvedValue({ schema_map: { legacy: 'public' }, version: 1, state: 'established',
+    blocked_reason: null, upload_schema: 'legacy' })
 }
 
 describe.each([['viewer', false], ['engineer', true], ['admin', true]] as const)('%s', (role, canWrite) => {

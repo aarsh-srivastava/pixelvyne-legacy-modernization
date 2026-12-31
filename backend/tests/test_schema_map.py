@@ -11,7 +11,6 @@ from app.schema.schema_map import (
     MAX_ENTRIES,
     SchemaMapError,
     default_schema_map,
-    effective_schema_map,
     target_for,
     upload_schema,
     validate_schema_map,
@@ -81,9 +80,10 @@ def test_lookups_never_fall_back_to_public():
     assert target_for(schema_map, "finance") is None and target_for(schema_map, "bad name") is None
 
 
-def test_runs_from_before_schema_maps_use_the_default():
-    assert effective_schema_map(None) == {"legacy": "public"}
-    assert effective_schema_map({"legacy": "public", "hr": "h"}) == {"legacy": "public", "hr": "h"}
+def test_there_is_no_helper_that_reads_a_missing_map_as_the_default():
+    import app.schema.schema_map as module
+
+    assert not hasattr(module, "effective_schema_map")          # removed by migration 0007
 
 
 # ------------------------------------------------------------------ API and run snapshots (PostgreSQL)
@@ -100,7 +100,8 @@ def test_a_new_project_starts_with_the_default_map(api):
     project = new_project(api)
     got = api.get(f"/api/v1/projects/{project}/schema-map")
     assert got.status_code == 200
-    assert got.json() == {"schema_map": {"legacy": "public"}, "version": 1, "upload_schema": "legacy"}
+    assert got.json() == {"schema_map": {"legacy": "public"}, "version": 1, "upload_schema": "legacy",
+                          "state": "established", "blocked_reason": None}
 
 
 def test_a_change_is_validated_versioned_and_audited(api, app_db):
@@ -108,7 +109,8 @@ def test_a_change_is_validated_versioned_and_audited(api, app_db):
     put = api.put(f"/api/v1/projects/{project}/schema-map",
                   json={"schema_map": {"LEGACY": "public", "HR": "hr_target"}, "version": 1})
     assert put.status_code == 200, put.text
-    assert put.json() == {"schema_map": {"hr": "hr_target", "legacy": "public"}, "version": 2, "upload_schema": "legacy"}
+    assert put.json() == {"schema_map": {"hr": "hr_target", "legacy": "public"}, "version": 2, "upload_schema": "legacy",
+                          "state": "established", "blocked_reason": None}
     assert api.get(f"/api/v1/projects/{project}/schema-map").json()["version"] == 2
     session, _ = app_db
     with session() as db:
@@ -116,7 +118,8 @@ def test_a_change_is_validated_versioned_and_audited(api, app_db):
                                             AuditEvent.target_id == project).one()
         assert event.target_id == project
         assert event.detail == {"before": {"legacy": "public"}, "after": {"hr": "hr_target", "legacy": "public"},
-                                "version": 2}
+                                "previous_state": "established", "state": "established", "version": 2,
+                                "reason": None}
 
 
 def test_an_invalid_map_is_refused_and_nothing_changes(api):
@@ -127,7 +130,8 @@ def test_an_invalid_map_is_refused_and_nothing_changes(api):
     problems = bad.json()["detail"]["problems"]
     assert any("both map to public" in p for p in problems) and any("x y" in p for p in problems)
     assert api.get(f"/api/v1/projects/{project}/schema-map").json() == {
-        "schema_map": {"legacy": "public"}, "version": 1, "upload_schema": "legacy"}
+        "schema_map": {"legacy": "public"}, "version": 1, "upload_schema": "legacy", "state": "established",
+        "blocked_reason": None}
 
 
 def test_a_change_based_on_a_stale_version_is_refused(api):
