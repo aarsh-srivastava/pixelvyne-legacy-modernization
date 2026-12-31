@@ -31,6 +31,8 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
     case 'running':
       return 'info'
     case 'needs_human':
+    case 'not_run':
+    case 'outcome_unknown':
     case 'open':
     case 'deployed_not_tested':
       return 'warn'
@@ -40,6 +42,19 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
     default:
       return 'muted'
   }
+}
+
+/** Nobody saw the end of the run, or of its commit: the target may hold the tables. Both texts start with fixed words
+ *  (migration_runs.OUTCOME_UNKNOWN, contracts COMMIT_UNKNOWN). */
+export function outcomeUnknown(error?: string | null, problems?: string[] | null): boolean {
+  return Boolean(error?.startsWith('The outcome of this run is not known')
+    || problems?.some((p) => p.startsWith('PostgreSQL did not confirm the commit')))
+}
+
+/** A run's badge. A finished job says only that the engine returned; what the run came to is its outcome. */
+export function shownStatus(job: string, outcome?: string | null, unknown = false): string {
+  if (unknown) return 'outcome_unknown'
+  return job === 'completed' && outcome ? outcome : job
 }
 
 export const STATUS_ORDER: ObjectStatus[] = ['passed', 'passed_needs_review', 'needs_human', 'not_converted', 'error']
@@ -73,6 +88,20 @@ export const NOT_TESTED_LABEL = 'deployed, not tested'
 export const NOT_TESTED_REASON = 'No test ran for this object: it compiled and was deployed, but nothing compared its ' +
   'behaviour with Oracle. Compilation and deployment alone do not establish equivalence.'
 
+// What a stored reason is searched for. The backend writes the same texts (contracts/statuses.py and pipeline.py);
+// backend/tests/test_nullable_unique_keys.py fails when the two sides differ.
+export const SIGN_OFF = 'Needs sign-off: '
+export const TRIGGER_NOTE = '; without what its trigger does: '
+
+/** Why an object has its status. An untested one gets the words above instead of the stored reason, but keeps the part
+ *  that names its triggers that did not pass (contracts/pipeline.py, TRIGGER_NOTE). */
+export function shownReason(o: Pick<ObjectOutcome, 'repair' | 'status' | 'reason'>): string {
+  if (!shownUntested(o)) return o.reason ?? '—'
+  if (o.reason?.startsWith(SIGN_OFF)) return untestedReason(o)   // kept whole, so the trigger is in it
+  const trigger = o.reason?.split(TRIGGER_NOTE)[1]
+  return trigger ? `${NOT_TESTED_REASON} Without what its trigger does: ${trigger}.` : NOT_TESTED_REASON
+}
+
 /** Deployed (a version reached PostgreSQL) without a test of the final version: run.metrics' definition. */
 export function deployedWithoutTest(o: Pick<ObjectOutcome, 'repair'>): boolean {
   const deployed = o.repair?.last_deployed_version != null
@@ -82,4 +111,9 @@ export function deployedWithoutTest(o: Pick<ObjectOutcome, 'repair'>): boolean {
 /** Shown as "deployed, not tested" instead of a pass (needs human and errors keep their own words). */
 export function shownUntested(o: Pick<ObjectOutcome, 'repair' | 'status'>): boolean {
   return deployedWithoutTest(o) && (o.status === 'passed' || o.status === 'passed_needs_review')
+}
+
+/** Why an object shown as untested is not a pass; what PixelVyne did not read is said first (as the HTML report). */
+export function untestedReason(o: Pick<ObjectOutcome, 'reason'>): string {
+  return o.reason?.startsWith(SIGN_OFF) ? `${o.reason} ${NOT_TESTED_REASON}` : NOT_TESTED_REASON
 }

@@ -27,7 +27,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict, deque
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
 from dataclasses import dataclass, field
 from typing import Iterable
 
@@ -179,54 +179,67 @@ def _find_cycles(
     nodes: set[str],
     edges: set[tuple[str, str]],
 ) -> tuple[tuple[str, ...], ...]:
-    """Find strongly connected components using Tarjan's algorithm."""
+    """Find strongly connected components using Tarjan's algorithm.
+
+    Without recursion: a chain of dependencies can be longer than Python's call stack. ``path`` holds the
+    nodes being visited, each with the neighbours it has still to look at.
+    """
 
     adjacency: dict[str, list[str]] = defaultdict(list)
 
-    for dependent, dependency in edges:
+    for dependent, dependency in sorted(edges):
         adjacency[dependency].append(dependent)
 
-    index = 0
     indices: dict[str, int] = {}
     lowlinks: dict[str, int] = {}
     stack: list[str] = []
     on_stack: set[str] = set()
     components: list[tuple[str, ...]] = []
+    path: list[tuple[str, Iterator[str]]] = []
 
-    def strong_connect(node: str) -> None:
-        nonlocal index
-
-        indices[node] = index
-        lowlinks[node] = index
-        index += 1
-
+    def enter(node: str) -> None:
+        indices[node] = lowlinks[node] = len(indices)
         stack.append(node)
         on_stack.add(node)
+        path.append((node, iter(adjacency.get(node, ()))))
 
-        for neighbor in adjacency[node]:
-            if neighbor not in indices:
-                strong_connect(neighbor)
-                lowlinks[node] = min(lowlinks[node], lowlinks[neighbor])
-            elif neighbor in on_stack:
-                lowlinks[node] = min(lowlinks[node], indices[neighbor])
+    for start in sorted(nodes):
+        if start not in indices:
+            enter(start)
 
-        if lowlinks[node] == indices[node]:
-            component: list[str] = []
+        while path:
+            node, neighbors = path[-1]
+            entered = False
 
-            while True:
-                member = stack.pop()
-                on_stack.remove(member)
-                component.append(member)
-
-                if member == node:
+            for neighbor in neighbors:
+                if neighbor not in indices:
+                    enter(neighbor)
+                    entered = True
                     break
+                if neighbor in on_stack:
+                    lowlinks[node] = min(lowlinks[node], indices[neighbor])
 
-            if len(component) > 1 or (node, node) in edges:
-                components.append(tuple(sorted(component)))
+            if entered:
+                continue
 
-    for node in sorted(nodes):
-        if node not in indices:
-            strong_connect(node)
+            path.pop()
+            if path:
+                parent = path[-1][0]
+                lowlinks[parent] = min(lowlinks[parent], lowlinks[node])
+
+            if lowlinks[node] == indices[node]:
+                component: list[str] = []
+
+                while True:
+                    member = stack.pop()
+                    on_stack.remove(member)
+                    component.append(member)
+
+                    if member == node:
+                        break
+
+                if len(component) > 1 or (node, node) in edges:
+                    components.append(tuple(sorted(component)))
 
     return tuple(sorted(components))
 
@@ -367,15 +380,19 @@ def _place(reference: str, own_schema: str) -> tuple[str, str]:
 def _typed_links(objects_by_id: dict[str, IRObject], edge_pairs: set[tuple[str, str]]) -> tuple[Link, ...]:
     """Each edge as one or more typed links (a table both read and written gives two)."""
     links = []
+    places: dict[str, tuple[tuple[str, set[tuple[str, str]]], ...]] = {}      # read and written, once per object
     for dependent, dependency in sorted(edge_pairs):
         obj, target = objects_by_id[dependent], objects_by_id[dependency]
         if target.type in (ObjectType.FUNCTION, ObjectType.PROCEDURE):
             kinds = ["calls"]
         elif target.type in (ObjectType.TABLE, ObjectType.VIEW):
             # by schema and name: hr.employees written is not legacy.employees read (multi-schema uploads)
-            own, place = parse_object_id(obj.object_id).schema, parse_object_id(target.object_id)
-            kinds = [kind for kind, names in (("reads", obj.reads_tables), ("writes", obj.writes_tables))
-                     if (place.schema, place.name) in {_place(n, own) for n in names}] or ["references"]
+            if dependent not in places:
+                own = parse_object_id(obj.object_id).schema
+                places[dependent] = tuple((kind, {_place(n, own) for n in names}) for kind, names in
+                                          (("reads", obj.reads_tables), ("writes", obj.writes_tables)))
+            place = parse_object_id(target.object_id)
+            kinds = [kind for kind, used in places[dependent] if (place.schema, place.name) in used] or ["references"]
         else:
             kinds = ["references"]
         links.extend(Link(dependent, dependency, kind) for kind in kinds)
