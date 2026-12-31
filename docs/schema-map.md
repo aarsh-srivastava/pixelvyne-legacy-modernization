@@ -180,7 +180,8 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   or each table the key may mean as an unresolved reference.
   A table with an unsupported column type, and one that references it, gets a `REVIEW_FEATURE` finding
   (`UNSUPPORTED_TABLE`). A table or view is not stopped only because its trigger is: the trigger and the code that
-  fires it are.
+  fires it are. That includes a compound trigger (always `COMPOUND_TRIGGER`, for review) and an `INSTEAD OF`
+  trigger on a nested table of a view.
 * **What a set-aside table blocks** is more than the objects that name it (`app/migration/table_reach.py`): a
   routine with a variable or parameter of type `emp.sal%TYPE` or `emp%ROWTYPE`; one that deletes from, or
   changes the key of, a table that `emp` references, also through a view, a trigger or several `ON DELETE
@@ -188,15 +189,17 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   brackets, with no space before a quoted name); and everything that uses those. An object that **fails in the
   run** blocks by the same rules, so a routine that can fire a failed trigger only through a cascade, a view, a
   package or another routine never passes. A `FROM` clause is not parsed form by form: a name in it that could
-  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. The
-  conversion order follows these links too, because a failure can stop only what comes after it; the impact
+  be the table counts, and when it cannot be told which column a statement changes, the routine is blocked. A
+  column, alias or longer name that only looks like the table (`status` in a select list, `ON` or `USING`; `dual`
+  beside a table `d`) does not count, except in code where removing a comment joined two words (`d/*c*/ual`), which
+  is read the wider way. The conversion order follows these links too, because a failure can stop only what comes after it; the impact
   analysis keeps the parser's.
 * **Cycles**: tables whose foreign keys reference each other (`dept` and `emp`) and everything that uses them
   are checked and converted like any other. Routines or triggers that need each other cannot all come after what
   they need: one that passed before another member of its cycle failed ends `needs_human`, with its evidence. Once that
   member is fixed, the fix check tests it again and counts the result.
 * **Constraints** are read wherever the upload declares them: in `CREATE TABLE`, on a column or on their own, named
-  or not; in `ALTER TABLE ... ADD` and `MODIFY (c NOT NULL)`; and as `CREATE UNIQUE INDEX`; also in another file,
+  or not; in `ALTER TABLE ... ADD` and `MODIFY`; and as `CREATE UNIQUE INDEX`; also in another file,
   before the table, or beside PL/SQL. A run compares each with the prepared target and creates none. One missing
   there, and one Oracle does not have, is a difference that stops the run.
   * A `CHECK` is compared by what it allows, however it is written: numbers and texts with a column of that kind, two
@@ -214,8 +217,17 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   * SQL*Plus commands between the statements (`REM`, `PROMPT`, `SET`) are not read as SQL.
   * An `ALTER TABLE` that names no schema means the upload schema's table. When there is none, a table of that name in
     another schema needs a person.
-  * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. A
-    column added or changed by `ALTER TABLE` without a constraint is not read; the table then needs a sign-off (below).
+  * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. The
+    order of a table's columns is not compared.
+* **Columns** that `ALTER TABLE ... ADD` adds and `MODIFY` changes (type, default, `NOT NULL`, keys and `CHECK`s written on
+  them) are part of the table, wherever in the upload they stand, one or several, also beside a constraint. The target
+  is compared with the table as it is after them. An `ALTER TABLE` is taken to run after the `CREATE TABLE`.
+  * The **table** needs a person, and only what uses it waits, when a clause beside such a column is not read (`DROP
+    COLUMN`, a partition, `ENABLE ROW MOVEMENT`), for `MODIFY (c NULL)`, for a column that is added twice, changed but
+    declared nowhere, given two types or defaults by several statements, or also dropped or renamed; and for
+    everything that also needs one in a `CREATE TABLE` (identity, a type without a rule, a quoted mixed-case name).
+  * An `ALTER TABLE` before its `CREATE TABLE` in the same file differs from the upload: an older table may be meant.
+  * An `ALTER TABLE` that only does something else (`DROP COLUMN`, a partition) is not read here; the table then needs a sign-off (below).
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
@@ -290,6 +302,13 @@ are written by hand there (no live Oracle runs are authorised).
   * When a statement of the second kind names no object that can be read, the upload is refused.
   * What depends on such an object, in any way that would block it had the object failed, is still converted and
     tested, and also ends `passed_needs_review` at best, naming the object. Everything else is untouched.
+* **A unique key of several columns that can hold NULL never ends plain `passed`** (`app/migration/null_uniqueness.py`).
+  With `UNIQUE (a, b)`, Oracle refuses a second `(1, NULL)`; PostgreSQL accepts it, because no NULL equals another.
+  `NULLS NOT DISTINCT` is no way out: it also refuses a second `(NULL, NULL)`, which Oracle accepts. So the table, and
+  what depends on it, ends `passed_needs_review` at best, with a reason that names the key and its nullable columns. It
+  holds for constraints and unique indexes, inside or outside the `CREATE TABLE`; not for a key of one column, nor when
+  every column is `NOT NULL`, in the primary key or has `CHECK (... IS NOT NULL)`. A difference in the target still ends
+  `needs_human`.
 * **An unclear end of a statement refuses the upload**, with the file and line: code after a PL/SQL unit without
   a line with only `/` between them, another statement or a SQL*Plus command at the start of a line after SQL
   without its `;`, a string or comment that is never closed, and a `CREATE` that would be lost for another
@@ -341,11 +360,11 @@ detail:
 * SQL run from text is handled conservatively, because a name built at run time (`'"Em' || 'p"'`,
   `CHR(34) || 'Emp' || CHR(34)`) cannot be ruled out. A routine counts as able to run SQL given as text when
   it has `EXECUTE IMMEDIATE`, `OPEN cursor FOR` a string or a variable (with or without space after `FOR`:
-  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including one comment with
-  no space around it, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE` or `BEGIN/*c*/OPEN`; two comments inside
-  one word, such as `OPEN/*c*/rc/*c*/FOR/*c*/v_sql`, are not recognised. `FOR` is looked for up to about 600
-  characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor whose name
-  ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
+  `FOR v_sql`, `FOR(v_sql)`, `FOR'...'`, also across a line break or a comment, including comments with no
+  space around them, such as `FOR/*c*/v_sql`, `EXECUTE/*c*/IMMEDIATE`, `BEGIN/*c*/OPEN` or
+  `OPEN/*c*/rc/*c*/FOR/*c*/v_sql` (the parser reads each comment as a separator). `FOR` is looked for up to
+  about 600 characters after `OPEN`, with whitespace and line breaks counted as one space. An explicit cursor
+  whose name ends in `FOR` and that is opened with arguments (`OPEN c_for(1)`) also counts: a cautious refusal), or a call into a package with one of
   the prefixes Oracle uses for its own packages: `DBMS_`, `APEX_`, `UTL_`, `OWA_`, `CTX_`, `HTMLDB_`, `WWV_`
   (also written with `SYS.` in front, or quoted; a local package with such a name counts too). A package
   qualified by another owner is **not** recognised (`XDB.DBMS_XMLSCHEMA`, `FLOWS_030000.WWV_FLOW_...`; an owner
@@ -360,8 +379,7 @@ detail:
   `SIMPLE_SQL_NAME`, `QUALIFIED_SQL_NAME`). Any other package or member, such as
   `DBMS_UTILITY.EXEC_DDL_STATEMENT` or `ANALYZE_SCHEMA`, counts until it is examined. A static
   `OPEN cursor FOR SELECT` / `WITH` (with any brackets, comments or line breaks, also for a cursor named like
-  `rc_for`) does not count; only a comment glued between such a name and `SELECT` (`OPEN rc_for FOR/*c*/SELECT`)
-  makes it count, a cautious refusal.
+  `rc_for`, and also with a comment and no space around it: `OPEN rc_for FOR/*c*/SELECT`) does not count.
   In every upload, with or without a quoted name, such a routine also stops for a person, with everything that
   uses it (`DYNAMIC_SQL`): nothing here can know what the text will do.
 * a string naming the object also counts: its declared name (`"Emp"`) for routing, and the name quoted or

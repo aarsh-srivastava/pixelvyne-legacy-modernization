@@ -54,7 +54,7 @@ def unread(text: str) -> list[tuple[str, int]]:
     ("CREATE SOMETHING NEW emp;", "CREATE SOMETHING"),
     ("GRANT SELECT ON emp TO bob;", "GRANT"),
     ("REVOKE SELECT ON emp FROM bob;", "REVOKE"),
-    ("ALTER TABLE emp ADD x NUMBER;", "ALTER TABLE"),
+    ("ALTER TABLE emp DROP COLUMN x;", "ALTER TABLE"),
     ("ALTER TRIGGER trg DISABLE;", "ALTER TRIGGER"),
     ("ALTER SESSION SET CURRENT_SCHEMA = other;", "ALTER SESSION"),
     ("COMMENT ON TABLE emp IS 'it''s; a test';", "COMMENT ON TABLE"),
@@ -247,11 +247,11 @@ def test_a_text_that_never_ends_inside_a_read_object_refuses_the_upload_too():
 # ================================================================== 4. the findings
 
 def test_each_finding_stands_on_the_statement_and_on_the_object_it_names():
-    found = findings(EMP + F, "\nCREATE INDEX i ON legacy.emp (n);\nALTER TABLE \"EMP\" ADD (x NUMBER);\n"
+    found = findings(EMP + F, "\nCREATE INDEX i ON legacy.emp (n);\nALTER TABLE \"EMP\" DROP (x);\n"
                               "GRANT EXECUTE ON f TO bob;\nCOMMENT ON COLUMN emp.n IS 'x';\nCREATE TYPE t AS OBJECT (a NUMBER);\n/\n")
     assert [(f.object_id, f.source_file, f.line, f.text) for f in found] == [
         ("table:legacy.emp", "2.sql", 2, "CREATE INDEX i ON legacy.emp (n);"),
-        ("table:legacy.emp", "2.sql", 3, 'ALTER TABLE "EMP" ADD (x NUMBER);'),
+        ("table:legacy.emp", "2.sql", 3, 'ALTER TABLE "EMP" DROP (x);'),
         ("function:legacy.f", "2.sql", 4, "GRANT EXECUTE ON f TO bob;"),
         ("table:legacy.emp", "2.sql", 5, "COMMENT ON COLUMN emp.n IS '...';"),
         ("table:legacy.emp", "2.sql", 6, "CREATE TYPE t AS OBJECT (a NUMBER);"),
@@ -398,9 +398,9 @@ def test_the_known_rest_of_a_command_gives_no_warning(text):
 
 
 @pytest.mark.parametrize("text, lost", [
-    (EMP + "SET ECHO OFF; ALTER TABLE emp ADD (z NUMBER);\n", [("ALTER TABLE", 2)]),
+    (EMP + "SET ECHO OFF; ALTER TABLE emp DROP (z);\n", [("ALTER TABLE", 2)]),
     (EMP + "SET SQLPROMPT 'a;b'\n", []),
-    (EMP + "COMMIT\nALTER TABLE emp ADD (z NUMBER);\n", [("ALTER TABLE", 3)]),
+    (EMP + "COMMIT\nALTER TABLE emp DROP (z);\n", [("ALTER TABLE", 3)]),
     (EMP + "COMMIT nonsense;\n", [("COMMIT", 2)]),
     (EMP + "ROLLBACK TO SAVEPOINT a;\nSAVEPOINT b;\nSET TRANSACTION READ ONLY;\nCOMMIT COMMENT 'x';\n", []),
     ("\ufeff" + EMP, []),

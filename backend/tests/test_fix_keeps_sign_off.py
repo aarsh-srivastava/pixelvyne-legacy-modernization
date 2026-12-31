@@ -5,7 +5,7 @@ from tests.test_failed_trigger_and_cycles import CALLS, RECALC, TRG, fixed
 
 @pytest.mark.parametrize("code, cause, other", [
     (CALLS + "ALTER FUNCTION a COMPILE PLSQL_CCFLAGS = 'x:1';\n", "function:legacy.b", "function:legacy.a"),
-    (RECALC + "ALTER TABLE lone ADD x NUMBER;\n", TRG, "procedure:legacy.recalc"),
+    (RECALC + "ALTER TABLE lone DROP COLUMN x;\n", TRG, "procedure:legacy.recalc"),
     (CALLS + "EXEC anything\n", "function:legacy.b", "function:legacy.a")], ids=["calls", "trigger", "exec"])
 def test_a_withdrawn_pass_keeps_its_sign_off(code, cause, other):
     result, check, retested = fixed(code, {cause}, cause)

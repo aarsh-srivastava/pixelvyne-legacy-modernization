@@ -77,6 +77,8 @@ class Detection:
     changed: Mapping[str, str] = field(default_factory=dict)
     #: The foreign keys that such statements give a table: ((migration.table_reach.LaterKey, the statement), ...).
     later_keys: tuple[tuple[Any, str], ...] = ()
+    #: table id -> its unique keys that PostgreSQL checks in another way, in words: the same limit as ``changed``.
+    looser_keys: Mapping[str, str] = field(default_factory=dict)
     reach: Any = None                      # parsers.dependency_analyzer.DependencyGraph
 
 

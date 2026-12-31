@@ -57,7 +57,7 @@ from app.migration import check_rules
 from app.migration.compat import COMPAT_SCHEMA, HELPERS
 from app.migration.features import mask_oracle
 from app.migration.plsql_translator import column_type_as_written, text_for_types, translate_type
-from app.migration.table_constraints import Constraint, Item, tables_meant, upload_statements
+from app.migration.table_constraints import Change, Constraint, Item, tables_meant, upload_statements
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
 from app.migration.target_settings import settings_problems
 
@@ -319,6 +319,9 @@ def _foreign_key(key: Constraint) -> OracleForeignKey:
                             key.deferrable, key.initially_deferred, not key.not_validated)
 
 
+_NO_TYPE = "it is declared without a type (Oracle takes it from the key it references or from its expression)"
+
+
 @lru_cache(maxsize=4096)
 def _declaration(text: str) -> tuple[str, str | None, tuple[str, ...]]:
     """(type, default, what has no rule) of a column's declaration after its name, its constraints taken out."""
@@ -334,7 +337,7 @@ def _declaration(text: str) -> tuple[str, str | None, tuple[str, ...]]:
     item = items[0] if isinstance(items[0], exp.ColumnDef) else exp.ColumnDef(this=items[0])
     found, default = [], None
     if item.args.get("kind") is None:
-        found.append("it is declared without a type (Oracle takes it from the key it references or from its expression)")
+        found.append(_NO_TYPE)
     for constraint in item.args.get("constraints") or []:
         kind = constraint.args.get("kind")
         clause = constraint.sql(dialect="oracle")
@@ -394,15 +397,17 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
     tables: dict[tuple[str, str], OracleTable] = {}
     stored: dict[tuple[str, str], tuple[str, str]] = {}          # the name as Oracle stores it -> its key
     given: dict[tuple[str, str], list[Constraint]] = {}
-    changes, enabled = [], set()
-    for made in upload_statements(sources):
+    columns: dict[tuple[str, str], tuple[list[Change], set[str]]] = {}
+    changes, created, enabled = [], {}, set()
+    for number, made in enumerate(upload_statements(sources)):
         for statement in made:
             if statement.kind != "table":
-                changes += [statement] if statement.kind in ("alter", "index") else []
+                changes += [(number, statement)] if statement.kind in ("alter", "index") else []
                 continue
             owner, name = statement.table if len(statement.table) == 2 else (upload, statement.table[0])
             key = (_plain(owner), _plain(name))
             stored[oracle_canonical(owner), oracle_canonical(name)] = key
+            created[key] = number, statement.start
             table = tables.setdefault(key, OracleTable(key[1], quoted_case=_quoted_case(owner) or _quoted_case(name)))
             table.without_rule += statement.problems + _tail_problem(statement.tail)
             given.setdefault(key, []).extend(statement.constraints)
@@ -413,22 +418,58 @@ def oracle_tables_by_schema(sources: Iterable[str]) -> dict[tuple[str, str], Ora
                 if twin := table.columns.get(column.name):
                     column = replace(column, without_rule=twin.without_rule + column.without_rule)
                 table.columns[column.name] = column
-    for statement in changes:                                    # wherever they stand: also before their table
+    for number, statement in changes:                            # wherever they stand: also before their table
         for place in tables_meant(statement, stored):
             key = stored[place]
-            if len(statement.table) == 1 and key[0] != upload and (statement.constraints or statement.problems):
+            if len(statement.table) == 1 and key[0] != upload and statement.says_something:
                 tables[key].without_rule.append(
-                    f"a statement changes the constraints of {_plain(statement.table[0])} without naming its schema, and the "
+                    f"a statement changes {_plain(statement.table[0])} without naming its schema, and the "
                     f"upload schema has no such table, so {'.'.join(key)} may be meant")
             tables[key].without_rule += statement.problems
             enabled |= {key} if statement.enables else set()
             given[key] += statement.constraints
+            if statement.changes and created[key][0] == number and statement.start < created[key][1]:
+                tables[key].without_rule.append("an ALTER TABLE changes its columns before its CREATE TABLE, so an older table "
+                                                "of this name may be meant")
+            added, gone = columns.setdefault(key, ([], set()))
+            added += statement.changes
+            gone |= {_plain(name) for name in statement.gone}
+    for key, (added, gone) in columns.items():
+        _change_columns(tables[key], added, gone)
     for key, constraints in given.items():
         _constrain(tables[key], constraints)
         if key in enabled and any(not k.validated for k in tables[key].foreign_keys):
             tables[key].without_rule.append("it has a NOVALIDATE foreign key and an ALTER TABLE ... ENABLE CONSTRAINT, which also "
                                             "validates: PixelVyne cannot tell which state the key ends in")
     return tables
+
+
+def _change_columns(table: OracleTable, changes: list[Change], gone: set[str]) -> None:
+    """Gives ``table`` the columns that ALTER TABLE statements add, then what they change. The order of an upload's
+    files is not known, so what depends on it is left for a person: two different types or defaults for one column,
+    and a column that is also dropped or renamed (``gone``)."""
+    said: dict[tuple[str, str], str] = {}
+    for change in sorted(changes, key=lambda c: c.word != "ADD"):
+        column = _column(change.item, False)
+        name, old = column.name, table.columns.get(column.name)
+        if change.word == "ADD":
+            if old is not None:
+                table.without_rule.append(f"its column {name} is declared more than once")
+            else:
+                table.columns[name] = column
+            continue
+        if old is None:
+            table.without_rule.append(f"ALTER TABLE ... MODIFY names {name}, which no statement declares")
+            continue
+        for what, value in (("type", column.oracle_type), ("default", column.default)):
+            if value and said.setdefault((name, what), value) != value:
+                table.without_rule.append(f"its column {name} is given two {what}s by ALTER TABLE: PixelVyne cannot tell which "
+                                          "comes last")
+        table.columns[name] = replace(old, oracle_type=column.oracle_type or old.oracle_type,
+                                      default=old.default if column.default is None else column.default,
+                                      without_rule=old.without_rule + tuple(t for t in column.without_rule if t != _NO_TYPE))
+    if both := sorted(gone & {_plain(c.item.name) for c in changes}):
+        table.without_rule.append(f"ALTER TABLE statements give and also drop or rename its column {', '.join(both)}")
 
 
 def _constrain(table: OracleTable, constraints: list[Constraint]) -> None:
@@ -444,7 +485,7 @@ def _constrain(table: OracleTable, constraints: list[Constraint]) -> None:
         columns = tuple(map(_plain, constraint.columns))
         shown = f"{constraint.kind.upper().replace('_', ' ')} ({constraint.text or ', '.join(columns)})"
         if unknown := [c for c in columns if c not in table.columns]:
-            table.without_rule.append(f"its constraint {shown} names {', '.join(unknown)}, which its CREATE TABLE does not declare")
+            table.without_rule.append(f"its constraint {shown} names {', '.join(unknown)}, which no statement declares")
             continue
         if constraint.not_validated and constraint.kind != "foreign":
             table.not_validated.append(shown)

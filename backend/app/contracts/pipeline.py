@@ -417,8 +417,8 @@ class RunStatus(str, Enum):
     FAILED = "failed"         # 0.11: creating the tables or copying the rows began and was rolled back: nothing converted
 
 
-#: The contracts whose stored runs this one still reads, each by the rules it was written under (the one rule
-#: that differs is in _schema_agrees). What a later one added to the fields is None in them: not recorded.
+#: The contracts whose stored runs this one still reads, each by the rules it was written under. What a later
+#: one added is None in them: not recorded. The one rule that differs, for 0.8, is in _schema_agrees.
 READABLE_VERSIONS = ("0.8", "0.9", "0.10", CONTRACT_VERSION)
 
 

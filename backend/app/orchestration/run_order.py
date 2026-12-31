@@ -16,7 +16,7 @@ as far as the cycle allows (FK-6: two tables whose keys reference each other, an
 from __future__ import annotations
 
 from collections import defaultdict
-from typing import Callable, Iterable, Mapping
+from typing import Callable, Iterable, Iterator, Mapping
 
 from app.contracts import IRObject, ObjectType, TestCase, parse_object_id
 from app.parsers.dependency_analyzer import DependencyGraph, analyze_dependencies
@@ -112,23 +112,35 @@ def in_test_order(objects: Iterable[IRObject], tests_for: Callable[[str], list[T
             table = parse_object_id(obj.trigger.table)
             triggers_on.setdefault((table.schema, table.name), []).append(obj)
 
-    placed: list[IRObject] = []
-    visiting: set[str] = set()
-
-    def place(obj: IRObject) -> None:
-        if obj in placed or obj.object_id in visiting:
-            return
-        visiting.add(obj.object_id)
+    def before(obj: IRObject) -> Iterator[IRObject]:
+        """What the tests of ``obj`` rely on: what their setup calls, and the tested triggers it can fire."""
         for case in tests_for(obj.object_id):
             for step in case.setup_steps():
                 if step.object_id in by_id:
-                    place(by_id[step.object_id])
+                    yield by_id[step.object_id]
         for table in obj.writes_tables:
             for trigger in triggers_on.get(_written(obj, table), []):
                 if trigger is not obj and tests_for(trigger.object_id):
-                    place(trigger)
-        visiting.discard(obj.object_id)
-        placed.append(obj)
+                    yield trigger
+
+    placed: list[IRObject] = []
+    reached: set[str] = set()                          # placed, or waiting on the path for what it relies on
+
+    def place(first: IRObject) -> None:
+        """Place ``first`` after what it relies on; without recursion, since setups can form a long chain."""
+        if first.object_id in reached:
+            return
+        reached.add(first.object_id)
+        path = [(first, before(first))]
+        while path:
+            obj, waiting = path[-1]
+            following = next((o for o in waiting if o.object_id not in reached), None)
+            if following is None:
+                path.pop()
+                placed.append(obj)
+            else:
+                reached.add(following.object_id)
+                path.append((following, before(following)))
 
     for object_id in every_object(analyze_dependencies(objects)):
         if object_id in by_id and tests_for(object_id):

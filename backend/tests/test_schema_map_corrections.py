@@ -1313,11 +1313,14 @@ def test_a_static_cursor_with_no_space_after_for_never_counts(cursor):
 
 
 @pytest.mark.parametrize("statement", [
-    "OPEN rc FOR/*c*/v_sql",                 # the parser deletes the comment: "FORv_sql"
+    "OPEN rc FOR/*c*/v_sql",                 # the parser deleted the comment: "FORv_sql" (now a space)
     "OPEN rc/*c*/FOR v_sql",                 # "rcFOR v_sql"
     "OPEN/*c*/rc FOR v_sql",                 # "OPENrc FOR v_sql"
     "EXECUTE/*c*/IMMEDIATE v_sql",           # "EXECUTEIMMEDIATE v_sql"
     "EXECUTE IMMEDIATE/*c*/v_sql",           # "IMMEDIATEv_sql"
+    "OPEN/*c*/rc/*c*/FOR/*c*/v_sql",         # two comments in one word: missed at 233623f
+    "OPEN rc/*c*/FOR/*c*/v_sql",
+    "EXECUTE/*a*/IMMEDIATE/*b*/v_sql",
     "OPEN \"Rc\"FOR(v_sql)",
     "OPEN\"RC\" FOR v_sql",
 ])
@@ -1343,6 +1346,8 @@ def test_sql_text_counts_when_a_comment_or_quote_leaves_no_space(statement):
     ("BEGIN/*c*/DBMS_OUTPUT.PUT_LINE('done'); END", "v NUMBER;"),
     ("OPEN c FOR SELECT id FROM plain FOR UPDATE; CLOSE c", "c SYS_REFCURSOR;"),
     ("opened_for := 1", "opened_for NUMBER;"),
+    ("OPEN rc_for FOR/*c*/SELECT id FROM plain; CLOSE rc_for", "rc_for SYS_REFCURSOR;"),   # counted at 233623f
+    ("OPEN rc_for/*c*/FOR/*c*/(/*c*/SELECT id FROM plain); CLOSE rc_for", "rc_for SYS_REFCURSOR;"),
 ])
 def test_a_static_or_explicit_cursor_never_counts_however_comments_fall(statement, declare):
     from app.orchestration.human_fix import _quoted_reach
@@ -1366,6 +1371,22 @@ def test_sql_text_counts_with_a_reused_cursor_name_or_a_comment_glued_to_a_keywo
 
     assert _quoted_reach(_with_routine(statement, declare=declare))["function:legacy.f_x"].startswith(
         "has dynamic SQL (")
+
+
+@pytest.mark.parametrize("statement", [
+    "v_sql := /*c*/'DELETE FROM \"Emp\"'/*c*/; EXECUTE IMMEDIATE v_sql",
+    "v_sql := q'[it's -- \"Emp\"]'; EXECUTE IMMEDIATE v_sql",          # unreadable at 233623f (closed)
+    "v_sql := q'{DELETE /* x */ FROM \"Emp\"}'; util_exec(v_sql)",
+])
+def test_a_string_naming_a_quoted_table_still_counts_beside_comments(statement):
+    # remove_comments keeps strings, q-quoted ones included, exactly as written (28 Dec)
+    from app.orchestration.human_fix import _quoted_reach
+    from app.orchestration.run_result import routes_for
+
+    objects = _with_routine(statement)
+    assert _quoted_reach(objects)["function:legacy.f_x"].startswith("has a string naming table:legacy.emp")
+    with schema_map_in_use({"legacy": "public"}):
+        assert routes_for(objects)["function:legacy.f_x"].value == "review"
 
 
 def test_the_cursor_check_stays_linear_on_one_huge_statement():
