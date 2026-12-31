@@ -27,6 +27,7 @@ from app.contracts import (
     RepairRun,
     TestStatus,
 )
+from app.contracts.statuses import SIGN_OFF
 
 STAND_IN_MARKER = "Scripted stand-in"
 
@@ -103,8 +104,13 @@ def verdict(run: RepairRun) -> tuple[str, str]:
 def shown_reason(run: RepairRun) -> str:
     """The reason the report shows: for an untested object, from the evidence (M1)."""
     if run.outcome is not RepairOutcome.NEEDS_HUMAN and not has_tests(run):
-        return NOT_TESTED_REASON
+        return untested_reason(run.reason)
     return run.reason
+
+
+def untested_reason(reason: str | None) -> str:
+    """NOT_TESTED_REASON, after the reason when that says what PixelVyne did not read (unverified.py)."""
+    return f"{reason} {NOT_TESTED_REASON}" if (reason or "").startswith(SIGN_OFF) else NOT_TESTED_REASON
 
 
 def _used_stand_in(run: RepairRun) -> bool:
@@ -319,8 +325,9 @@ def render_report(
     title: str = "PixelVyne migration report",
     source_label: str = "Oracle 23 (legacy) → PostgreSQL 16 (target)",
     generated_at: datetime | None = None,
+    contract_version: str = CONTRACT_VERSION,
 ) -> str:
-    """The full HTML page for these runs."""
+    """The full HTML page for these runs. ``contract_version``: the one that a stored run was written for."""
     if not runs:
         raise ValueError("No repair runs to report on")
     descriptions = descriptions or {}
@@ -350,6 +357,6 @@ def render_report(
         f"<section><h2>Evidence per object</h2><div style='display:grid;gap:14px'>{objects}</div></section>"
         f"<footer>Compared per test: return value, OUT parameters, error category (e.g. ORA-01403 = P0002 = "
         f"no data found) and every row inserted, updated or deleted, including trigger effects. "
-        f"Sequence ids and SYSDATE columns are ignored. Contract {escape(CONTRACT_VERSION)}.</footer>"
+        f"Sequence ids and SYSDATE columns are ignored. Contract {escape(contract_version)}.</footer>"
         f"</main></body></html>"
     )

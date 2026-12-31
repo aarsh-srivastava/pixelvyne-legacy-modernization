@@ -34,7 +34,10 @@ describe('QA #8: the run history summary', () => {
   it('is what the project page shows for each run', async () => {
     const summary = { objects: { needs_human: 1, passed: 13, passed_needs_review: 1 }, tickets: 1 } as unknown as RunSummary
     vi.spyOn(api, 'getProject').mockResolvedValue({ id: 'p1', name: 'Payroll', source_dialect: 'oracle',
-      target_dialect: 'postgresql', status: 'created', created_at: '2026-11-27T05:00:00Z', file_count: 1 })
+      target_dialect: 'postgresql', status: 'created', created_at: '2026-11-27T05:00:00Z', file_count: 1,
+      schema_map_state: 'established', schema_map_blocked_reason: null })
+    vi.spyOn(api, 'getSchemaMap').mockResolvedValue({ schema_map: { legacy: 'public' }, version: 1, state: 'established',
+      blocked_reason: null, upload_schema: 'legacy' })
     vi.spyOn(api, 'listFiles').mockResolvedValue([])
     vi.spyOn(api, 'listRuns').mockResolvedValue([{ id: 'r1', project_id: 'p1', status: 'completed',
       created_at: '2026-11-27T05:00:00Z', started_at: null, finished_at: null, error: null,
