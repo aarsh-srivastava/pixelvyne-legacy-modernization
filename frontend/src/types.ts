@@ -74,7 +74,7 @@ export interface RunCreated {
   status: RunState
 }
 
-// ---- the contract's MigrationRun (0.8): only the fields the screens read
+// ---- the contract's MigrationRun (0.8 to 0.10, the same fields here): only the fields the screens read
 
 export type ObjectStatus = 'passed' | 'passed_needs_review' | 'needs_human' | 'not_converted' | 'error'
 

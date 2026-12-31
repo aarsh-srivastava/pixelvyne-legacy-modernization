@@ -77,7 +77,8 @@ def test_the_oracle_dialect_detects_exactly_what_the_engine_built_before():
     parsed = parse_sources_detailed(dict(SAMPLE))
     graph = analyze_dependencies(parsed.objects)
     references = references_by_line(parsed.objects, graph, parsed.locations, parsed.declared_names)
-    readiness = build_readiness(parsed.objects, routes_for(parsed.objects), graph, references, parsed.locations)
+    readiness = build_readiness(parsed.objects, routes_for(parsed.objects), graph, references, parsed.locations,
+                                unread=parsed.unread)
     analysis = analyse([SourceFile.of(n, t) for n, t in SAMPLE.items()])
     assert analysis.readiness == readiness and analysis.references == references
     assert analysis.routes == routes_for(parsed.objects)

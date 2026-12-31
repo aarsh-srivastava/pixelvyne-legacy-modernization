@@ -36,6 +36,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.contracts import MigrationInputError, MigrationRun, SourceFile, Stage
+from app.contracts.pipeline import READABLE_VERSIONS
 from app.database.models import Job, MigrationRunRecord, SourceFile as SourceFileRow
 from app.database.session import SessionLocal
 from app.orchestration import leases
@@ -322,12 +323,19 @@ def summary(result: dict[str, Any] | None) -> dict[str, Any] | None:
             "problems": len(result.get("problems", []))}
 
 
+class UnreadableRun(ValueError):
+    """The stored run was written for a contract this version does not read."""
+
+
 def report_html(result: dict[str, Any]) -> str:
     """The HTML report for a stored run: the evidence per converted object, every object's
     outcome, the readiness report and the repair tickets (reporting.run_report.render_run_report)."""
     from app.reporting.run_report import render_run_report
     from app.validation.golden_tests import GOLDEN_TESTS
 
+    if result.get("contract_version") not in READABLE_VERSIONS:
+        raise UnreadableRun(f"This run was written for contract {result.get('contract_version')}, which this version of "
+                            "PixelVyne cannot turn into a report. The JSON download still works.")
     run = MigrationRun.model_validate(result)
     descriptions = {c.test_id: c.description for cases in GOLDEN_TESTS.values() for c in cases}
     return render_run_report(run, descriptions=descriptions)
