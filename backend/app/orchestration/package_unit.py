@@ -62,6 +62,8 @@ class PackageUnits:
     def first_use(self, root: str, paths: dict[str, list[str]]) -> dict[str, list[str]]:
         """``paths`` from ``root``, and with a package whose start values or BEGIN block use something in them every
         routine of that package: Oracle runs those before any of its routines."""
+        if not any(self.starts.get(i) for i in (root, *paths)):
+            return paths                               # nothing to add: keep the paths unread, a chain can be long
         paths, queue, opened = dict(paths), [root, *paths], set()
         while queue:
             node = queue.pop(0)

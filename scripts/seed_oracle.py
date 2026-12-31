@@ -52,9 +52,9 @@ DROPS = [
     "DROP TABLE payroll_runs CASCADE CONSTRAINTS PURGE",
     "DROP TABLE employees CASCADE CONSTRAINTS PURGE",
     "DROP TABLE departments CASCADE CONSTRAINTS PURGE",
-    "DROP TABLE pv_disposable_copy PURGE",
     "DROP SEQUENCE payroll_run_seq",
     "DROP SEQUENCE salary_audit_seq",
+    "DROP TABLE pv_disposable_copy PURGE",      # last: until then the schema says what it is
 ]
 
 PLSQL_START = re.compile(
@@ -161,6 +161,21 @@ MARKER_ROW = (f"INSERT INTO {MARKER_TABLE} (note) VALUES "
               "('Throwaway copy loaded by scripts/seed_oracle.py. Never create this table in a real database.')")
 
 
+def may_reset(cur) -> bool:
+    """Whether the sample may be dropped and loaded here: the schema is marked as a throwaway copy, or is empty.
+
+    A customer's schema can hold an EMPLOYEES table too, and the drops do not ask whose it is."""
+    sys.path.insert(0, str(ROOT / "backend"))
+    from app.orchestration.source_guard import is_disposable_copy
+
+    if is_disposable_copy(cur):
+        return True
+    cur.execute("SELECT COUNT(*) FROM user_objects WHERE object_name NOT LIKE 'BIN$%'")
+    objects = cur.fetchone()[0]
+    cur.execute("SELECT CASE WHEN SYS_CONTEXT('USERENV', 'CURRENT_SCHEMA') = USER THEN 0 ELSE 1 END FROM dual")
+    return objects == 0 and cur.fetchone()[0] == 0
+
+
 def mark_disposable(cur, conn) -> None:
     cur.execute(MARKER_DDL)
     cur.execute(MARKER_ROW)
@@ -225,13 +240,18 @@ def main() -> int:
     require_non_production("seed_oracle.py")      # before any connection, drop or write (P1)
     with connect() as conn:
         cur = conn.cursor()
+        if not may_reset(cur):
+            print(f"REFUSED: this schema holds objects and has no {MARKER_TABLE} table, so it is not known to be a "
+                  "throwaway copy. Nothing was dropped or loaded. If it is one, create that table in it by hand "
+                  "(deploy/README.md).")
+            return 2
         print("Dropping existing sample objects...")
         drop_all(cur)
         if args.drop:
             return 0
+        mark_disposable(cur, conn)          # first, so that a load that stops can be repeated
         print("Loading sample system...")
         problems = seed(cur, conn)
-        mark_disposable(cur, conn)
         summary(cur)
         if problems:
             print(f"\n{problems} compile problem(s). Fix them before running tests.")

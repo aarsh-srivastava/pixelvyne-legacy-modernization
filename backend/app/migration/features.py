@@ -31,6 +31,9 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from enum import Enum
 
+from app.migration.caught_errors import RoutineEffects, caught_changes
+from app.contracts import MigrationInputError
+from app.migration.member_calls import member_calls, no_argument_routines
 from app.migration.allow_list import (
     ALLOWED_FUNCTIONS,
     ALLOWED_WORDS,
@@ -39,6 +42,8 @@ from app.migration.allow_list import (
     SYNTAX_WORDS,
     UNRESOLVED,
 )
+from app.migration.private_calls import PackageInterface, package_interface, private_references
+from app.migration.sequence_flow import PASSED_ON, passed_on, passed_on_detail
 
 
 class Handling(str, Enum):
@@ -273,12 +278,28 @@ class PackageSymbols:
     members: frozenset[str]
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
     invoker_rights: bool = False              # AUTHID CURRENT_USER: names resolve in the caller's schema
+    option_problem: str | None = None         # a header option that Oracle refuses or PixelVyne does not know
+    accessible_by: frozenset[tuple[str | None, str]] | None = None   # ACCESSIBLE BY: the units that may use it (None: any)
+    interface: PackageInterface | None = None  # what code outside may use (None: not known, built by hand)
+    without_arguments: frozenset[str] = frozenset()   # members that a call without brackets can mean
 
 
-# The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name.
+# The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name. Between the name and
+# IS or AS stand the options: AUTHID, ACCESSIBLE BY (...), DEFAULT COLLATION and SHARING, in any order.
+_HEADER_ID = r'(?:"[^"]+"|[\w$#]+(?![\w$#]))'
 _PKG_HEADER = re.compile(
-    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?PACKAGE\s+(BODY\s+)?"
-    r"(?:[\w$#\"]+\s*\.\s*)?([\w$#\"]+)\s+(?:AS|IS)\b", re.I)
+    r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?PACKAGE(?:\s+(BODY)(?![\w$#]))?"
+    rf"(?:\s+|(?=\"))(?:{_HEADER_ID}\s*\.\s*)?({_HEADER_ID})"
+    r"((?:\"[^\"]*\"|(?!(?<![\w$#])(?:AS|IS)(?![\w$#]))[^;\"])*)(?<![\w$#])(?:AS|IS)(?![\w$#])", re.I)
+#: Oracle 23ai. The parser refuses it too; this finds the half that shares a statement with the other half.
+_PKG_IF_NOT_EXISTS = re.compile(r"\bPACKAGE(?:\s+BODY)?\s+IF\s+NOT\s+EXISTS(?![\w$#])", re.I)
+_ACCESSOR = rf"(?:(?:FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+)?(?:{_HEADER_ID}\s*\.\s*)?{_HEADER_ID}"
+#: The options Oracle takes in a specification. A body takes SHARING only.
+_PKG_OPTION = re.compile(
+    r"\s*(?:(?P<authid>AUTHID)\s+(?:CURRENT_USER|DEFINER)(?![\w$#])"
+    rf"|(?P<accessible>ACCESSIBLE)\s+BY\s*\((?P<by>\s*{_ACCESSOR}(?:\s*,\s*{_ACCESSOR})*\s*)\)"
+    r"|(?P<collation>DEFAULT)\s+COLLATION\s+USING_NLS_COMP(?![\w$#])"
+    r"|(?P<sharing>SHARING)\s*=\s*(?:METADATA|NONE)(?![\w$#]))\s*", re.I)
 _MEMBER = re.compile(r"\b(?:FUNCTION|PROCEDURE)\s+([A-Za-z_][\w$#]*)", re.I)
 _LITERAL = re.compile(r"^(?:-?\d+(?:\.\d+)?(?:[eE][-+]?\d+)?|'x'|''|NULL|TRUE|FALSE)$", re.I)
 _DECLARATION = re.compile(
@@ -296,6 +317,32 @@ def _sections(masked: str) -> dict[str, str]:
         end = headers[k + 1].start() if k + 1 < len(headers) else len(masked)
         parts["body" if match.group(1) else "spec"] = masked[match.end():end]
     return parts
+
+
+def _accessor(unit: str) -> tuple[str | None, str]:
+    """(kind or None, [schema.]name) of one unit in an ACCESSIBLE BY list, lower case."""
+    kind = re.match(r"\s*(FUNCTION|PROCEDURE|PACKAGE|TRIGGER|TYPE)\s+(?=[\w$#\"])", unit, re.I)
+    name = ".".join(re.findall(_HEADER_ID, unit[kind.end():] if kind else unit)).replace('"', "").lower()
+    return (kind.group(1).lower() if kind else None, name)
+
+
+def _options(masked: str) -> tuple[str | None, frozenset[tuple[str | None, str]] | None]:
+    """(what is wrong with the options of a package's headers, the units ACCESSIBLE BY lists)."""
+    problem, accessible = None, None
+    for header in _PKG_HEADER.finditer(masked):
+        options, at, seen = header.group(3), 0, set()
+        while options[at:].strip():
+            option = _PKG_OPTION.match(options, at)
+            kind = option.lastgroup if option and option.lastgroup != "by" else "accessible"
+            if option is None or kind in seen or header.group(1) and kind != "sharing":
+                words = " ".join(options[at:].split())
+                problem = problem or f"{'body' if header.group(1) else 'specification'} option {words}"
+                break
+            seen.add(kind)
+            if kind == "accessible":
+                accessible = frozenset(_accessor(unit) for unit in option.group("by").split(","))
+            at = option.end()
+    return problem, accessible
 
 
 def _declarations(section: str) -> list[str]:
@@ -343,10 +390,14 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
     masked = mask_oracle(source)
     names = [m.group(2).strip('"').lower() for m in _PKG_HEADER.finditer(masked)]
     if not names:
-        raise ValueError("not a package: no CREATE PACKAGE header found")
+        raise MigrationInputError("a CREATE PACKAGE statement has a header PixelVyne cannot read. Nothing was migrated.")
+    if _PKG_IF_NOT_EXISTS.search(masked):
+        raise MigrationInputError("PixelVyne cannot read CREATE PACKAGE IF NOT EXISTS yet. Remove IF NOT EXISTS from the statement "
+                                  "and upload the file again. Nothing was migrated.")
     name = names[0]
     sections = _sections(masked)
-    members = frozenset(m.group(1).lower() for m in _MEMBER.finditer(masked))
+    problem, accessible = _options(masked)
+    members = frozenset(m.group(1).lower() for part in sections.values() for m in _MEMBER.finditer(part))  # not ACCESSIBLE BY's
     others = [_masked_or_as_written(s) for s in other_sources]
 
     variables: dict[str, PackageVariable] = {}
@@ -375,7 +426,9 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
                 assigned=assigned,
             )
     return PackageSymbols(name, variables, members, tuple(other_declarations),
-                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)))
+                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)), option_problem=problem,
+                          accessible_by=accessible, interface=package_interface(masked),
+                          without_arguments=no_argument_routines(masked))
 
 
 def literal_value(source: str, package: PackageSymbols, variable: str) -> str:
@@ -430,6 +483,8 @@ _PATTERNS: list[tuple[str, Handling, re.Pattern, str]] = [
         r"\b(?:MONTHS_BETWEEN|NEXT_DAY|LISTAGG|NVL2|INSTR|SYS_GUID|REGEXP_\w+)\s*\(", re.I),
      "Oracle-only function"),
     # Never converted automatically (D5).
+    ("COMPOUND_TRIGGER", Handling.REVIEW, re.compile(r"\bCOMPOUND\s+TRIGGER\b", re.I),
+     "compound trigger (several timing points in one trigger)"),
     ("DYNAMIC_SQL", Handling.REVIEW, re.compile(r"\bEXECUTE\s+IMMEDIATE\b|\bDBMS_SQL\s*\.", re.I),
      "dynamic SQL (EXECUTE IMMEDIATE / DBMS_SQL)"),
     ("AUTONOMOUS_TRANSACTION", Handling.REVIEW, re.compile(r"\bPRAGMA\s+AUTONOMOUS_TRANSACTION\b", re.I),
@@ -457,6 +512,7 @@ CONNECT_BY_PATH_HINT = (
 CONNECT_BY_PATH_DETAIL = ("hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a "
                           "value contains the separator")
 
+_CREATE_TRIGGER = re.compile(r"(?:(?!\bCREATE\b)[\s\S])*+\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\b", re.I)
 _SELECT_INTO = re.compile(r"\bSELECT\b(?:(?!\bFROM\b).)*?\bINTO\b", re.I | re.S)
 _ROWNUM = re.compile(r"\bROWNUM\b", re.I)
 _TOP_N = re.compile(
@@ -503,6 +559,8 @@ def detect_features(
     columns: Mapping[str, str] | None = None,
     references: Iterable[str] | None = None,
     unsupported: Mapping[str, str] | None = None,
+    effects: RoutineEffects | None = None,
+    generated: Mapping[str, set[str]] | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -519,8 +577,17 @@ def detect_features(
     (``OUTSIDE_SCHEMA_MAP``), as does a routine outside the upload schema (see
     ``schema_map_findings``).
 
+    ``effects`` says what the uploaded routines and triggers can do (``RoutineEffects(objects)``), to find a
+    handler that would undo changes Oracle keeps (``CAUGHT_ERROR_UNDO``, see caught_errors.py). Without it
+    a called procedure counts as changing data.
+
+    ``generated`` are the uploaded tables' columns that a sequence fills (``sequence_flow.generated_columns``):
+    code that keeps such a number and passes it on goes to review.
+
     Each finding carries the line of its first occurrence in ``source``.
     """
+    from app.parsers.unsupported_names import has_stand_in
+
     packages = {k.lower(): v for k, v in (packages or {}).items()}
     report = FeatureReport()
     try:
@@ -559,17 +626,40 @@ def detect_features(
         if match:
             report.add(feature, Handling.REVIEW, detail, *where(match))
 
+    from app.parsers.trigger_state import switched_off
+
+    if _CREATE_TRIGGER.match(masked) and switched_off(masked):
+        report.add("DISABLED_TRIGGER", Handling.REVIEW,
+                   "the upload leaves this trigger disabled (CREATE TRIGGER ... DISABLE, ALTER TRIGGER ... DISABLE or "
+                   "ALTER TABLE ... DISABLE ALL TRIGGERS), so Oracle does not fire it. PixelVyne would create it "
+                   "switched on: leave it out, or create it and disable it by hand")
+
+    if not report.features & {"DYNAMIC_SQL", "SYSTEM_PACKAGE"} and (runs := runs_sql_text(source)):
+        # OPEN rc FOR v_sql, SYS."DBMS_UTILITY".EXEC_DDL_STATEMENT(v): what it runs is only known when it runs
+        report.add("DYNAMIC_SQL", Handling.REVIEW, f"dynamic SQL ({runs})")
+    kept = passed_on(masked, generated or {})
+    if kept:
+        report.add(PASSED_ON, Handling.REVIEW, passed_on_detail(kept[0]), line_of(masked, kept[1]), kept[0])
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
+    _package_options(masked, report, package and package.lower(), packages, references)
     _unknown_constructs(masked, report, packages, names)
+    _member_calls(masked, report, package and package.lower(), packages, names, columns)
+    _caught_errors(masked, report, effects, package, source)
     if references is not None:
         references = list(references)
         for detail in schema_map_findings(references):
             report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
         for i, object_id in enumerate(references):
             declared = (unsupported or {}).get(object_id)
+            if i and has_stand_in(object_id) and not object_id.startswith("unresolved:"):
+                continue                 # "My Table", declared here: its marker, also a reference, says it better
             if declared is not None:
-                report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(object_id, declared, own=i == 0))
+                places = getattr(unsupported, "named_by", {}).get(object_id, "")
+                at = masked.find(declared) if places else -1
+                here = () if at < 0 else (line_of(masked, at), " ".join(masked.splitlines()[line_of(masked, at) - 1].split()))
+                report.add(QUOTED_NAME, Handling.REVIEW,
+                           quoted_name_reason(object_id, declared, own=i == 0, named_by=places), *here)
         if unsupported:      # quoted case-sensitive names are uploaded: SQL run from text could reach them
             try:
                 runs = runs_sql_text(source)
@@ -598,12 +688,52 @@ def detect_features(
     return report
 
 
+def _caught_errors(masked: str, report: FeatureReport, effects: RoutineEffects | None, package: str | None,
+                   source: str) -> None:
+    """OC-34: Oracle keeps what a block changed before the error its handler catches; PL/pgSQL undoes it."""
+    found = caught_changes(masked, effects, package, source)
+    if found is None:
+        report.add(CAUGHT_ERROR_UNDO, Handling.REVIEW,
+                   "it has an exception handler, and PixelVyne could not read the code well enough to tell whether "
+                   "the block changes data before the error it catches (Oracle keeps those changes, a PostgreSQL "
+                   "block undoes them)")
+        return
+    for caught in found:
+        handler, change, failure = (line_of(masked, i) for i in (caught.handler, caught.change, caught.failure))
+        if caught.unverified:
+            report.add(CAUGHT_ERROR_UNDO, Handling.REVIEW,
+                       f"the statement on line {change} can fail in a RETURNING ... INTO after the rows were changed, "
+                       "because PixelVyne cannot tell that it returns at most one row and that the variable is large enough "
+                       "and of the right type, and the "
+                       f"handler on line {handler} catches that error: a PostgreSQL block undoes the change then, and "
+                       "what Oracle keeps was not verified",
+                       change, masked.splitlines()[change - 1].strip())
+            continue
+        what = (f"the change on line {change} can be followed by an error on line {failure}" if caught.change
+                != caught.failure else f"the statement on line {change} can fail after it already changed data")
+        report.add(CAUGHT_ERROR_UNDO, Handling.REVIEW,
+                   f"{what}, which the handler on line {handler} catches: Oracle keeps what the block changed before "
+                   "the error, a PostgreSQL block with an exception handler undoes it",
+                   change, masked.splitlines()[change - 1].strip())
+
+
+CAUGHT_ERROR_UNDO = "CAUGHT_ERROR_UNDO"
 OUTSIDE_SCHEMA_MAP = "OUTSIDE_SCHEMA_MAP"
 INVOKER_RIGHTS = "INVOKER_RIGHTS"
 QUOTED_NAME = "QUOTED_NAME"
 _QUOTED_HEAD = re.compile(
     r"^\s*CREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
-    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(?:\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+    r"(?:TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\"|[\w$#]+)", re.I)
+
+
+def _case_sensitive(owner: str | None, name: str) -> str | None:
+    """The part of a declared name that is quoted and not all upper case, or that no object id can hold: the name itself, else its schema
+    ("Hr"."DEPT" is no table of the schema HR); None when Oracle folds both."""
+    from app.parsers.unsupported_names import is_supported
+    from app.schema.schema_map import quoted_lookalike
+
+    return next((part for part in (name, owner)
+                 if part and (quoted_lookalike(part) or part[0] == '"' and not is_supported(part))), None)
 
 
 def quoted_case_names(objects: Iterable) -> dict[str, str]:
@@ -611,8 +741,17 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
     case-sensitive name ("Emp", "emp"): to Oracle not EMP. Object ids, test keys, target checks and the
     M3a plan fold names to lower case, so such an object cannot be checked or tested safely: it and
     everything that uses it go to review (17 Dec validation of #53). A quoted upper-case name ("EMP") is
-    EMP, and fine."""
-    found: dict[str, str] = {}
+    EMP, and fine. The same for one in a schema declared so ("Hr"."DEPT"), which gives the schema's name."""
+    from app.parsers.unsupported_names import QuotedNames, has_stand_in, named_places
+
+    objects = list(objects)
+    found = QuotedNames()
+    markers = {d for obj in objects for d in obj.depends_on if d.startswith("unresolved:") and has_stand_in(d)}
+    if markers:                          # names no object id can hold ("My Table"), declared here or only used
+        written, places = named_places(objects, markers)
+        for found_marker in sorted(markers):
+            found[found_marker] = written.get(found_marker, '"?"')
+            found.named_by[found_marker] = places.get(found_marker, "")
     for obj in objects:
         if getattr(obj.type, "value", obj.type) not in ("table", "view", "sequence"):
             continue
@@ -620,16 +759,15 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
             head = _QUOTED_HEAD.match(mask_oracle(obj.source_code))
         except ValueError:
             continue
-        if head:
-            inner = head.group(1)[1:-1].replace('""', '"')
-            if inner != inner.upper():
-                found[obj.object_id] = head.group(1)
+        if head and (declared := _case_sensitive(*head.groups())):
+            found[obj.object_id] = declared
     return found
 
 
 _QUOTED_ANYWHERE = re.compile(
     r"\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:GLOBAL\s+TEMPORARY\s+)?(?:(?:NO)?FORCE\s+)?(?:(?:NON)?EDITIONABLE\s+)?"
-    r"(TABLE|VIEW|SEQUENCE)\s+(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\")", re.I)
+    r"(TABLE|VIEW|SEQUENCE)(?:\s+|(?=\"))(?:IF\s+NOT\s+EXISTS(?:\s+|(?=\")))?"
+    r"(?:(\"(?:[^\"]|\"\")+\"|[\w$#]+)\s*\.\s*)?(\"(?:[^\"]|\"\")+\"|[\w$#]+)", re.I)
 
 
 def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
@@ -637,6 +775,7 @@ def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
     case-sensitive name, read from raw DDL (no parse needed), for code that has only the sources, such
     as the M3a plan. Same rule as quoted_case_names."""
     from app.contracts.object_ids import make_object_id, normalize_identifier
+    from app.parsers.unsupported_names import object_name
     from app.schema.schema_map import upload_schema
 
     found: dict[str, str] = {}
@@ -646,26 +785,40 @@ def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
         except ValueError:
             continue
         for match in _QUOTED_ANYWHERE.finditer(masked):
-            declared = match.group(3)
-            inner = declared[1:-1].replace('""', '"')
-            if inner == inner.upper():
+            declared = _case_sensitive(match.group(2), match.group(3))
+            if declared is None:
                 continue
             try:
                 schema = normalize_identifier(match.group(2)) if match.group(2) else upload_schema()
-                found[make_object_id(match.group(1).lower(), normalize_identifier(declared), schema=schema)] = declared
+                found[make_object_id(match.group(1).lower(), object_name(match.group(3)),
+                                     schema=schema)] = declared
             except ValueError:
                 continue
     return found
 
 
-def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "uses") -> str:
+def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "uses",
+                       named_by: str = "") -> str:
     """Why an object cannot be checked: it is ``object_id`` (``own``), or it reaches it, ``how`` being
     "uses", "references" (a foreign key, directly or through other tables) or "names in a string"
     (dynamic SQL)."""
+    from app.parsers.unsupported_names import has_stand_in, shown
+
+    if has_stand_in(object_id):          # its id is a stand-in, which says nothing to a reader
+        name = shown(declared)
+        what = (f"it is declared as {name}" if own else f"a string in it (dynamic SQL) names {name}"
+                if how == "names in a string" else f"it uses or reaches {name}")
+        return (f"{what}{f', which is named in {named_by}' if named_by and not own else ''}: a quoted name with "
+                "characters PixelVyne does not support (letters, digits, _, $ and # only), so it can neither check nor "
+                "test what depends on it")
     name = object_id.split(':', 1)[1]
     what = ("it is" if own else f"a string in it (dynamic SQL) names {name}, which is" if how == "names in a string"
             else f"it {how} {name}, which is")
-    return (f"{what} declared as {declared}, a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
+    if declared.strip('"').lower() != name.split(".")[-1]:
+        what += f" in the schema {declared} ({declared}.{name.split('.')[-1]}),"            # the schema is the quoted one
+    else:
+        what += f" declared as {declared},"
+    return (f"{what} a quoted, case-sensitive name. PixelVyne's target checks, schema plans "
             "and test data fold names to lower case, so it cannot check or test this safely: quoted mixed-case "
             "names are not supported yet")
 _INVOKER_RIGHTS = re.compile(r"\bAUTHID\s+CURRENT_USER\b", re.I)
@@ -693,12 +846,13 @@ def quoted_case_referrers(objects: Iterable, quoted: Mapping[str, str]) -> dict[
 
 
 #: Code that runs SQL given as text, in the forms no package name gives away: EXECUTE IMMEDIATE, and OPEN
-#: cursor FOR a string or a variable (_opens_for_text). The parser deletes a one-line block comment without
-#: leaving a space (remove_comments), so "EXECUTE/*c*/IMMEDIATE" reaches us as "EXECUTEIMMEDIATE",
-#: "BEGIN/*c*/OPEN" as "BEGINOPEN" and "FOR/*c*/v_sql" as "FORv_sql": all are matched (28 Dec).
+#: cursor FOR a string or a variable (_opens_for_text). The parser used to delete a one-line block comment
+#: without leaving a space, so "EXECUTE/*c*/IMMEDIATE" reached us as "EXECUTEIMMEDIATE", "BEGIN/*c*/OPEN" as
+#: "BEGINOPEN" and "FOR/*c*/v_sql" as "FORv_sql". remove_comments now leaves a space there, and the glued
+#: forms are still matched, so source text glued that way (hand-built, or kept from before) still counts.
 _DYNAMIC_SQL = re.compile(r"EXECUTE\s*IMMEDIATE", re.I)
 
-#: Where a statement can start: after a non-word character, or glued to a keyword a removed comment left
+#: Where a statement can start: after a non-word character, or glued to a keyword a removed comment once left
 #: in front of it (BEGIN/*c*/OPEN, THEN/*c*/DBMS_SQL.PARSE, RETURN/*c*/DBMS_XMLGEN.GETXML).
 _STATEMENT_START = (r"(?:(?<![\w$#])|(?<=BEGIN)|(?<=THEN)|(?<=ELSE)|(?<=LOOP)|(?<=RETURN)|(?<=WHEN)|(?<=AND)"
                     r"|(?<=OR)|(?<=NOT)|(?<=IF))")
@@ -716,7 +870,7 @@ _LOOKAHEAD = 400            # a cursor reference is short: FOR is looked for onl
 def _opens_for_text(masked: str) -> bool:
     """Whether ``masked`` has OPEN cursor FOR something other than a static SELECT / WITH: a string, a
     variable or an expression, with any spacing (FOR v_sql, FOR(v_sql), FOR'...', FOR"V", across line
-    breaks and comments, also where a removed comment glued words: "FORv_sql", "rcFOR v_sql",
+    breaks and comments, also where a removed comment once glued words: "FORv_sql", "rcFOR v_sql",
     "OPENrc FOR", "BEGINOPEN rc FOR"). A FOR standing on its own decides; only without one is a FOR glued
     to a neighbour tried. A FOR inside one word (OPEN c_forecast) and a word that starts with OPEN and holds
     FOR (opened_for) do not count; each would need two removed comments. Linear: each OPEN looks only
@@ -743,7 +897,7 @@ def _opens_for_text(masked: str) -> bool:
 
 #: A call into an Oracle-supplied package, by the prefixes Oracle uses for them: DBMS_, APEX_, UTL_, OWA_
 #: (PL/SQL Web Toolkit), CTX_ (Oracle Text), HTMLDB_ and WWV_ (older APEX); also SYS. and quoted, with the
-#: member called; a letter may be glued in front, which a removed comment leaves after a keyword
+#: member called; a letter may be glued in front, which a removed comment once left after a keyword
 #: (SELECT/*c*/DBMS_XMLGEN..., WHILE/*c*/DBMS_SQL..., DEFAULT/*c*/DBMS_SQL...). Many run SQL text (DBMS_SQL,
 #: DBMS_XMLGEN, DBMS_XMLSAVE, DBMS_PARALLEL_EXECUTE, APEX_EXEC, OWA_UTIL.CELLSPRINT,
 #: DBMS_UTILITY.EXEC_DDL_STATEMENT, ...), so while an upload declares quoted
@@ -922,18 +1076,31 @@ def package_symbols(objects: Iterable) -> dict[str, PackageSymbols]:
     objects = list(objects)
     upload = upload_schema()
     own = [o for o in objects if o.object_id.split(":", 1)[1].split(".")[0] == upload]
-    return {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in own if x is not o])
-            for o in own if getattr(o.type, "value", o.type) == "package"}
+    found = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in own if x is not o])
+             for o in own if getattr(o.type, "value", o.type) == "package"}
+    for name, symbols in found.items():
+        if symbols.name != name:              # BODY"P": read as a package called body
+            raise MigrationInputError(f"PixelVyne cannot tell the name of package {symbols.name} from its header. "
+                                      "Nothing was migrated.")
+    return found
 
 
-def known_names(objects: Iterable) -> set[str]:
+class KnownNames(set):
+    """The names of ``known_names``; of these ``standalone`` are the functions and procedures outside packages, and
+    ``others`` the tables, views, sequences and packages."""
+
+    standalone: frozenset[str] = frozenset()
+    others: frozenset[str] = frozenset()
+
+
+def known_names(objects: Iterable) -> KnownNames:
     """Lower-case names an object's code may call or use: every uploaded object's name,
     each package member as ``pkg.member`` and bare ``member``, and the schemas. Routines and
     packages of another schema than the upload's are left out: deployed code cannot call them."""
     from app.schema.schema_map import upload_schema
 
     upload = upload_schema()
-    found: set[str] = set()
+    found, standalone, others = KnownNames(), set(), set()
     for obj in objects:
         schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()
         found.add(schema)
@@ -943,6 +1110,9 @@ def known_names(objects: Iterable) -> set[str]:
         found.add(obj.name.lower())
         if getattr(obj, "package", None):
             found.add(f"{obj.package.lower()}.{obj.name.lower()}")
+        elif kind != "trigger":
+            (standalone if kind in ("function", "procedure") else others).add(obj.name.lower())
+    found.standalone, found.others = frozenset(standalone), frozenset(others)
     return found
 
 
@@ -1182,6 +1352,75 @@ def _recognised_at(report: FeatureReport, word: str) -> bool:
     )
 
 
+def _member_calls(masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols],
+                  names: Iterable[str] | None, columns: Mapping[str, str] | None) -> None:
+    """A package's routine called from outside the package by its bare name (PLS-00201 in Oracle)."""
+    from app.schema.schema_map import upload_schema
+
+    inside: set[str] = set()
+    if own in packages:                       # its own routines, variables, cursors, types and exceptions come first
+        symbols = packages[own]
+        inside = {*symbols.members, *symbols.variables,
+                  *(word.strip('"').lower() for d in symbols.other_declarations for word in d.split()[:2])}
+    outside = {member: pkg.name for name, pkg in sorted(packages.items()) if name != own
+               for member in pkg.members if member not in inside}
+    standalone = names.standalone if isinstance(names, KnownNames) else frozenset()
+    others = names.others if isinstance(names, KnownNames) else frozenset()
+    bare = {m for pkg in packages.values() for m in pkg.without_arguments} - others
+    column_names = {key.rsplit(".", 1)[-1].lower() for key in columns or ()}
+    for call in member_calls(masked, {m: p for m, p in outside.items() if m not in standalone}, bare, column_names,
+                             upload_schema()):
+        report.add("UNQUALIFIED_MEMBER_CALL", Handling.REVIEW, (
+            f"calls {call.written}, and the upload has a routine of that name only inside package {call.package}: "
+            f"from outside, Oracle finds it only as {call.package}.{call.member} (PLS-00201). A synonym could make "
+            "this valid, but PixelVyne does not follow synonyms"), line_of(masked, call.start), call.written)
+
+
+def _package_options(masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols],
+                     references: Iterable[str] | None) -> None:
+    """Options of CREATE PACKAGE that keep an object from being converted: one PixelVyne does not know (Oracle may
+    refuse the package), on the package's own routines and on all code that uses it; and ACCESSIBLE BY, on code it
+    does not list (Oracle refuses it, PLS-00904, but PostgreSQL has no such limit, so the converted call would work)."""
+    first = next(iter(references or ()), None)
+    kind, path = first.split(":", 1) if first else (None, "")
+    path = path.split("(")[0].split(".")                          # [schema, name] or [schema, package, routine]
+    if own is not None:
+        kind = "package"                                          # ACCESSIBLE BY lists the unit, not its routines
+    names = {path[1], ".".join(path[:2])} if len(path) > 1 else {own}
+    for package, symbols in packages.items():
+        if package == own:
+            if symbols.option_problem:
+                report.add("PACKAGE_OPTION", Handling.REVIEW,
+                           f"package {symbols.name}: {symbols.option_problem} is not known to be valid Oracle")
+            continue
+        listed = symbols.accessible_by is None or any(
+            name in names and wanted in (None, kind) for wanted, name in symbols.accessible_by)
+        if listed and not symbols.option_problem:
+            continue
+        used = re.search(rf'(?<![\w$#])"?{re.escape(package)}"?\s*\.', masked, re.I)
+        if not used:
+            continue
+        where = line_of(masked, used.start()), " ".join(used.group(0).split())
+        if symbols.option_problem:
+            report.add("PACKAGE_OPTION", Handling.REVIEW, (
+                f"it uses package {symbols.name}, whose {symbols.option_problem} is not known to be valid Oracle"), *where)
+        if not listed:
+            report.add("PACKAGE_NOT_ACCESSIBLE", Handling.REVIEW, (
+                f"it uses package {symbols.name}, whose ACCESSIBLE BY does not list it (PLS-00904 in Oracle)"), *where)
+
+
+def _private_references(
+    masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols]
+) -> None:
+    """OC-40: a private package member used from outside the package (PLS-00302 in Oracle)."""
+    from app.schema.schema_map import upload_schema
+
+    variables = {name: frozenset(v.upper() for v in pkg.variables) for name, pkg in packages.items()}
+    interfaces = {name: pkg.interface for name, pkg in packages.items()}
+    for found in private_references(masked, own, interfaces, variables, upload_schema()):
+        report.add("PRIVATE_PACKAGE_MEMBER", Handling.REVIEW, found.detail, line_of(masked, found.start), found.name)
+
+
 def _package_references(
     masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols]
 ) -> None:
@@ -1203,6 +1442,8 @@ def _package_references(
         pkg = packages.get(match.group(1).lower())
         if pkg:
             classify(pkg, match.group(2).lower(), "reference to")
+
+    _private_references(masked, report, own, packages)
 
     if own and own in packages:
         pkg = packages[own]

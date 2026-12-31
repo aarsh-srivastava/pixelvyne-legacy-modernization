@@ -18,7 +18,7 @@ from __future__ import annotations
 
 import re
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 
 from app.contracts import IRObject, ObjectType, make_unresolved_id, parse_object_id
@@ -53,15 +53,15 @@ class PackageChecks:
     #: broken package id -> the routines (or the package itself) that break it
     broken: Mapping[str, tuple[str, ...]] = field(default_factory=dict)
 
-    def reach(self, graph: DependencyGraph, root: str) -> set[str]:
-        """What ``root`` stops: all that relies on it, and with a routine that breaks its package every other
+    def reach(self, downstream: Callable[[str], Iterable[str]], root: str) -> set[str]:
+        """What ``root`` stops: all that relies on it (``downstream``), and with a routine that breaks its package every other
         routine of that package and all that relies on those."""
         breaks = {i: package for package, ids in self.broken.items() for i in ids}
         found: set[str] = set()
         queue, opened = [root], set()
         while queue:
             node = queue.pop()
-            reached = {node, *graph.downstream(node)}
+            reached = {node, *downstream(node)}
             found |= reached
             for hit in reached:
                 package = breaks.get(hit)

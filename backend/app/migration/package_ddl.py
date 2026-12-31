@@ -648,8 +648,8 @@ def _table_of(world: World, obj: IRObject) -> Table:
         reader.fail("its columns are not listed")
     reader.items()
     reader.options()
-    reader.accept(";")
-    _finished(reader)
+    if not reader.accept(";") or reader.word() not in ("ALTER", "CREATE"):   # the parser adds what later statements
+        _finished(reader)                                                    # say; ``changes`` below reads those
     if not table.columns:
         raise NotUnderstood(0, "it has no columns")
     changes = world.changes

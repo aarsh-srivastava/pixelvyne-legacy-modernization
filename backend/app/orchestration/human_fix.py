@@ -10,7 +10,8 @@
    tests, once: a human's code gets no automatic repair.
 3. **Connected objects re-tested.** Everything that depends on the object, as G5 reaches it
    (uses links backwards, and the writers that fire a trigger), in the run's plan order:
-   * an object that passed in the run is tested again against the fixed object;
+   * an object that passed in the run is tested again against the fixed object; so is one whose
+     pass the run withdrew only because this object failed after it (a dependency cycle);
    * an object the failure blocked is now converted, deployed and tested by the engine's
      own converter, as the run would have done;
    * anything else (its own needs_human, error or readiness stop) is listed, not touched.
@@ -112,7 +113,8 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
 
     ``engine``: the PipelineEngine the run came from (its dialect, stages and tests). Gemini
     is never used here. Raises FixRefused when the fix cannot be checked at all."""
-    from app.orchestration.pipeline import analyse, failure_paths, plan_order
+    from app.orchestration.pipeline import (
+        analyse, failure_paths, plan_order, sign_offs, status_before_withdrawal, with_sign_off)
 
     options = options or run.options.model_copy(update={"gemini": False, "gemini_request_budget": 0})
     ticket = next((t for t in run.tickets if t.ticket_id == ticket_id), None)
@@ -140,8 +142,16 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
     tests = {o.object_id: engine.tests_for(o.object_id, options.with_edge_cases) for o in objects}
     if fixed_object_cases is not None:   # the fix itself is judged by more than the run used (Option C);
         tests[obj.object_id] = fixed_object_cases(obj.object_id)   # objects re-tested keep the run's tests
-    connected = failure_paths(analysis.graph, obj.object_id)
-    plan = [o for o in plan_order(objects, analysis.graph, lambda i: tests[i]) if o.object_id in connected]
+    needs_sign_off = sign_offs(analysis)
+    reach = analysis.reach                             # as the run blocks: also what fires a trigger indirectly
+    connected = failure_paths(reach, obj.object_id)
+    plan = [o for o in plan_order(objects, reach, lambda i: tests[i]) if o.object_id in connected]
+    # Passes the run withdrew because something in the same cycle failed later: these objects failed nothing.
+    withdrawn = {o.object_id: status for o in run.objects if (status := status_before_withdrawal(o)) is not None}
+    causes = {o.object_id: failure_paths(reach, o.object_id) for o in run.objects
+              if o.status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR)
+              and o.object_id not in withdrawn and o.object_id != obj.object_id}
+    unsound = sorted(i for i, paths in causes.items() if obj.object_id in paths)
 
     retested: list[Retest] = []
     with engine.stages(env, objects, options, None) as stages:
@@ -149,6 +159,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
             raise FixRefused("this engine's converter cannot deploy a human fix (no target_for / deployer)")
         fix = engine.repair_loop(RepairDeps(converter=HumanFix(stages.converter, obj, fixed_code),
                                             validate=stages.validate, max_attempts=1), obj, tests[obj.object_id])
+        fix = with_sign_off(fix, needs_sign_off.get(obj.object_id))
         fixed = status_for_repair(fix)
         if fixed in _WORKED:
             broken: set[str] = set()          # connected objects that fail now: what they block stays blocked
@@ -165,13 +176,23 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                                            f"not re-tested: it {unsafe[other.object_id]}, a quoted, case-sensitive "
                                            "name PixelVyne cannot test safely"))
                     continue
-                if was_status in _WORKED:
+                if other.object_id in withdrawn and (
+                        remaining := sorted(i for i, paths in causes.items() if other.object_id in paths)):
+                    retested.append(Retest(other.object_id, was_status.value, None,
+                                           f"not re-tested: it passed before {', '.join(remaining)} failed, which this "
+                                           "fix does not change"))
+                    continue
+                had = withdrawn.get(other.object_id, was_status)
+                if had in _WORKED:
                     version = (was.repair.last_deployed_version or 1) if was and was.repair else 1
                     validation = stages.validate(other, tests[other.object_id], version)
-                    now = (ObjectStatus.PASSED if validation.status.value == "passed" and was_status is ObjectStatus.PASSED
+                    now = (ObjectStatus.PASSED if validation.status.value == "passed" and had is ObjectStatus.PASSED
+                           and other.object_id not in needs_sign_off
                            else ObjectStatus.PASSED_NEEDS_REVIEW if validation.status.value == "passed"
                            else ObjectStatus.NEEDS_HUMAN)
-                    retested.append(Retest(other.object_id, was_status.value, now.value, "tested again"))
+                    how = (f"tested again: the run withdrew its pass because {obj.object_id} failed"
+                           if other.object_id in withdrawn else "tested again")
+                    retested.append(Retest(other.object_id, was_status.value, now.value, how))
                 elif was is not None and was_status is ObjectStatus.NOT_CONVERTED and obj.object_id in was.blocked_by \
                         and sorted(set(was.blocked_by) - {obj.object_id}):
                     others = sorted(set(was.blocked_by) - {obj.object_id})
@@ -183,7 +204,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                     repair = engine.repair_loop(RepairDeps(converter=stages.converter, validate=stages.validate,
                                                            max_attempts=options.max_repair_attempts),
                                                 other, tests[other.object_id])
-                    now = status_for_repair(repair)
+                    now = status_for_repair(with_sign_off(repair, needs_sign_off.get(other.object_id)))
                     retested.append(Retest(other.object_id, was_status.value, now.value, "converted and tested"))
                 else:
                     retested.append(Retest(other.object_id, _value(was_status), None,
@@ -192,7 +213,7 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
                 if now not in _WORKED:
                     broken.add(other.object_id)
 
-    status, reason = _verdict(fixed, fix, retested, ticket)
+    status, reason = _verdict(fixed, fix, retested, ticket, unsound)
     from app.migration.features import invoker_rights, package_symbols
 
     if status is not TicketStatus.STILL_NEEDS_INTERVENTION and invoker_rights(obj, package_symbols(objects)):
@@ -206,6 +227,9 @@ def verify_fix(run: MigrationRun, ticket_id: str, fixed_code: str, *, sources: l
         status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE
         reason = (f"{reason}; its package cannot be used yet: Oracle compiles a package body as one unit, and "
                   f"{', '.join(others)} failed in the run")
+    if status is not TicketStatus.STILL_NEEDS_INTERVENTION and obj.object_id in needs_sign_off:
+        status = TicketStatus.VERIFIED_IMPACT_INCOMPLETE      # tested against a definition that was not read completely
+        reason = f"{reason}; {needs_sign_off[obj.object_id]}"
     # The record is shown and stored: no credential from the human's code in it (as for the run).
     from app.orchestration.run_result import _redact_strings
 
@@ -269,7 +293,9 @@ def _quoted_reach(objects) -> dict[str, str]:
         node = queue.popleft()
         for user in users.get(node, ()):
             if user not in found:
-                found[user] = (f"uses {node}, declared as {quoted[node]}" if node in quoted
+                found[user] = (f"uses or reaches {quoted[node]}, a quoted name with characters PixelVyne does not support"
+                               if node in quoted.named_by else
+                               f"uses {node}, declared as {quoted[node]}" if node in quoted
                                else f"uses {node}, which {found[node]}")
                 queue.append(user)
     return found
@@ -284,8 +310,8 @@ def _value(status) -> str:
     return status.value if status is not None else "not in the run"
 
 
-def _verdict(fixed: ObjectStatus, fix: RepairRun, retested: list[Retest], ticket: RepairTicket
-             ) -> tuple[TicketStatus, str]:
+def _verdict(fixed: ObjectStatus, fix: RepairRun, retested: list[Retest], ticket: RepairTicket,
+             unsound: list[str]) -> tuple[TicketStatus, str]:
     if fixed not in _WORKED:
         return TicketStatus.STILL_NEEDS_INTERVENTION, f"the fix did not pass: {fix.reason}"
     failed = [r for r in retested if r.after is not None and r.after not in (s.value for s in _WORKED)]
@@ -293,8 +319,9 @@ def _verdict(fixed: ObjectStatus, fix: RepairRun, retested: list[Retest], ticket
         return (TicketStatus.STILL_NEEDS_INTERVENTION,
                 "the fix passed its tests but breaks " + ", ".join(f"{r.object_id} ({r.after})" for r in failed))
     unchecked = [r for r in retested if r.after is None]
-    if not ticket.impact.impact_complete or unchecked:
+    if not ticket.impact.impact_complete or unchecked or unsound:
         why = list(ticket.impact.incomplete_reasons) + [f"{r.object_id}: {r.how}" for r in unchecked]
+        why += [f"it relies on {i}, which failed in the run" for i in unsound]
         return (TicketStatus.VERIFIED_IMPACT_INCOMPLETE,
                 "the fix passed and every re-tested object passed, but not everything could be checked: "
                 + "; ".join(why))

@@ -53,7 +53,9 @@ CREATE TABLE legacy.depts (dept_id NUMBER PRIMARY KEY, boss_id NUMBER REFERENCES
 BEGIN SELECT COUNT(*) INTO v FROM employees; RETURN v; END;
 /
 CREATE OR REPLACE FUNCTION hr_total RETURN NUMBER AS v NUMBER; BEGIN
-  SELECT COUNT(*) INTO v FROM hr.employees e JOIN depts d ON d.dept_id = e.dept_id; RETURN v + hr.emp_seq.CURRVAL; END;
+  SELECT COUNT(*) INTO v FROM hr.employees e JOIN depts d ON d.dept_id = e.dept_id; RETURN v; END;
+/
+CREATE OR REPLACE FUNCTION hr_last RETURN NUMBER AS BEGIN RETURN hr.emp_seq.CURRVAL; END;
 /
 CREATE OR REPLACE FUNCTION fin_total RETURN NUMBER AS v NUMBER; BEGIN SELECT SUM(amount) INTO v FROM finance.ledger; RETURN v; END;
 /
@@ -113,8 +115,8 @@ def test_unqualified_names_resolve_in_the_objects_own_schema(parsed):
 
 
 def test_qualified_names_resolve_across_schemas(parsed):
-    assert deps(parsed, "function:legacy.hr_total") == ["sequence:hr.emp_seq", "table:hr.employees",
-                                                        "table:legacy.depts"]
+    assert deps(parsed, "function:legacy.hr_total") == ["table:hr.employees", "table:legacy.depts"]
+    assert deps(parsed, "function:legacy.hr_last") == ["sequence:hr.emp_seq"]
     assert deps(parsed, "function:legacy.fin_total") == ["table:finance.ledger"]
     assert deps(parsed, "table:legacy.depts") == ["table:hr.employees"]                     # a cross-schema FK
     assert set(deps(parsed, "function:legacy.uses_hr_code")) == {"function:hr.headcount", "function:hr.pay_pkg.net"}
@@ -143,6 +145,7 @@ def test_routes_follow_the_schema_map(parsed):
         routes = {k: v.value for k, v in routes_for(parsed.objects).items()}
     assert routes["function:legacy.local_count"] == "rules"
     assert routes["function:legacy.hr_total"] == "rules"                     # HR is mapped: the rules apply it
+    assert routes["function:legacy.hr_last"] == "review"                     # hands a sequence number on
     assert routes["function:legacy.fin_total"] == "review"                   # FINANCE is not
     assert routes["function:hr.headcount"] == "review"                       # routines outside the upload schema
     assert routes["function:legacy.uses_hr_code"] == "review"
@@ -188,6 +191,10 @@ def test_a_cross_schema_routine_translates_to_the_mapped_names(parsed):
         result = translate_plsql(obj.source_code, kind="function", name="hr_total", context=context)
     assert result.unsupported == []
     assert "FROM hr_target.employees AS e JOIN depts AS d" in result.code
+    last = next(o for o in parsed.objects if o.object_id == "function:legacy.hr_last")
+    with schema_map_in_use(MAP):
+        result = translate_plsql(last.source_code, kind="function", name="hr_last",
+                                 context=build_contexts(parsed.objects)[last.object_id])
     assert "CURRVAL('hr_target.emp_seq')" in result.code
 
 
@@ -211,7 +218,8 @@ def test_a_multi_schema_run_converts_only_what_the_map_allows():
         result = run(FILES, stages=stages)
     got = statuses(result)
     assert got["function:legacy.local_count"] == "passed" and got["function:legacy.hr_total"] == "passed"
-    assert got["function:legacy.fin_total"] == "needs_human" and got["function:hr.headcount"] == "needs_human"
+    # The fake migrator calls finance's table present; the engine never believes that of an unmapped schema.
+    assert got["function:legacy.fin_total"] == "not_converted" and got["function:hr.headcount"] == "needs_human"
     assert got["function:legacy.both_totals"] == "not_converted"            # depends on a review object
     assert got["function:legacy.hr_gap"] == "not_converted"                 # stopped by readiness
     assert got["function:legacy.uses_hr_code"] == "not_converted"           # calls HR routines

@@ -622,6 +622,10 @@ def test_a_foreign_key_needs_a_key_that_the_other_table_really_gets():
     ("/* old\nREM x */", True), ("/* old\nPROMPT it's */", True), ("REM /* x", True), ("PROMPT it's gone", True), ("REMARK -- '", True),
     ("COMMENT ON TABLE u IS 'a\nREM b';", True), ("COMMENT ON TABLE u IS q'[it's\nREM b]';", True), ("/* REM x", None)])
 def test_a_line_of_sqlplus_hides_nothing_after_it(before, drops):
+    if drops is None:                                          # the upload is refused
+        with pytest.raises(MigrationInputError, match="unclosed comment"):
+            good_goes_on(with_ddl(after=f"{before}\nDROP TABLE u;"))
+        return
     assert not good_goes_on(with_ddl(after=f"{before}\nDROP TABLE u;"))
     if drops:
         assert good_goes_on(with_ddl(after=f"{before}\nDROP TABLE other;"))
@@ -669,6 +673,15 @@ def test_what_runs_when_a_package_is_first_used_stops_all_of_it(parts):
     result = run({"a.sql": OTHER + package(**parts) + CALLER}, stages=FakeStages(fail={"function:legacy.z.f"}))
     if "z.v" not in str(parts):
         assert {i for i, s in statuses(result).items() if s == "passed"} & {A, GOOD, "procedure:legacy.caller"} == set()
+
+
+@pytest.mark.parametrize("table", ["id NUMBER, f BFILE", "id NUMBER REFERENCES hr.x (id)", "id NUMBER"], ids=str)
+def test_a_begin_block_that_uses_a_table_for_a_person_stops_the_whole_package(table):
+    """The BEGIN block runs before any routine of the package, so none of them passes, and no caller."""
+    text = f"CREATE TABLE odd ({table});\n" + package(body="n NUMBER;", init="BEGIN SELECT COUNT(*) INTO n FROM odd; ")
+    result = statuses(run({"a.sql": text + CALLER}))
+    works = table == "id NUMBER"
+    assert {result[i] == "passed" for i in (A, GOOD, "procedure:legacy.caller")} == {works}, result
 
 
 def test_a_routine_that_uses_a_stopped_package_stops_no_other_routine():
