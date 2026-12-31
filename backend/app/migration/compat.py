@@ -124,6 +124,23 @@ HELPERS = (
 )
 
 
+def changed_helpers(conn) -> list[str]:
+    """The helpers that are not exactly as this version installs them (body, language, settings, owner), and
+    anything else in the schema: each is something the platform did not put there."""
+    bodies = {PATH_CHECK_FUNCTION: _FUNCTION_SQL, CYCLE_CHECK_FUNCTION: _CYCLE_FUNCTION_SQL}
+    expected = {(name, argtypes): (bodies[name].split("$fn$")[1], "plpgsql", False, "s",
+                                   ["search_path=pg_catalog, pg_temp"], True)
+                for name, _signature, argtypes, _kind in HELPERS}
+    rows = conn.execute(
+        "SELECT p.proname, p.proargtypes::text, p.prosrc, l.lanname, p.prosecdef, p.provolatile::text, p.proconfig, "
+        "       r.rolsuper FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace JOIN pg_language l "
+        "    ON l.oid = p.prolang JOIN pg_roles r ON r.oid = p.proowner WHERE n.nspname = %s ORDER BY 1, 2",
+        (COMPAT_SCHEMA,)).fetchall()
+    found = {(name, argtypes): tuple(rest) for name, argtypes, *rest in rows}
+    return sorted(f"{COMPAT_SCHEMA}.{name}" for name, argtypes in expected.keys() | found.keys()
+                  if found.get((name, argtypes)) != expected.get((name, argtypes)))
+
+
 def ensure_compat(cur: psycopg.Cursor, *, deployer_role: str, runner_role: str) -> None:
     """Install (or re-apply) the compatibility schema, its functions (``HELPERS``) and their grants.
 

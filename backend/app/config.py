@@ -25,6 +25,10 @@ class Settings(BaseSettings):
     # Platform database (SQLAlchemy URL, managed by Alembic)
     APP_DATABASE_URL: str = "postgresql+psycopg://pixelvyne:pixelvyne@localhost:5432/pixelvyne"
 
+    # How long a migration (alembic upgrade) waits for another migration, or for a table in use,
+    # before it gives up and changes nothing.
+    MIGRATION_LOCK_TIMEOUT_SECONDS: int = Field(default=10, ge=1, le=600)
+
     # Target sandbox (plain libpq URL for psycopg)
     TARGET_DATABASE_URL: str = "postgresql://sandbox:sandbox@localhost:5433/target"
     # The target database's name, set on its own: run_repair.py's pre-flight and the deployer check
@@ -45,6 +49,13 @@ class Settings(BaseSettings):
     # defaults: a live run is refused until both are set. Secret: they hold the roles' passwords.
     TARGET_DEPLOYER_URL: SecretStr | None = None
     TARGET_RUNNER_URL: SecretStr | None = None
+    # pv_schema_owner (setup_target_roles.py --schema-owner): only for a run that creates the tables itself.
+    TARGET_SCHEMA_OWNER_URL: SecretStr | None = None
+    # Who makes the target's tables in a live run (schema/migrator.py, docs/oracle-copy.md). Any other word stops
+    # the application; nothing else can turn "migrate" on, and it never falls back to "prepared".
+    #   prepared  somebody made them before; the run only checks them, never their data
+    #   migrate   the run creates them in an EMPTY target and copies the rows from the throwaway Oracle copy
+    PV_TARGET_PREPARATION: Literal["prepared", "migrate"] = "prepared"
     # Live runs execute the Oracle originals during tests, so they are allowed only against a
     # non-production copy of Oracle. The operator confirms ORACLE_DSN is such a copy by setting this.
     PV_ORACLE_NON_PRODUCTION: bool = False

@@ -258,8 +258,9 @@ def _readiness_line(html: str) -> str:
 def test_readiness_says_proceeding_is_not_acceptance_and_names_the_open_gates():
     line = _readiness_line(render_run_report(SAMPLE))
     assert line.startswith("16 object(s) can proceed to conversion (nothing in the code stops them); cannot proceed: none.")
-    assert "Proceeding is not acceptance: 2 of them have findings a person must review or accept" in line
+    assert "Proceeding is not acceptance: 4 of them have findings a person must review or accept" in line
     assert "org_chart (review required)" in line and "monthly_payroll (warning)" in line
+    assert "departments (warning)" in line and "employees (warning)" in line      # their seed rows are not read
 
 
 def test_readiness_without_open_findings_says_so():
@@ -275,4 +276,4 @@ def test_a_blocked_object_is_not_listed_as_an_open_gate():
                                      "cannot_proceed": [blocked]})
     line = _readiness_line(render_run_report(SAMPLE.model_copy(update={"readiness": readiness})))
     assert "cannot proceed: org_chart." in line and "org_chart (review required)" not in line
-    assert "1 of them have findings" in line and "monthly_payroll (warning)" in line
+    assert "3 of them have findings" in line and "monthly_payroll (warning)" in line
