@@ -1,4 +1,4 @@
-"""Assemble a MigrationRun (contract 0.8) from what the engine's stages produced.
+"""Assemble a MigrationRun (contract 0.11) from what the engine's stages produced.
 
 The engine's own side of the contract: it knows each object's route and turns repair runs,
 schema outcomes and Gemini call records into ObjectOutcomes. ``build_migration_run`` gives
@@ -10,11 +10,12 @@ Used by scripts/build_run_fixture.py today, and by run_migration (M1) next.
 
 from __future__ import annotations
 
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Collection, Iterable, Mapping
 from dataclasses import asdict
 from datetime import datetime
 from typing import Literal
 
+from app.contracts.pipeline import SUCCESS, TRIGGER_NOTE
 from app.contracts import (
     GeminiCall,
     IRObject,
@@ -35,7 +36,9 @@ from app.contracts import (
     status_for_schema,
 )
 from app.contracts.readiness import redact
+from app.migration.caught_errors import RoutineEffects
 from app.migration.features import Handling, package_symbols, column_types, detect_features, known_names, quoted_case_names
+from app.migration.sequence_flow import generated_columns
 
 _ROUTE_BY_HANDLING = {Handling.RULE: Route.RULES, Handling.LLM: Route.GEMINI, Handling.REVIEW: Route.REVIEW}
 #: Why a package is never converted on its own (the converter's D1 decision).
@@ -54,7 +57,8 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
     names = known_names(objects)
     packages = package_symbols(objects)
     columns = column_types(objects)
-    unsupported = quoted_case_names(objects)
+    unsupported, generated = quoted_case_names(objects), generated_columns(objects)
+    effects = RoutineEffects(objects)
     routes = {}
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE):
@@ -64,7 +68,7 @@ def routes_for(objects: Iterable[IRObject]) -> dict[str, Route]:
         else:
             handling = detect_features(obj.source_code, package=obj.package, packages=packages,
                                        names=names, columns=columns, references=[obj.object_id, *obj.depends_on],
-                                       unsupported=unsupported).handling
+                                       unsupported=unsupported, effects=effects, generated=generated).handling
             routes[obj.object_id] = _ROUTE_BY_HANDLING[handling]
     return routes
 
@@ -95,6 +99,18 @@ def gemini_calls(records: Iterable) -> list[GeminiCall]:
     return [GeminiCall(**asdict(r)) for r in records]
 
 
+def _naming_triggers(outcomes: list[ObjectOutcome], objects: list[IRObject]) -> list[ObjectOutcome]:
+    """A table or view passes without its trigger, which it does not rely on; its own reason then says that the
+    trigger did not pass, so that its line alone does not read as if everything on it worked."""
+    statuses = {o.object_id: o.status for o in outcomes}
+    missing: dict[str, list[str]] = {}
+    for obj in sorted(objects, key=lambda o: o.object_id):
+        if obj.trigger is not None and statuses[obj.object_id] not in SUCCESS:
+            missing.setdefault(obj.trigger.table, []).append(f"{obj.object_id} ({statuses[obj.object_id].value})")
+    return [o if o.object_id not in missing or o.status not in SUCCESS else o.model_copy(update={"reason": (
+        f"{o.reason}{TRIGGER_NOTE}{', '.join(missing[o.object_id])} did not pass")}) for o in outcomes]
+
+
 def build_migration_run(
     *,
     run_id: str,
@@ -116,6 +132,7 @@ def build_migration_run(
     problems: list[str] | None = None,
     status: RunStatus = RunStatus.COMPLETED,
     readiness: ReadinessReport,
+    needs_sign_off: Collection[str] = (),
     make_tickets: Callable[[list[ObjectOutcome]], list[RepairTicket]] | None = None,
 ) -> MigrationRun:
     """One outcome per object, then the run (whose validator checks every promise again).
@@ -125,7 +142,8 @@ def build_migration_run(
     the repair loop (status error). When ``status`` is not_run, every routine and view is
     not_converted with the run's problems as the reason. ``readiness`` (0.8) is passed through
     as built; ``make_tickets`` gets the outcomes and returns the tickets (readiness.build_tickets).
-    The run's validator checks both against the outcomes.
+    The run's validator checks both against the outcomes. ``needs_sign_off``: the tables and sequences
+    that are ready, but whose full definition nobody read; the schema result says why.
     """
     calls, not_converted, blocked_by = calls or {}, dict(not_converted or {}), blocked_by or {}
     errors = errors or {}
@@ -139,10 +157,14 @@ def build_migration_run(
         if route is Route.SCHEMA:
             if schema is None:
                 raise ValueError(f"no schema outcome for {obj.object_id}")
-            outcomes.append(ObjectOutcome(**base, route=route, status=status_for_schema(schema), reason=schema.reason))
-        elif status is RunStatus.NOT_RUN:
+            ends = status_for_schema(schema)
+            if ends is ObjectStatus.PASSED and obj.object_id in needs_sign_off:
+                ends = ObjectStatus.PASSED_NEEDS_REVIEW
+            outcomes.append(ObjectOutcome(**base, route=route, status=ends, reason=schema.reason))
+        elif status in (RunStatus.NOT_RUN, RunStatus.FAILED):
             outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.NOT_CONVERTED,
-                                          reason="Not converted: the run did not start. " + "; ".join(problems or [])))
+                                          reason=("Not converted: the run did not start. " if status is RunStatus.NOT_RUN else
+                                                  "Not converted: the tables could not be migrated. ") + "; ".join(problems or [])))
         elif obj.object_id in errors:   # the engine failed on it outside the repair loop (always unexplained, A16)
             outcomes.append(ObjectOutcome(**base, route=route, status=ObjectStatus.ERROR, reason=errors[obj.object_id],
                                           gemini_calls=calls.get(obj.object_id, [])))   # sent before it failed
@@ -156,6 +178,8 @@ def build_migration_run(
                                           blocked_by=blocked_by.get(obj.object_id, [])))
         else:
             raise ValueError(f"{obj.object_id} has no repair run, schema outcome or reason: a silent skip")
+    if status is RunStatus.COMPLETED:
+        outcomes = _naming_triggers(outcomes, objects)
     outcomes = [redacted_outcome(o) for o in outcomes]
     problems = [redact(p) for p in problems or []]
     return MigrationRun(

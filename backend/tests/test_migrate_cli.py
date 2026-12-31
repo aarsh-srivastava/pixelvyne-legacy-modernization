@@ -41,7 +41,7 @@ def cli(monkeypatch):
     monkeypatch.setattr(module, "PipelineEngine", lambda *a, **k: PipelineEngine(
         stages, oracle_answers="recorded", tests_for=one_test, redis_check=lambda url: None,
         gemini_configured=lambda: True))
-    monkeypatch.setattr(module, "PreparedTargetSchema", FakeSchemaMigrator)
+    monkeypatch.setattr(module, "schema_migrator", lambda *_: FakeSchemaMigrator())
     for name, value in SECRETS.items():
         monkeypatch.setenv(name, value)
     monkeypatch.setenv("PV_ORACLE_NON_PRODUCTION", "true")
@@ -99,7 +99,7 @@ def test_selected_objects_only_and_the_exit_code_ignores_unselected_ones(cli, tm
 
 
 def test_a_target_that_is_not_ready_is_exit_2(cli, tmp_path, capsys, monkeypatch):
-    monkeypatch.setattr(cli, "PreparedTargetSchema", lambda: FakeSchemaMigrator(missing={"table:legacy.employees"}))
+    monkeypatch.setattr(cli, "schema_migrator", lambda *_: FakeSchemaMigrator(missing={"table:legacy.employees"}))
     assert cli.main([str(folder(tmp_path, *SAMPLE)), "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
     out = capsys.readouterr().out
     assert "The target is not ready. Nothing was converted and Gemini was not called" in out
@@ -170,3 +170,33 @@ def test_a_target_in_use_by_another_live_run_is_not_run(cli, tmp_path, capsys, m
     monkeypatch.setattr(cli, "live_target_lock", busy)
     assert cli.main([str(folder(tmp_path, *SAMPLE)), "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
     assert BUSY in capsys.readouterr().out and cli.stages.llm == "not opened"
+
+
+def test_tables_that_could_not_be_migrated_are_exit_4_with_a_run_file(cli, tmp_path, monkeypatch, capsys):
+    from app.contracts import SchemaMigrationResult, SchemaObjectOutcome
+
+    class Failing:
+        def migrate(self, sources, env, *, expected_tables, expected_sequences):
+            return SchemaMigrationResult(mode="migrated", migrator="m", database=env.database_name, problems=["a cause"], objects=[
+                SchemaObjectOutcome(object_id=i, status="failed", reason="r") for i in expected_tables + expected_sequences])
+
+    monkeypatch.setattr(cli, "schema_migrator", lambda *_: Failing())
+    code = cli.main([str(folder(tmp_path, *SAMPLE)), "-o", str(tmp_path / "out"), "--with-generated"])
+    out = capsys.readouterr().out
+    assert code == cli.EXIT_FAILED and cli.stages.converted == []
+    assert "The tables could not be migrated" in out and "  - a cause" in out and "Exit 4 (FAILED)" in out
+    assert "generated" not in out.lower()
+    run = json.loads((tmp_path / "out" / "migration_run.json").read_text(encoding="utf-8"))
+    assert run["status"] == "failed" and run["problems"] == ["a cause"]
+
+
+@pytest.mark.parametrize("word, says", [("copy", "PV_TARGET_PREPARATION must be"), ("", "PV_TARGET_PREPARATION must be"),
+                                        ("migrate", "needs TARGET_SCHEMA_OWNER_URL")])
+def test_an_unusable_choice_of_who_makes_the_tables_runs_nothing(cli, tmp_path, monkeypatch, capsys, word, says):
+    from app.orchestration.live_engine import schema_migrator
+
+    monkeypatch.setattr(cli, "schema_migrator", schema_migrator)
+    monkeypatch.setenv("PV_TARGET_PREPARATION", word)
+    monkeypatch.delenv("TARGET_SCHEMA_OWNER_URL", raising=False)
+    assert cli.main([str(folder(tmp_path, *SAMPLE)), "-o", str(tmp_path / "out")]) == cli.EXIT_NOT_RUN
+    assert says in capsys.readouterr().out and cli.stages.converted == [] and not (tmp_path / "out").exists()

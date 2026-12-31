@@ -4,6 +4,7 @@ Does exactly what a user does in the web app, against the running API and worker
 create a project, upload the sample's Oracle files, start a migration, follow it until it ends,
 print the outcome per object, and download the report (HTML and JSON).
 
+    docker compose run --rm api alembic upgrade head    # the first time, and after a new revision
     docker compose up -d            # app-db, target-db, redis, api, worker (and oracle, which the
                                     # worker waits for; the demo itself uses recorded answers)
     python scripts/demo_e2e.py                      # API at http://localhost:8000

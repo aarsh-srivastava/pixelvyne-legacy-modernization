@@ -1,4 +1,4 @@
-"""Build the MigrationRun sample fixture (contract 0.8) from a real run of the sample.
+"""Build the MigrationRun sample fixture (contract 0.11) from a real run of the sample.
 
 What runs is real: the parser, PreparedTargetSchema, the converter (Gemini OFF: no calls,
 no key needed), the restricted deployer and the repair loop, on PostgreSQL. Only Oracle's
@@ -105,4 +105,8 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    from app.schema.active import schema_map_in_use
+    from app.schema.cli import load_schema_map
+
+    with schema_map_in_use(load_schema_map(None)):     # the sample's map, said here: no default behind it
+        sys.exit(main())

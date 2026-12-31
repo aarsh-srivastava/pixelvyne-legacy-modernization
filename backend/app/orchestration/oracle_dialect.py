@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Iterator, Mapping
+from typing import Any
 
 from app.contracts import ExecutionError, IRObject, MigrationInputError, ObjectIdCollisionError, TargetEnvironment
 from app.orchestration.dialect import Detection, ParsedSources, SourceRunner
@@ -36,11 +37,21 @@ class OracleDialect:
             parsed = parse_sources_detailed(dict(sources))
         except (DuplicateDefinitionError, AmbiguousSchemaError, ObjectIdCollisionError) as exc:
             raise MigrationInputError(str(exc)) from exc
+        if parsed.unread and not parsed.objects:
+            # A finding needs an object to stand on, and a run of no object would look like a success.
+            listed = "; ".join(f"{u.file} line {u.lines[0]}: {u.what}" for u in parsed.unread[:10])
+            more = f"; and {len(parsed.unread) - 10} more" if len(parsed.unread) > 10 else ""
+            raise MigrationInputError("the upload holds no table, view, sequence, routine, package or trigger, only "
+                                      f"statements PixelVyne does not read: {listed}{more}")
         return ParsedSources(parsed.objects, parsed.locations, parsed.declared_names, parsed.declared_schemas,
-                             parsed.reference_notes)
+                             parsed.reference_notes, parsed.joined_words, parsed.unread,
+                             parsed.reenabled_triggers)
 
     # 2 ------------------------------------------------------------------ detect
     def detect(self, parsed: ParsedSources, graph) -> Detection:
+        from app.migration.null_uniqueness import nullable_unique_keys
+        from app.migration.unverified import changed_by_unread, later_keys
+        from app.migration.table_reach import with_unseen_uses
         from app.orchestration.readiness import build_readiness
         from app.orchestration.run_result import routes_for
         from app.parsers.references import references_by_line
@@ -49,8 +60,14 @@ class OracleDialect:
                                         parsed.declared_schemas)
         routes = routes_for(parsed.objects)
         readiness = build_readiness(parsed.objects, routes, graph, references, parsed.locations,
-                                    reference_notes=parsed.reference_notes)
-        return Detection(routes=routes, references=references, readiness=readiness)
+                                    reference_notes=parsed.reference_notes, joined_words=parsed.joined_words,
+                                    unread=parsed.unread, reenabled_triggers=parsed.reenabled_triggers)
+        keys = later_keys(parsed.unread, parsed.objects)
+        return Detection(routes=routes, references=references, readiness=readiness,
+                         reach=with_unseen_uses(parsed.objects, graph, parsed.joined_words, [key for key, _ in keys]),
+                         changed=changed_by_unread(parsed.unread, parsed.objects, parsed.locations, parsed.reenabled_triggers),
+                         later_keys=keys,
+                         looser_keys=nullable_unique_keys(parsed.objects))
 
     # 3 ------------------------------------------------------------------ translate
     def translator(self, deployer, objects: list[IRObject], llm):
@@ -61,18 +78,28 @@ class OracleDialect:
     # 4 ------------------------------------------------------------------ run on the source
     @contextlib.contextmanager
     def source_session(self, env: TargetEnvironment) -> Iterator[SourceRunner]:
+        from app.validation.oracle_runner import run_oracle
+
+        with self.source_connection(env) as conn:
+            def run(obj, case, watch_tables, objects=None):
+                return run_oracle(conn, obj, case, watch_tables, objects)
+            yield run
+
+    @contextlib.contextmanager
+    def source_connection(self, env: TargetEnvironment) -> Iterator[Any]:
+        """A connection to the throwaway copy, with the time limits; refused without the marker table."""
         driver = self.driver
         if driver is None:
             import oracledb as driver
-        from app.validation.oracle_runner import run_oracle
+        from app.orchestration.source_guard import require_disposable_copy
 
         connect_seconds, call_ms = oracle_time_limits()
         with driver.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
                             dsn=env.oracle_dsn, tcp_connect_timeout=connect_seconds) as conn:
             conn.call_timeout = call_ms      # one round-trip; a hung call fails its test (never passes)
-            def run(obj, case, watch_tables, objects=None):
-                return run_oracle(conn, obj, case, watch_tables, objects)
-            yield run
+            require_disposable_copy(conn)    # before any code runs on this connection
+
+            yield conn
 
     # 5 ------------------------------------------------------------------ classify errors
     def categorize(self, error: ExecutionError | None) -> str | None:
