@@ -2,9 +2,10 @@
 -- category: packages
 -- title: Package member using a sequence
 -- why: next_id returns order_seq.NEXTVAL; the sequence rule applies. The first NEXTVAL of a new sequence is its
--- why: START WITH value: 1000.
+-- why: START WITH value: 1000. It is kept in a variable and passed on, so it can reach a table whose sequence is set
+-- why: from other rows: a person decides (#94).
 -- expect package:legacy.ids_pkg: stop
--- expect function:legacy.ids_pkg.next_id: pass
+-- expect function:legacy.ids_pkg.next_id: stop
 -- expect sequence:legacy.order_seq: pass
 -- dep: function:legacy.ids_pkg.next_id -> sequence:legacy.order_seq
 -- test: {"id": "pk-016-a", "object": "function:legacy.ids_pkg.next_id", "inputs": {}, "oracle": {"return": 1000}}

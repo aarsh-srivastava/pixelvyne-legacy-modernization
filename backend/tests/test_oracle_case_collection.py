@@ -24,7 +24,7 @@ import pytest
 
 from tests.oracle_cases import catalogue, runner
 from tests.oracle_cases.known import FINDINGS, KNOWN, KnownFinding, check
-from tests.oracle_cases.targets import TARGETS, observe_target
+from tests.oracle_cases.targets import FOR_A_PERSON, TARGETS, observe_target
 
 CASES = catalogue.load_cases()
 BY_ID = {c.id: c for c in CASES}
@@ -212,4 +212,5 @@ def test_the_clock_tests_run_at_midday_whatever_the_time_is():
 def test_db_what_the_target_check_accepts_today(row, admin_url):
     # Records today's behaviour (see targets.py): a changed answer must change the table and the document too.
     run, table = observe_target(row, admin_url)
-    assert (run, table) == (("completed", "passed") if row.accepted else ("not_run", "needs_human"))
+    expected = ("completed", "passed") if row.accepted else ("not_run", "needs_human")
+    assert (run, table) == (("completed", "needs_human") if row.id in FOR_A_PERSON else expected)

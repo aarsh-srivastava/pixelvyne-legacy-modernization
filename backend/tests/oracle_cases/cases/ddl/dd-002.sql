@@ -1,10 +1,9 @@
 -- id: dd-002
 -- category: ddl
 -- title: CHECK constraint
--- why: Oracle enforces CHECK (cost >= 0); the planner does not create CHECK constraints (schema/ddl.py, noted), and
--- why: the prepared-target check does not compare them. A target that accepts negative costs is more permissive
--- why: than Oracle: the table must not be reported as passed (never drop a constraint silently).
--- expect table:legacy.priced_item: not_pass
+-- why: Oracle enforces CHECK (cost >= 0). The planner creates it and the target check compares it (#80); targets.py
+-- why: shows that a target without it, or with another one, does not pass.
+-- expect table:legacy.priced_item: pass
 -- file: 01_tables.sql
 CREATE TABLE priced_item (
   item_id NUMBER(8)    PRIMARY KEY,

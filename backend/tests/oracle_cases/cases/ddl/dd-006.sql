@@ -2,8 +2,7 @@
 -- category: ddl
 -- title: Virtual column
 -- why: GENERATED ALWAYS AS (qty * price) VIRTUAL computes the value; a plain column would accept any value. No
--- why: rule: must not pass; a table that cannot be planned is missing, so the run does not start.
--- run: not_run
+-- why: rule: must not pass. Only this table stops; the run goes on (#77).
 -- expect table:legacy.line_v: not_pass
 -- file: 01_tables.sql
 CREATE TABLE line_v (

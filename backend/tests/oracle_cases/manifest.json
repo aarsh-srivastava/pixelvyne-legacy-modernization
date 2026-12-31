@@ -1348,9 +1348,9 @@
    "category": "ddl",
    "file": "cases/ddl/dd-018.sql",
    "title": "Global temporary table",
-   "objects": 1,
+   "objects": 0,
    "tests": 0,
-   "uncertain": true
+   "uncertain": false
   },
   {
    "id": "dd-019",

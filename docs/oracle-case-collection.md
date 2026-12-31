@@ -101,18 +101,27 @@ Run **every** case (`PV_ORACLE_CASES=all`, with `PV_REQUIRE_DB=1` and a throwawa
 touches `backend/app/`, on the merged code. A green default run is not enough: the 40 default cases have missed
 changes in behaviour that the full collection shows. CI runs only the default cases, so this is a manual step.
 
-### After merge: steps still to do
+### What changed since the results below
 
-These belong to pull requests that are not merged yet. Until then the markers and expectations stay as they are.
-**After both #58 and #64 are merged:**
+The results, the findings and the appendix describe the base `233623f`. The case files, `known.py` and `targets.py`
+describe the code they stand next to. The pull requests merged since then changed these cases:
 
-1. Run every case on the merged code. The strict markers of changed cases then fail.
-2. Remove the OC-20 markers of **pk-023** and **rt-022** from `known.py`, if every object of the case now ends as the
-   case expects. If a verdict only changed, update the finding instead.
-3. Change the expectation of **dd-029** (XMLTYPE column): it says today that the whole run does not start
-   (`run: not_run`). With #58 a table that cannot be migrated stops only itself and what uses it.
-4. Leave **tg-008** as it is.
-5. Rebuild `manifest.json` and the appendix, and correct the results and OC-20 in this document.
+| Cases | Now | Because of |
+| --- | --- | --- |
+| pk-021, pk-030 to pk-033 | as expected; OC-31 and OC-33 are fixed | #68 |
+| pk-023, rt-022 | as expected; OC-20 is fixed | #64 |
+| pk-026 | goes to a person, as expected; OC-40 is fixed | #74 |
+| tg-018, tg-029 | the trigger goes to a person, as expected; OC-35 is fixed. The table of tg-029 needs a sign-off (#79) | #73 |
+| ex-027 | the case now expects a stop: the handler would undo a change Oracle keeps (OC-34) | #72 |
+| dd-002, dd-003, dd-027 | the case now expects a pass: the planner creates CHECK and UNIQUE, and a target that lacks or changes one does not pass (OC-01 and OC-02 are fixed) | #80 |
+| dd-009 | the case now expects a pass: LONG becomes text, and the target check wants text (OC-03 is fixed) | #77 |
+| dd-007, dd-010, dd-014, dd-015, qn-007, qn-008, qn-015 | the table goes to a person (OC-04 to OC-09) | #77 |
+| dd-006, dd-029, dd-032 | only that table stops; the run goes on | #58, #77 |
+| dd-019 | as expected: ORGANIZATION INDEX is read | #80 |
+| dd-020 | only that table stops (what is left of OC-25) | #80 |
+| dd-018 | the upload is refused, since it holds only a statement PixelVyne does not read | #70 |
+| vw-015 | as expected: CREATE FORCE VIEW is read | #70 |
+| pk-016 | the case now expects a stop: the sequence number is kept in a variable and passed on | #94 |
 
 ## Results
 
