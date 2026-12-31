@@ -214,7 +214,7 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   * An `ALTER TABLE` that names no schema means the upload schema's table. When there is none, a table of that name in
     another schema needs a person.
   * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. A
-    column added or changed by `ALTER TABLE` without a constraint is not read; it is reported as `STATEMENT_NOT_READ` (below).
+    column added or changed by `ALTER TABLE` without a constraint is not read; the table then needs a sign-off (below).
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
@@ -262,8 +262,33 @@ are written by hand there (no live Oracle runs are authorised).
   `ALTER TABLE ... ADD CONSTRAINT`, `GRANT`, seed rows, anonymous blocks, `@script`, and anything PixelVyne has
   never heard of. Rows, grants and comments of one table share one warning. It stands on the object the statement
   names, else on the first of the file. It stops nothing, so a person has to judge what the missing statement
-  means. **Open:** a table whose `ALTER TABLE ... ADD CONSTRAINT` was not read still ends `passed`, with the warning
-  beside it. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
+  means. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
+* **What an unread statement can have changed never ends plain `passed`** (`app/migration/unverified.py`, contract
+  0.9). It ends `passed_needs_review` at best, with a reason that names the statement, its file and line; a known
+  mismatch still ends `needs_human`. The rules, in this order:
+  * Statements that change no definition count for nothing: rows, grants, comments, transactions, `ANALYZE`, and
+    what only creates something new or something PixelVyne does not migrate (types, materialized views, temporary
+    tables, synonyms, `ALTER ... COMPILE`). Also a plain `CREATE INDEX` on columns, `RENAME CONSTRAINT`,
+    `ALTER TRIGGER ... ENABLE` of a trigger that is not created `DISABLE`d, `ALTER SESSION` with only settings that
+    change no definition (NLS formats, language, `EVENTS`, parallel DML; not `CURRENT_SCHEMA` or
+    `NLS_LENGTH_SEMANTICS`), and `@file` without parameters when that file is in the upload.
+  * `ALTER` or `DROP` of a table, view, sequence, trigger, routine or package, `RENAME`, and `CREATE [UNIQUE |
+    BITMAP | MULTIVALUE] INDEX` change the object they name. So does an object that was read only in part. What
+    changes a package changes its routines. `DROP` and `ALTER INDEX` change the table of a unique, bitmap or
+    expression index that the upload creates.
+  * A `DROP` that certainly runs before the `CREATE` is the usual clean-up and counts for nothing: earlier in the
+    same file, in a file that some script of the upload runs, if every script that runs it runs the `CREATE` after it;
+    or, when no script runs either file, in a file of the same folder with a lower leading number (`00_drop.sql`,
+    `01_tables.sql`), if sorting by name gives the same order (not `9_drop.sql`, `10_tables.sql`).
+  * A name that is not in the upload counts for nothing (unless the upload has synonyms: then any object). But when
+    the upload has nothing of the schema that the statement names, an object of that name is taken to be meant.
+  * A `REFERENCES` in such a statement also concerns the referenced table: that table keeps its result, and code
+    that deletes from it or updates its key needs the sign-off.
+  * Everything else can change anything: an anonymous block, `EXEC`, `CALL`, `@script`, `CONNECT`, `DEFINE`,
+    other `ALTER SESSION`, a statement PixelVyne does not know. Then every object of the upload needs the sign-off.
+  * When a statement of the second kind names no object that can be read, the upload is refused.
+  * What depends on such an object, in any way that would block it had the object failed, is still converted and
+    tested, and also ends `passed_needs_review` at best, naming the object. Everything else is untouched.
 * **An unclear end of a statement refuses the upload**, with the file and line: code after a PL/SQL unit without
   a line with only `/` between them, another statement or a SQL*Plus command at the start of a line after SQL
   without its `;`, a string or comment that is never closed, and a `CREATE` that would be lost for another

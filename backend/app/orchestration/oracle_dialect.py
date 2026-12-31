@@ -47,6 +47,7 @@ class OracleDialect:
 
     # 2 ------------------------------------------------------------------ detect
     def detect(self, parsed: ParsedSources, graph) -> Detection:
+        from app.migration.unverified import changed_by_unread, later_keys
         from app.migration.table_reach import with_unseen_uses
         from app.orchestration.readiness import build_readiness
         from app.orchestration.run_result import routes_for
@@ -58,8 +59,10 @@ class OracleDialect:
         readiness = build_readiness(parsed.objects, routes, graph, references, parsed.locations,
                                     reference_notes=parsed.reference_notes, joined_words=parsed.joined_words,
                                     unread=parsed.unread)
+        keys = later_keys(parsed.unread, parsed.objects)
         return Detection(routes=routes, references=references, readiness=readiness,
-                         reach=with_unseen_uses(parsed.objects, graph, parsed.joined_words))
+                         reach=with_unseen_uses(parsed.objects, graph, parsed.joined_words, [key for key, _ in keys]),
+                         changed=changed_by_unread(parsed.unread, parsed.objects, parsed.locations), later_keys=keys)
 
     # 3 ------------------------------------------------------------------ translate
     def translator(self, deployer, objects: list[IRObject], llm):

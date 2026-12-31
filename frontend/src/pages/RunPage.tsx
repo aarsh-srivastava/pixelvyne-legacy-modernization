@@ -208,7 +208,10 @@ function Readiness({ result }: { result: MigrationRun }) {
 }
 
 function Tickets({ run, result }: { run: Run; result: MigrationRun }) {
-  if (result.tickets.length === 0) return <div className="card"><Empty>No tickets: nothing needs a person.</Empty></div>
+  const signOffs = result.objects.filter((o) => o.status === 'passed_needs_review').length
+  if (result.tickets.length === 0) return <div className="card"><Empty>{signOffs === 0
+    ? 'No tickets: nothing needs a person.'
+    : `No tickets, but ${signOffs} object(s) still need a person's sign-off: see the Objects tab.`}</Empty></div>
   return (
     <div className="card">
       <table className="table">

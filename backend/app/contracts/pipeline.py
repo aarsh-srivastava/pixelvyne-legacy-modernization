@@ -13,7 +13,9 @@ outcome has an ``ObjectStatus`` and a non-blank reason:
 * ``passed``: deployed, and every test of the final version passed (tables and sequences:
   ready in the target, see schema_defs.py).
 * ``passed_needs_review``: all tests passed, but a human must still sign it off (the
-  converter flagged it, Gemini wrote it, or no test ran).
+  converter flagged it, Gemini wrote it, or no test ran). Since 0.9 also a table or sequence that is
+  ready, when a statement of the upload that nobody read can have changed it, and whatever depends on
+  an object like that: what was read was checked, full equivalence was not established.
 * ``needs_human``: tried and stopped: tests still fail, no repair route, could not be
   judged, or the target object is missing or wrong. ``category`` says which, when known.
 * ``not_converted``: deliberately not attempted: not selected, blocked by an object it
@@ -256,6 +258,7 @@ def status_for_repair(run: RepairRun) -> ObjectStatus:
 
 
 def status_for_schema(outcome: SchemaObjectOutcome) -> ObjectStatus:
+    """The best status a table or sequence can end in; one that is ready may still need a sign-off (0.9)."""
     return ObjectStatus.PASSED if outcome.ready else ObjectStatus.NEEDS_HUMAN
 
 
@@ -347,7 +350,8 @@ class StatusCounts(BaseModel):
 
     @property
     def migrated(self) -> int:
-        """A12: deployed (or ready) and all tests passed, sign-off pending or not."""
+        """A12: deployed (or ready) and all tests passed, sign-off pending or not. No claim of equivalence:
+        show ``passed_needs_review`` beside it."""
         return self.passed + self.passed_needs_review
 
     @classmethod
@@ -408,6 +412,11 @@ class RunStatus(str, Enum):
     NOT_RUN = "not_run"       # the target was not ready (see problems): nothing was converted
 
 
+#: The contracts whose stored runs this one still reads, each by the rules it was written under. 0.8 has the same
+#: fields; the one rule that differs is in _schema_agrees.
+READABLE_VERSIONS = ("0.8", CONTRACT_VERSION)
+
+
 class MigrationRun(BaseModel):
     """Everything one migration run did, for reports, storage and the API.
 
@@ -419,7 +428,7 @@ class MigrationRun(BaseModel):
 
     model_config = _STRICT
 
-    contract_version: str = Field(default=CONTRACT_VERSION, pattern=_VERSION.pattern)   # exactly CONTRACT_VERSION
+    contract_version: str = Field(default=CONTRACT_VERSION, pattern=_VERSION.pattern)   # the one that wrote it
     run_id: str = Field(pattern=_RUN_ID.pattern)
     status: RunStatus
     started_at: AwareDatetime
@@ -442,9 +451,9 @@ class MigrationRun(BaseModel):
     @field_validator("contract_version")
     @classmethod
     def _this_version(cls, value: str) -> str:
-        # A run is read only by the contract that wrote it: another version needs an explicit
-        # migration of the stored run, never a silent read (Aarsh's v0.7 review, 19 Nov).
-        if value != CONTRACT_VERSION:
+        # A run is read only under the rules of the contract that wrote it: any version that is not listed
+        # needs an explicit migration of the stored run, never a silent read (Aarsh's v0.7 review, 19 Nov).
+        if value not in READABLE_VERSIONS:
             raise ValueError(f"this is contract {CONTRACT_VERSION}; a run written for contract {value} "
                              "must be migrated to it first")
         return value
@@ -615,7 +624,10 @@ class MigrationRun(BaseModel):
         for outcome in self.objects:
             if outcome.route is Route.SCHEMA:
                 expected = status_for_schema(self.schema_result.outcome(outcome.object_id))
-                if outcome.status is not expected:
+                # One way only: what is ready may ask for a sign-off, what is not never passes. 0.8 had no such status.
+                signed_off = (self.contract_version != "0.8" and expected is ObjectStatus.PASSED
+                              and outcome.status is ObjectStatus.PASSED_NEEDS_REVIEW)
+                if outcome.status is not expected and not signed_off:
                     raise ValueError(f"{outcome.object_id}: the schema result makes it {expected.value}, "
                                      f"not {outcome.status.value}")
 

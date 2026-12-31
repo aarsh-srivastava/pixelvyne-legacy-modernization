@@ -77,6 +77,7 @@ export const NOT_TESTED_REASON = 'No test ran for this object: it compiled and w
  *  that names its triggers that did not pass (contracts/pipeline.py, TRIGGER_NOTE). */
 export function shownReason(o: Pick<ObjectOutcome, 'repair' | 'status' | 'reason'>): string {
   if (!shownUntested(o)) return o.reason ?? '—'
+  if (o.reason?.startsWith('Needs sign-off: ')) return untestedReason(o)   // kept whole, so the trigger is in it
   const trigger = o.reason?.split('; without what its trigger does: ')[1]
   return trigger ? `${NOT_TESTED_REASON} Without what its trigger does: ${trigger}.` : NOT_TESTED_REASON
 }
@@ -90,4 +91,9 @@ export function deployedWithoutTest(o: Pick<ObjectOutcome, 'repair'>): boolean {
 /** Shown as "deployed, not tested" instead of a pass (needs human and errors keep their own words). */
 export function shownUntested(o: Pick<ObjectOutcome, 'repair' | 'status'>): boolean {
   return deployedWithoutTest(o) && (o.status === 'passed' || o.status === 'passed_needs_review')
+}
+
+/** Why an object shown as untested is not a pass; what PixelVyne did not read is said first (as the HTML report). */
+export function untestedReason(o: Pick<ObjectOutcome, 'reason'>): string {
+  return o.reason?.startsWith('Needs sign-off: ') ? `${o.reason} ${NOT_TESTED_REASON}` : NOT_TESTED_REASON
 }

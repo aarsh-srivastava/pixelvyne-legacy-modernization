@@ -126,7 +126,7 @@ class RunSummary(BaseModel):
 
 
 class RunOut(RunSummary):
-    """One run. ``result`` is the engine's MigrationRun (contract 0.8) exactly as it was produced:
+    """One run. ``result`` is the engine's MigrationRun (contract 0.8 or later) exactly as it was produced:
     the frontend renders it and never re-models it. ``stage`` and ``progress`` come from the job."""
 
     job_id: uuid.UUID | None

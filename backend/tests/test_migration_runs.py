@@ -168,6 +168,27 @@ def test_start_follow_and_download_a_run(api):
     assert "attachment" in as_html.headers["content-disposition"] and "<html" in as_html.text.lower()
 
 
+def test_runs_of_other_contract_versions_stay_readable_or_say_why_not(api, app_db):
+    """0.8 is still read, unchanged; another version answers 409 for the HTML, and its JSON still downloads."""
+    session, _ = app_db
+    project = new_project(api, {"a.sql": "-- a"})
+    run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
+    assert run_queued(api, run_id, fake_engine()) == "completed"
+    for version, code in (("0.8", 200), ("0.9", 200), ("0.10", 409)):
+        with session() as db:
+            record = db.get(MigrationRunRecord, uuid.UUID(run_id))
+            record.result = stored = {**record.result, "contract_version": version}
+            db.commit()
+        page = api.get(f"/api/v1/runs/{run_id}/report")
+        assert page.status_code == code, page.text
+        if code == 409:
+            assert "was written for contract 0.10" in page.json()["detail"]
+        else:
+            assert f"Contract {version}." in page.text
+        assert api.get(f"/api/v1/runs/{run_id}/report?format=json").json() == stored
+        assert api.get(f"/api/v1/runs/{run_id}").json()["result"] == stored
+
+
 def test_progress_is_written_to_the_job_while_the_engine_runs(api, app_db):
     session, _ = app_db
     project = new_project(api, {"a.sql": "-- a"})
