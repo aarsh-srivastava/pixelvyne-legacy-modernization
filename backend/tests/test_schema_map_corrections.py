@@ -742,7 +742,7 @@ def test_the_m3a_plan_never_creates_a_quoted_case_table_under_its_folded_name():
     assert [t.object_id for t in plan.tables] == ["table:legacy.dept"] and plan.sequences == []
     assert 'declared as "Emp"' in plan.refused["table:legacy.emp"]
     assert 'declared as "EmpSeq"' in plan.refused["sequence:legacy.empseq"]
-    assert plan.refused["table:legacy.pay"] == "references a table that is not created: table:legacy.emp"
+    assert 'references "Emp", a quoted, case-sensitive name' in plan.refused["table:legacy.pay"]
     assert not any(" public.emp " in f" {s} " or "public.empseq" in s for s in plan.statements)
 
 
