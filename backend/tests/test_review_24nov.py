@@ -100,7 +100,7 @@ def _cli(monkeypatch, stages):
     m = _load()
     monkeypatch.setattr(m, "PipelineEngine", lambda *a, **k: PipelineEngine(
         stages, oracle_answers="live", tests_for=one_test, redis_check=lambda url: None, gemini_configured=lambda: True))
-    monkeypatch.setattr(m, "PreparedTargetSchema", FakeSchemaMigrator)
+    monkeypatch.setattr(m, "schema_migrator", lambda *_: FakeSchemaMigrator())
     for k, v in SECRETS.items():
         monkeypatch.setenv(k, v)
     return m

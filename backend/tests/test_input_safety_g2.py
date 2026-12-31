@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import pytest
 
+from app.contracts import MigrationInputError
 from app.parsers.dependency_analyzer import Link, analyze_dependencies, classify_reference
 from app.parsers.oracle_parser import parse_sources, parse_sources_detailed
 from app.parsers.references import references_by_line
@@ -269,7 +270,8 @@ def test_same_package_calls_and_q_quoted_strings(body, depends_on):
 
 # Malformed quoting (Aarsh, 19 Nov): _blank_strings falls back to the old regex when the
 # masker cannot read the source. That fallback only shapes dependencies; such an object must
-# still never reach a deploy, on either route, and is never retried.
+# still never reach a deploy, on either route, and is never retried. Since 30 Dec the upload itself is
+# refused (where the text ends is unclear); the converter's own guard is still tested on such an object.
 @pytest.mark.parametrize("literal", ["q'[it's FROM staging; END q;", "'never closed; END q;", "nq'{open"])
 def test_malformed_quoting_never_reaches_a_deploy(literal):
     from app.migration.converter import OracleToPostgresConverter
@@ -289,8 +291,10 @@ def test_malformed_quoting_never_reaches_a_deploy(literal):
         raise AssertionError("Gemini must not be asked")
 
     q_source = f"CREATE OR REPLACE PROCEDURE q IS v VARCHAR2(50);\nBEGIN\n  v := {literal}\n/\n"
-    sources = {**_QUOTED_SOURCES, "q.sql": q_source}
-    objects = parse_sources(sources)
+    with pytest.raises(MigrationInputError, match=r"^q\.sql line 1: .*never closed"):
+        parse_sources({**_QUOTED_SOURCES, "q.sql": q_source})
+    objects = [o.model_copy(update={"source_code": q_source.removesuffix("\n/\n")}) if o.name == "q" else o
+               for o in parse_sources({**_QUOTED_SOURCES, "q.sql": q_source.replace(literal, "'x'; END q;")})]
     q = next(o for o in objects if o.object_id == "procedure:legacy.q")
     for llm in (None, GeminiFallback(generate)):
         result = OracleToPostgresConverter(Deployer(), objects, llm=llm).convert(q)

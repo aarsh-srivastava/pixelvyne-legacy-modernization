@@ -18,8 +18,9 @@ from __future__ import annotations
 from datetime import datetime, timezone
 from html import escape
 
-from app.contracts import CONTRACT_VERSION
-from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report
+from app.contracts.pipeline import COMMIT_UNKNOWN, TRIGGER_NOTE
+from app.contracts.statuses import SIGN_OFF
+from app.reporting.migration_report import _CSS, NOT_TESTED_REASON, render_report, untested_reason
 
 _SEVERITY_PILL = {"blocker": "bad", "requires_decision": "warn", "review_required": "warn", "warning": "ok"}
 _STATUS_PILL = {"passed": "ok", "passed_needs_review": "warn", "needs_human": "warn", "not_converted": "", "error": "bad"}
@@ -65,10 +66,12 @@ def _open_gates(readiness) -> str:
             f"before their result is relied on: {named}.")
 
 
-def tickets_html(tickets) -> str:
+def tickets_html(tickets, sign_offs: int = 0) -> str:
     """One card per repair ticket (G6): where, why, how to reproduce, what it affects."""
     if not tickets:
-        return "<section><h2>Repair tickets</h2><p class='muted'>No tickets: nothing needs a person.</p></section>"
+        said = (f"No tickets, but {sign_offs} object(s) still need a person's sign-off (see every object above)."
+                if sign_offs else "No tickets: nothing needs a person.")
+        return f"<section><h2>Repair tickets</h2><p class='muted'>{said}</p></section>"
     cards = []
     for t in tickets:
         loc = t.location
@@ -106,9 +109,67 @@ def coverage_html(run) -> str:
     return f"<section class='coverage'><h2>Evidence coverage</h2><p>{escape(line)}</p>{warning}</section>"
 
 
+def _commit_unknown(run) -> bool:
+    return any(p.startswith(COMMIT_UNKNOWN) for p in run.schema_result.problems)
+
+
+def evidence_lines(run) -> list[tuple[str, str]]:
+    """What this run shows, one line for each kind of evidence, so that none stands in for another (0.11)."""
+    schema = run.schema_result
+    kinds = {"table": [], "sequence": []}
+    for o in schema.objects:
+        kinds[o.object_id.split(":")[0]].append(o)
+    ready = sum(o.ready for o in schema.objects)
+    code = [o for o in run.objects if o.route.value != "schema" and o.type.value != "package"]
+    converted = sum(1 for o in code if o.repair and o.repair.final_conversion and o.repair.final_conversion.target_code.strip())
+    if schema.mode == "prepared":
+        lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} were in the target before the run, as the uploaded DDL "
+                                          "defines them. They were not compared with Oracle itself."),
+                 ("Rows", "Not compared. The target was prepared before the run, and this run copied nothing. Statements in the "
+                          "files that insert or change rows were not converted or run."),
+                 ("Next sequence numbers", "Not compared with Oracle.")]
+    elif ready < len(schema.objects):
+        said = (f"Not known: {COMMIT_UNKNOWN}, so look into the target." if _commit_unknown(run) else
+                "Nothing from this run is in the target.")
+        lines = [(name, said) for name in ("Tables and sequences", "Rows", "Next sequence numbers")]
+    else:
+        rows = sum(o.rows_copied or 0 for o in kinds["table"])
+        same = {"verified": "The number of rows and the checksum are the same on both databases for every table.",
+                "rows_only": "Only the number of rows was compared, not the content."}.get(schema.parity, "They were not compared.")
+        known = sum(bool(o.known_differences) for o in schema.objects)
+        note = f" {known} have a known difference that needs a sign-off." if known else ""
+        lines = [("Tables and sequences", f"{ready} of {len(schema.objects)} created, and equal to Oracle's own dictionary and "
+                                          f"the uploaded DDL.{note}"),
+                 ("Rows", f"{rows} copied into {len(kinds['table'])} table(s), as the Oracle user of the run sees them. {same} "
+                         "Statements in the files that insert or change rows were not converted or run."),
+                 ("Next sequence numbers", f"{len(kinds['sequence'])} sequence(s) go on after Oracle's last number. Some numbers "
+                                           "may be skipped.")]
+    return lines + [
+        ("Conversion", f"{converted} of {len(code)} views, routines and triggers have converted code."),
+        ("Deployment", f"{run.metrics.deployed} of {len(code)} were accepted by PostgreSQL."),
+        ("Tests", f"{run.metrics.validated} of {run.metrics.deployed} deployed objects were tested against Oracle's "
+                  f"{'recorded' if run.oracle_answers == 'recorded' else 'live'} answers. The status of each one is below."
+         if run.metrics.deployed else "None ran.")]
+
+
+def evidence_html(run) -> str:
+    rows = "".join(f"<tr><th>{escape(name)}</th><td>{escape(text)}</td></tr>" for name, text in evidence_lines(run))
+    return (f"<section><h2>What this run shows</h2><p>Each line stands for itself: copied rows do not show that the code works. "
+            f"All of it holds for this upload only.</p><div class='scroll'><table>{rows}</table></div></section>")
+
+
 def _untested(o) -> bool:
     """Deployed, and its final version ran no test (M1): never shown as passed."""
     return o.deployed and not o.validated and o.status.value in ("passed", "passed_needs_review")
+
+
+def _why(o) -> str:
+    if not _untested(o):
+        return o.reason or ""
+    if (o.reason or "").startswith(SIGN_OFF):      # kept whole, so the trigger is in it
+        return untested_reason(o.reason)
+    trigger = (o.reason or "").partition(TRIGGER_NOTE)[2]
+    return NOT_TESTED_REASON + (f" Without what its trigger does: {trigger}." if trigger else "")
 
 
 def _status_word(o) -> str:
@@ -124,8 +185,11 @@ def outcomes_html(run) -> str:
         f"<tr><td class='id'><code>{escape(o.object_id)}</code></td><td>{escape(o.type.value)}</td>"
         f"<td><span class='pill {'warn' if _untested(o) else _STATUS_PILL.get(o.status.value, '')}'>"
         f"{escape(_status_word(o))}</span></td>"
-        f"<td>{escape(NOT_TESTED_REASON if _untested(o) else (o.reason or ''))}</td></tr>" for o in run.objects)
-    return (f"<section><h2>Every object</h2><div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
+        f"<td>{escape(_why(o))}</td></tr>" for o in run.objects)
+    waiting = run.metrics.objects.passed_needs_review
+    note = (f"<p>{waiting} of {len(run.objects)} objects passed what could be checked but still need a person's sign-off: for "
+            "these, equivalence with Oracle is not established.</p>" if waiting else "")
+    return (f"<section><h2>Every object</h2>{note}<div class='scroll'><table><tr><th>Object</th><th>Type</th><th>Status</th>"
             f"<th>Why</th></tr>{rows}</table></div></section>")
 
 
@@ -133,21 +197,35 @@ def render_run_report(run, *, descriptions: dict[str, str] | None = None, genera
     """The downloadable report for a whole MigrationRun: the evidence per converted object (as
     render_report), then every object's outcome, the readiness report and the repair tickets.
     A run in which nothing was converted still gets a report (its readiness and tickets)."""
-    extra = outcomes_html(run) + readiness_html(run.readiness) + tickets_html(run.tickets)
+    extra = outcomes_html(run) + readiness_html(run.readiness) + tickets_html(run.tickets, run.metrics.objects.passed_needs_review)
     repairs = [o.repair for o in run.objects if o.repair]
     if repairs:
-        page = render_report(repairs, descriptions=descriptions, generated_at=generated_at)
-        return _insert_before_footer(_insert_after_header(page, coverage_html(run)), extra)
+        page = render_report(repairs, descriptions=descriptions, generated_at=generated_at,
+                             contract_version=run.contract_version)
+        return _insert_before_footer(_insert_after_header(page, evidence_html(run) + coverage_html(run)), extra)
     when = (generated_at or datetime.now(timezone.utc)).strftime("%d %b %Y, %H:%M UTC")
     problems = "".join(f"<li>{escape(p)}</li>" for p in run.problems)
+    stopped = ("It is not known whether the tables were migrated. The target may already hold them: look into it before "
+               "another run. Nothing was converted:" if _commit_unknown(run) else
+               "The tables could not be migrated, so nothing was converted:" if run.status.value == "failed"
+               else "The run did not start:")
     return (
         f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
         f'<meta name="viewport" content="width=device-width,initial-scale=1">'
         f"<title>PixelVyne migration report</title><style>{_CSS}</style></head><body><main>"
         f'<header><span class="eyebrow">generated {escape(when)}</span><h1>PixelVyne migration report</h1>'
         f"<p class='muted'>No object was converted in this run.</p></header>"
-        f"{'<div class=banner><b>The run did not start:</b><ul>' + problems + '</ul></div>' if problems else ''}"
-        f"{extra}<footer>Contract {escape(CONTRACT_VERSION)}.</footer></main></body></html>")
+        f"{f'<div class=banner><b>{stopped}</b><ul>' + problems + '</ul></div>' if problems else ''}"
+        f"{evidence_html(run)}{extra}<footer>Contract {escape(run.contract_version)}.</footer></main></body></html>")
+
+
+def unknown_outcome_html(error: str) -> str:
+    """The report of a run whose worker stopped: no result, so nothing is said to have failed or passed."""
+    return (f'<!doctype html><html lang="en"><head><meta charset="utf-8">'
+            f'<meta name="viewport" content="width=device-width,initial-scale=1">'
+            f"<title>PixelVyne migration report</title><style>{_CSS}</style></head><body><main>"
+            f"<header><h1>PixelVyne migration report</h1><p class='muted'>This run has no result.</p></header>"
+            f"<div class=banner><b>{escape(error)}</b></div></main></body></html>")
 
 
 def _insert_after_header(page: str, section: str) -> str:

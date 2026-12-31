@@ -1,9 +1,10 @@
 """The schema map: which PostgreSQL schema each Oracle schema of a project becomes (decided 11 Dec).
 
 A project keeps one map, ``{oracle_schema: postgresql_schema}``, persisted with it (projects.schema_map)
-and starting as ``{"legacy": "public"}`` (the upload schema, see below). Every migration run takes a
+with its state (schema/map_state.py: only an established map may be used). Every migration run takes a
 snapshot of it when it is created (migration_runs.schema_map) and uses only that snapshot, so a map
-changed later never changes a run already queued, running or finished.
+changed later never changes the map of a run: a queued run whose snapshot no longer equals the project's
+map is refused, never run under another one.
 
 Rules, checked by validate_schema_map (every way in: the API, run creation, stored rows):
 
@@ -50,7 +51,9 @@ def upload_schema() -> str:
 
 
 def default_schema_map() -> dict[str, str]:
-    """A new project's map: the upload schema to ``public`` ({"legacy": "public"} by default)."""
+    """The upload schema to ``public`` ({"legacy": "public"} with the sample's user). Only for a caller
+    that chooses it: a command-line tool with no project (schema/cli.py), and migration 0006. Never a
+    stand-in for a missing map (migration 0007)."""
     return {upload_schema(): UPLOAD_TARGET}
 
 
@@ -109,12 +112,6 @@ def validate_schema_map(raw: Any) -> dict[str, str]:
     if problems:
         raise SchemaMapError(problems)
     return dict(sorted(canonical.items()))
-
-
-def effective_schema_map(snapshot: Mapping[str, str] | None) -> dict[str, str]:
-    """The map a run uses: its snapshot; a run created before schema maps existed (NULL) used the
-    upload schema to public, which is what the default map says."""
-    return dict(snapshot) if snapshot is not None else default_schema_map()
 
 
 def quoted_lookalike(written: str) -> bool:
