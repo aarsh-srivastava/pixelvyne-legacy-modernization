@@ -36,8 +36,14 @@ class OracleDialect:
             parsed = parse_sources_detailed(dict(sources))
         except (DuplicateDefinitionError, AmbiguousSchemaError, ObjectIdCollisionError) as exc:
             raise MigrationInputError(str(exc)) from exc
+        if parsed.unread and not parsed.objects:
+            # A finding needs an object to stand on, and a run of no object would look like a success.
+            listed = "; ".join(f"{u.file} line {u.lines[0]}: {u.what}" for u in parsed.unread[:10])
+            more = f"; and {len(parsed.unread) - 10} more" if len(parsed.unread) > 10 else ""
+            raise MigrationInputError("the upload holds no table, view, sequence, routine, package or trigger, only "
+                                      f"statements PixelVyne does not read: {listed}{more}")
         return ParsedSources(parsed.objects, parsed.locations, parsed.declared_names, parsed.declared_schemas,
-                             parsed.reference_notes, parsed.joined_words)
+                             parsed.reference_notes, parsed.joined_words, parsed.unread)
 
     # 2 ------------------------------------------------------------------ detect
     def detect(self, parsed: ParsedSources, graph) -> Detection:
@@ -50,7 +56,8 @@ class OracleDialect:
                                         parsed.declared_schemas)
         routes = routes_for(parsed.objects)
         readiness = build_readiness(parsed.objects, routes, graph, references, parsed.locations,
-                                    reference_notes=parsed.reference_notes, joined_words=parsed.joined_words)
+                                    reference_notes=parsed.reference_notes, joined_words=parsed.joined_words,
+                                    unread=parsed.unread)
         return Detection(routes=routes, references=references, readiness=readiness,
                          reach=with_unseen_uses(parsed.objects, graph, parsed.joined_words))
 

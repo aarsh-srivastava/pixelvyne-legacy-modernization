@@ -60,6 +60,7 @@ from app.migration.table_reach import with_unseen_uses
 from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unclear_keys, unresolved_reference_kinds
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
+from app.contracts.object_ids import normalize_identifier
 from app.contracts.readiness import redact
 
 #: Unresolved-reference kinds that stop an object, and their finding codes.
@@ -198,6 +199,51 @@ def _root_causes(stops: Mapping[str, list[str]], unmapped_refs: Mapping[str, lis
     return {o: sorted(found) for o, found in final.items() if found}
 
 
+#: Starts the finding of a statement in the upload that became no object.
+STATEMENT_NOT_READ = "STATEMENT_NOT_READ"
+
+
+def _unread_findings(unread: Iterable, objects: list[IRObject]) -> list[ReadinessFinding]:
+    """A warning for each statement the parser did not read, on the object it names; else on the first object
+    of its file, else on the first of all, because a finding must stand on one. It stops nothing: the object is
+    migrated as its own CREATE says, without what this statement adds."""
+    order = {kind: i for i, kind in enumerate((ObjectType.TABLE, ObjectType.VIEW))}
+    ranked = sorted((o for o in objects if not o.package), key=lambda o: (order.get(o.type, 2), o.object_id))
+    named: dict[tuple[str, str], IRObject] = {}
+    in_file: dict[str | None, IRObject] = {}
+    for obj in ranked:
+        named.setdefault((parse_object_id(obj.object_id).schema, obj.name), obj)
+        in_file.setdefault(obj.source_file, obj)
+    from app.schema.schema_map import upload_schema
+
+    findings = []
+    for u in unread:
+        try:
+            path = [normalize_identifier(n) for n in u.names]
+        except ValueError:
+            path = []
+        own = named.get((path[-2] if len(path) > 1 else upload_schema(), path[-1])) if path else None
+        lines = ", ".join(map(str, u.lines[:20])) + (f" and {len(u.lines) - 20} more" if len(u.lines) > 20 else "")
+        many = f" ({len(u.lines)} statements, on lines {lines})" if len(u.lines) > 1 else ""
+        if u.dash:
+            said = ("this command ends in a dash, so SQL*Plus takes the next line as part of it and never runs that "
+                    "line; PixelVyne reads the line as a statement of its own")
+        elif u.skipped:
+            said = ("this command ends in a dash, so PixelVyne takes the text after it as part of the command, as "
+                    "SQL*Plus does, and does not read it")
+        elif u.partly:
+            said = "PixelVyne read this statement only in part, so its result cannot be relied on"
+        else:
+            said = "PixelVyne does not read this statement, so nothing it does is migrated or checked"
+        if own is None and not (u.dash or u.skipped):
+            said += ". It names no object of this upload that PixelVyne knows; it is listed here because a finding needs one"
+        findings.append(ReadinessFinding(
+            severity=SEVERITY_OF[FindingCode.ANALYSIS_INCOMPLETE], code=FindingCode.ANALYSIS_INCOMPLETE,
+            object_id=(own or in_file.get(u.file) or ranked[0]).object_id, source_file=u.file, line=u.lines[0],
+            text=redact(u.text), detail=redact(f"{STATEMENT_NOT_READ}: {u.what}{many}: {said}")))
+    return findings
+
+
 def build_readiness(
     objects: Iterable[IRObject],
     routes: Mapping[str, Route],
@@ -207,6 +253,7 @@ def build_readiness(
     *,
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
     joined_words: frozenset[str] | None = None,
+    unread: Iterable = (),
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -313,6 +360,7 @@ def build_readiness(
             if not reason.startswith("refers to "):
                 findings.append(_finding(FindingCode.ANALYSIS_INCOMPLETE, by_id[object_id], locations.get(object_id),
                                          None, None, reason))
+    findings += _unread_findings(unread, objects) if objects else []
     # Decision D2 (17 Dec): an upload with no object in the upload schema (ORACLE_USER) is not
     # reinterpreted: every schema keeps its name and its own entry in the map. Say so once.
     from app.schema.schema_map import upload_schema
@@ -463,7 +511,8 @@ def build_tickets(
         if outcome.status is not ObjectStatus.NEEDS_HUMAN:
             continue
         obj, entry = by_id[outcome.object_id], readiness.entry(outcome.object_id)
-        findings = readiness.findings_for(outcome.object_id)
+        # A statement elsewhere that PixelVyne did not read is no line of this object.
+        findings = [f for f in readiness.findings_for(outcome.object_id) if not f.detail.startswith(STATEMENT_NOT_READ)]
         refs = references.get(outcome.object_id)
 
         # Where: the failing statement is not mapped back yet (M1), so the first finding with a

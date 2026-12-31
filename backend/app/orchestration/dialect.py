@@ -52,7 +52,8 @@ class ParsedSources:
     ``line`` (1-based); every object needs one, because a ticket points at a file line.
     ``declared_names``: object_id -> the name as the source declared it. ``declared_schemas``: each
     schema in the upload (as in object ids) -> as declared. ``joined_words``: the words the parser made out
-    of two by removing the comment between them; None when it cannot say, and then any word may be one."""
+    of two by removing the comment between them; None when it cannot say, and then any word may be one.
+    ``unread``: the statements of the upload that became no object (oracle_parser.UnreadStatement)."""
 
     objects: list[IRObject]
     locations: Mapping[str, Any] = field(default_factory=dict)
@@ -60,6 +61,7 @@ class ParsedSources:
     declared_schemas: Mapping[str, str] = field(default_factory=dict)
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] = field(default_factory=dict)
     joined_words: frozenset[str] | None = None
+    unread: tuple[Any, ...] = ()
 
 
 @dataclass(frozen=True)

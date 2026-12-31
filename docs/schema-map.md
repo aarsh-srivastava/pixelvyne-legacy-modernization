@@ -214,7 +214,7 @@ One upload may hold several Oracle schemas (Aarsh's decision, 16 Dec):
   * An `ALTER TABLE` that names no schema means the upload schema's table. When there is none, a table of that name in
     another schema needs a person.
   * Known limits: PostgreSQL allows two rows with the same partly empty key of several columns, which Oracle refuses. A
-    column added or changed by `ALTER TABLE` without a constraint is not read.
+    column added or changed by `ALTER TABLE` without a constraint is not read; it is reported as `STATEMENT_NOT_READ` (below).
 * **The test harness** names every table by a key: `employees` in the upload schema, `hr.employees` in
   another (`app/validation/table_names.py`). Generated cases, the data sample, fixture rows, the watched
   tables and their diffs use keys; Oracle reads `HR.EMPLOYEES`, PostgreSQL `hr_target.employees`. So a
@@ -256,6 +256,22 @@ are written by hand there (no live Oracle runs are authorised).
   schema, which is not known. Single-schema projects are unchanged.
 * **D4** `GET /schema-map` returns the upload schema to viewers: it is metadata, not a credential.
   Changing the map stays engineer-only.
+* **No statement is skipped silently** (`app/parsers/statements.py`). Each statement of the upload becomes an
+  object, or is a SQL*Plus command that only shows or formats, or the end of a transaction, or gives a warning
+  `STATEMENT_NOT_READ` with its file and line: `CREATE TYPE`, materialized views, temporary tables, indexes,
+  `ALTER TABLE ... ADD CONSTRAINT`, `GRANT`, seed rows, anonymous blocks, `@script`, and anything PixelVyne has
+  never heard of. Rows, grants and comments of one table share one warning. It stands on the object the statement
+  names, else on the first of the file. It stops nothing, so a person has to judge what the missing statement
+  means. **Open:** a table whose `ALTER TABLE ... ADD CONSTRAINT` was not read still ends `passed`, with the warning
+  beside it. An upload with such statements and no object at all is refused. A `FORCE VIEW` is read as a view.
+* **An unclear end of a statement refuses the upload**, with the file and line: code after a PL/SQL unit without
+  a line with only `/` between them, another statement or a SQL*Plus command at the start of a line after SQL
+  without its `;`, a string or comment that is never closed, and a `CREATE` that would be lost for another
+  reason. Oracle's tools take such text as one statement. Two things may follow without a `/`: the other half of
+  the same package, and behind a package a `GRANT`, `REVOKE`, `COMMIT` or display command, which is only listed.
+  After SQL without its `;`, two things are not noticed: a statement on the same line, and a line that starts
+  with a word PixelVyne does not know, or with a rare SQL*Plus command (`GET`, `RUN`, `COPY`). Oracle rejects
+  both.
 * **Synonyms** are not supported: a `CREATE SYNONYM` in the upload is not followed, and an object using
   one is stopped with "a synonym for …: synonyms are not supported" (never "in no uploaded file").
 * **A name that is both a schema and a package** (`HR` the schema, `hr` a package of LEGACY): `hr.f` is
