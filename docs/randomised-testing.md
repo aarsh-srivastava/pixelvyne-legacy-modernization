@@ -207,24 +207,12 @@ its own, `test_independent_objects_have_one_order_under_every_hash_seed`: an upl
 and 12 views of one table, and three generated seeds, are analysed in five interpreters with different
 `PYTHONHASHSEED` values. Every order must be the same, and the hand-written upload's must be the expected one.
 
-## Steps after other pull requests are merged
+## What changed since the findings below
 
-Do not do these earlier: the markers are strict, so the suite says when they are due.
-
-**After #64 is merged**
-
-1. Remove the seven markers it makes obsolete: seeds 15, 20 and 26 in `KNOWN_FAILURES`, `RZ-1` and `RZ-2` in
-   `test_db_valid_uploads_do_not_crash_the_run`, and the two RZ-4 trigger tests. Keep the tests themselves, as
-   ordinary tests. Seed 93 (RZ-3) stays a known failure.
-2. Move seeds 15, 20 and 26 to `CI_SEEDS`.
-3. Run seeds 1 to 500 again and update the findings below.
-
-**After #68 is merged**
-
-1. Remove the OC-33 marker of `test_the_real_analysis_finds_routines_however_they_end`.
-2. Also generate routines that end in a plain `END;`, and one-line routines: turn `routine_endings` on for a second
-   run of the CI seeds on PostgreSQL. Keep the runs without it, so the seeds in the findings keep their meaning.
-3. Run a larger set with `scripts/fuzz_pipeline.py --routine-endings` and record what it finds.
+The findings were made on the base `233623f`. RZ-1, RZ-2 and RZ-4 are fixed by #64, RZ-3 by #74 and OC-33 by #68.
+Their markers are gone from the tests, and their seeds (15, 20, 26 and 93) are ordinary seeds in `CI_SEEDS`.
+`scripts/fuzz_pipeline.py --routine-endings` also generates routines that end in a plain `END;` and one-line
+routines. The CI seeds run without it, so the seeds in the findings keep their meaning.
 
 ## Findings (seeds 1 to 500, 29 Dec 2026, base 233623f)
 
@@ -233,7 +221,7 @@ Do not do these earlier: the markers are strict, so the suite says when they are
 `PYTHONHASHSEED`: the results were the same. The three seeds that crash have no result to compare. None
 of these defects is fixed here. In a minimal check (this test file on
 PR #64, `fix/fk-cycles-and-trigger-failures`, at 47042e1), RZ-1, RZ-2 and RZ-4 no longer occur and RZ-3
-does. After #64 is merged, their seven strict tests will fail until the markers are removed.
+does.
 
 | Finding | Property | Seeds |
 | --- | --- | --- |

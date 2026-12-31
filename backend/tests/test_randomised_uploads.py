@@ -27,7 +27,7 @@ from tests.randomised.generator import ENDINGS, VARIANTS, Name, Package, Table, 
 BACKEND = Path(__file__).resolve().parents[1]
 #: Seeds every CI run checks; every property holds for them on this code. 19 and 53 have OPEN ... FOR '...';
 #: 80, 117 and 144 have callers, and writers of a trigger's table, that only transitive blocking stops.
-CI_SEEDS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 19, 53, 80, 117, 144)
+CI_SEEDS = (1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 19, 53, 80, 117, 144, 15, 20, 26, 93)
 #: Seeds run in two processes with different hash seeds.
 HASH_SEEDS_CHECKED = (3, 19, 22, 144)
 
@@ -39,18 +39,7 @@ class KnownDefect(Exception):
 
 #: Seeds that break a property because of a known defect: seed -> (property, text its cause must contain,
 #: finding). docs/randomised-testing.md lists every seed of each finding.
-KNOWN_FAILURES = {
-    15: ("no_pass_with_bad_dependency", "open_for_string (transitive, ",
-         "RZ-4: a trigger is tested before the function it uses is even attempted, so it is not blocked when "
-         "that function ends needs_human, and passes on what the target already holds"),
-    20: ("no_crash", "blocked_by names root causes only",
-         "RZ-2: an object stopped for a reason of its own that also uses a stopped object leaves its caller "
-         "blocked_by a non-root; MigrationRun's validator raises and the whole run is lost"),
-    26: ("no_crash", "a silent skip",
-         "RZ-1: a function in a dependency cycle with a package makes the package members that use it a silent "
-         "skip; build_migration_run raises ValueError and the whole run is lost"),
-    93: ("no_pass_with_bad_dependency", "private_member (own, function)",
-         "RZ-3: a call from outside a package to a private member (body only) passes"),
+KNOWN_FAILURES: dict = {
 }
 
 
@@ -197,7 +186,9 @@ def test_independent_objects_have_one_order_under_every_hash_seed():
     come from the order of a set of strings. The properties cannot see this (no result changes on the CI seeds)."""
     script = ("import json, sys; from app.contracts import SourceFile; from app.orchestration.pipeline import analyse\n"
               "from tests.randomised.generator import generate; from app.schema.active import schema_map_in_use\n"
-              "orders = [analyse([SourceFile.of('a.sql', sys.stdin.read())]).graph.execution_order]\n"
+              "text = sys.stdin.read()\n"
+              "with schema_map_in_use({'legacy': 'public'}):\n"
+              "    orders = [analyse([SourceFile.of('a.sql', text)]).graph.execution_order]\n"
               "for seed in (3, 19, 144):\n"
               "    upload = generate(seed)\n"
               "    with schema_map_in_use(upload.map):\n"
@@ -256,7 +247,6 @@ def test_routine_endings_change_only_how_a_routine_is_written():
     assert seen == {(*kind, ending) for kind in kinds for ending in ENDINGS}
 
 
-@known("OC-33: a package member closed by a plain END; or written on one line is lost with no finding (#68)")
 def test_the_real_analysis_finds_routines_however_they_end():
     """Strict: fails once #68 is merged; then follow docs/randomised-testing.md, "After #68 is merged"."""
     from app.orchestration.pipeline import analyse
@@ -487,8 +477,8 @@ def _hand_written(code: str) -> Upload:
                                                                               ("10_code.sql", code)))
 
 
-@pytest.mark.parametrize("finding", [pytest.param(key, marks=known(f"{key}: {why}"))
-                                     for key, (_, _, why) in sorted(VALID_CRASHES.items())])
+@pytest.mark.parametrize("finding", [key
+                                     for key in sorted(VALID_CRASHES)])
 def test_db_valid_uploads_do_not_crash_the_run(server, finding):
     """The crashes the seeds found, in uploads with no fault at all: strict expected failures until fixed."""
     code, signature, why = VALID_CRASHES[finding]
@@ -512,8 +502,6 @@ def _private_member_called_from_outside() -> Upload:
                   (Package(Name("package", "legacy", "pkg4"), (m5, m6)), fn9))
 
 
-@known("RZ-3: a call from outside a package to a member that is only in the package body (private, PLS-00302 in "
-       "Oracle) is linked as a normal call, converted, deployed and passed: a false success")
 def test_db_a_private_member_called_from_outside_does_not_pass(server):
     upload = _private_member_called_from_outside()
     failures, facts = harness.check(upload, url=server, determinism=False)
@@ -537,8 +525,6 @@ def _trigger_before_its_view() -> Upload:
     return Upload(0, "mixed", (("legacy", "public"),), (tab1, tab2), (), (pr3, vw4, trg6))
 
 
-@known("RZ-4: run_order.in_test_order moves a trigger before the writer whose tests fire it, but not after what "
-       "the trigger itself uses; it is tested before its view exists and ends needs_human (a false failure)")
 def test_db_a_trigger_is_tested_after_what_it_uses(server):
     record = harness.run_once(_trigger_before_its_view(), url=server)
     assert record.crash is None, record.crash
@@ -568,9 +554,6 @@ def _trigger_before_its_faulty_function() -> Upload:
     return Upload(0, "mixed", (("legacy", "public"),), (tab1, tab2), (), (vw4, fn5, trg6, pr3))
 
 
-@known("RZ-4: a trigger tested before the function it uses was attempted is not blocked by it: where the target "
-       "still holds an earlier version of the function, the trigger and the writers of its table pass although "
-       "the function ends needs_human (a false success)")
 def test_db_a_trigger_does_not_pass_before_the_function_it_uses_was_judged(server):
     failures, facts = harness.check(_trigger_before_its_faulty_function(), url=server, determinism=False)
     statuses = facts["statuses"]
