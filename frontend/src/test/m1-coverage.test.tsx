@@ -67,6 +67,17 @@ describe('M1 on the run page: evidence coverage', () => {
     }
   })
 
+  it('an untested view still names its trigger that did not pass', async () => {
+    const run = untested()
+    const [first, second] = run.objects.filter((o) => DEPLOYED.includes(o.object_id))
+    first.reason = 'No test ran; without what its trigger does: trigger:legacy.trg (needs_human) did not pass'
+    show(run)
+    await coverage()
+    expect(row(first.object_id)).toHaveTextContent(
+      `${NOT_TESTED_REASON} Without what its trigger does: trigger:legacy.trg (needs_human) did not pass.`)
+    expect(row(second.object_id)).not.toHaveTextContent('trigger does')
+  })
+
   it('mixed coverage: only the untested ones are named and relabelled', async () => {
     const two = DEPLOYED.slice(0, 2)
     show(untested(two))

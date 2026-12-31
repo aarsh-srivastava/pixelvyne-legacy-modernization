@@ -128,15 +128,15 @@ def _tables(objects: list[IRObject]) -> list[str]:
     """The tables every test watches, by key (validation/table_names.py): ``employees``, ``hr.employees``.
     A table of a schema the map leaves out has no PostgreSQL table to watch (its users go to review), and
     a table declared with a quoted, case-sensitive name is not watched either (features.quoted_case_names),
-    nor one whose foreign keys lead to such a table: the plan does not create it (21 Dec validation)."""
+    nor any other table that cannot be migrated, because of a column type or where its foreign keys lead
+    (table_support): the plan does not create it (21 Dec validation, 28 Dec audit)."""
     from app.contracts.object_ids import parse_object_id
     from app.schema.active import active_schema_map
     from app.validation.table_names import key_of_object
 
-    from app.migration.features import quoted_case_names, quoted_case_referrers
+    from app.migration.table_support import tables_that_cannot_migrate
 
-    schema_map, quoted = active_schema_map(), quoted_case_names(objects)
-    skipped = {*quoted, *quoted_case_referrers(objects, quoted)}
+    schema_map, skipped = active_schema_map(), tables_that_cannot_migrate(objects)
     return sorted(key_of_object(o.object_id) for o in objects
                   if o.type == ObjectType.TABLE and parse_object_id(o.object_id).schema in schema_map
                   and o.object_id not in skipped)      # "Emp" would be watched as EMP / emp: never

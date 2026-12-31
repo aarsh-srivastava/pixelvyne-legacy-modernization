@@ -25,6 +25,7 @@ from app.database.models import Job, MigrationRunRecord, Project
 from app.database.session import get_db
 from app.orchestration import migration_runs as runs
 from app.orchestration.job_tracking import reconcile
+from app.schema.map_state import SchemaMapBlocked
 from app.security.auth import Actor, audit, current_actor
 from app.security.masking import mask, mask_deep
 
@@ -62,6 +63,8 @@ def start_run(project_id: uuid.UUID, request: Request, db: Session = Depends(get
         raise HTTPException(status.HTTP_404_NOT_FOUND, "Project not found")
     try:
         run = runs.create_run(db, project_id)
+    except SchemaMapBlocked as exc:  # missing or unverified: only an engineer's change or confirmation unblocks
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     except runs.RunRefused as exc:   # no files, a source language with no dialect, or an unusable schema map
         raise HTTPException(422, str(exc)) from None
     except runs.ActiveRunExists as exc:
@@ -119,6 +122,9 @@ def download_report(run_id: uuid.UUID, format: Literal["html", "json"] = "html",
                     db: Session = Depends(get_db)) -> Response:
     """The run's report as a file: the HTML migration report, or the full MigrationRun JSON."""
     run = _run_or_404(db, run_id)
+    if format == "html" and run.result is None and (run.error or "").startswith(runs.OUTCOME_UNKNOWN):
+        return Response(runs.unknown_report_html(mask(run.error)), media_type="text/html",
+                        headers={"Content-Disposition": f'attachment; filename="pixelvyne-run-{run.id}.html"'})
     if run.status != "completed" or run.result is None:
         raise HTTPException(status.HTTP_409_CONFLICT, f"The run has no result yet: it is {run.status}.")
     name = f"pixelvyne-run-{run.id}"
@@ -126,6 +132,9 @@ def download_report(run_id: uuid.UUID, format: Literal["html", "json"] = "html",
     if format == "json":
         return Response(json.dumps(result, indent=2), media_type="application/json",
                         headers={"Content-Disposition": f'attachment; filename="{name}.json"'})
-    html = runs.report_html(result)
+    try:
+        html = runs.report_html(result)
+    except runs.UnreadableRun as exc:
+        raise HTTPException(status.HTTP_409_CONFLICT, str(exc)) from None
     return Response(html, media_type="text/html",
                     headers={"Content-Disposition": f'attachment; filename="{name}.html"'})
