@@ -20,12 +20,19 @@ ODD = "CREATE TABLE t (id NUMBER(4), body XMLTYPE);\nCREATE TABLE lone (id NUMBE
 VIEW = "CREATE VIEW v_t AS SELECT id FROM t;\n/\n" + count("cnt_view", "v_t")
 TRG = "CREATE OR REPLACE TRIGGER trg BEFORE INSERT ON t FOR EACH ROW BEGIN :NEW.id := 1; END;\n/\n"
 V, CNT_V, TRIGGER = "view:legacy.v_t", "function:legacy.cnt_view", "trigger:legacy.trg"
+KEEP = "CREATE OR REPLACE FUNCTION keep(p NUMBER) RETURN NUMBER IS v NUMBER;\nBEGIN\n  %s\n  RETURN v;\nEND;\n/\n" \
+    "CREATE OR REPLACE FUNCTION uses_keep(p NUMBER) RETURN NUMBER IS\nBEGIN\n  RETURN keep(p);\nEND;\n/\n"
+PASSES_ON = KEEP % "v := s.NEXTVAL; UPDATE t SET id = v;"
+BUILT = KEEP % "DBMS_UTILITY.EXEC_DDL_STATEMENT('ALTER TABLE t ADD x NUMBER'); SELECT COUNT(*) INTO v FROM t;"
+KEEPS, USES_KEEP = "function:legacy.keep", "function:legacy.uses_keep"
 #: {what blocks: (tables, code, objects that fail, what must stay as it is)}
 BLOCKERS = {
     "table without a rule": (ODD, CODE + VIEW + TRG, (), {T: HUMAN, CNT: NOT_CONVERTED, V: NOT_CONVERTED,
                                                          CNT_V: NOT_CONVERTED, TRIGGER: NOT_CONVERTED}),
     "failing routine": (TABLES, CODE, (CNT,), {CNT: HUMAN}),
     "failing view": (TABLES, CODE + VIEW, (V,), {V: HUMAN, CNT_V: NOT_CONVERTED}),
+    "sequence number passed on": (TABLES + "CREATE SEQUENCE s;\n", CODE + PASSES_ON, (KEEPS,), {KEEPS: HUMAN, USES_KEEP: NOT_CONVERTED}),
+    "SQL built when it runs": (TABLES, CODE + BUILT, (KEEPS,), {KEEPS: HUMAN, USES_KEEP: NOT_CONVERTED}),
 }
 
 

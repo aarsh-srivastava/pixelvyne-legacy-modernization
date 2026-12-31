@@ -169,3 +169,12 @@ def test_what_uses_the_stopped_object_never_passes(body):
         got = statuses(run(files, stages=Routing()))
     assert got["function:legacy.f"] == "needs_human" and got["procedure:legacy.p"] == "not_converted"
     assert got["procedure:legacy.alone"] == "passed"
+
+
+@pytest.mark.parametrize("change, body, stops", [
+    ("MODIFY id DEFAULT s.NEXTVAL", "INSERT INTO a (n) VALUES (1) RETURNING id INTO v;", True),
+    ("ADD (z NUMBER DEFAULT s.NEXTVAL)", "INSERT INTO a (id) VALUES (s.NEXTVAL);", True),
+    ("ADD (z NUMBER DEFAULT 1)", "INSERT INTO a (id) VALUES (s.NEXTVAL);", False),
+])
+def test_a_default_that_alter_table_gives_counts_too(change, body, stops):
+    assert ("p" in _found(f"ALTER TABLE a {change};\n", PROC % body)) is stops
