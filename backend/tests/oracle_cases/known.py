@@ -36,7 +36,6 @@ FINDINGS: dict[str, str] = {
     "OC-39": "NUMBER division keeps about 20 significant digits instead of at least 38",
     "OC-41": "a row trigger that reads its own table works; Oracle raises ORA-04091 (mutating table)",
     "OC-38": "GREATEST with a NULL argument ignores the NULL (flagged by the product as a semantic risk)",
-    "OC-21": "a quoted name with a space makes analyse() raise ValueError instead of refusing the upload with a reason",
     "OC-27": "the comparator has no common category for ORA-06502 / 22003 and for ORA-06592 / 20000",
     "OC-22": "overloaded package members make the whole upload refused, independent objects included",
     "OC-23": "tables EMP and \"Emp\" are reported as one object defined twice and the whole upload is refused",
@@ -209,11 +208,6 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     "dn-039": {
         "pipeline": ("OC-38", (
             ("wrong_conversion", "function:legacy.best_score", "'dn-039-a'"),
-        )),
-    },
-    "qn-012": {
-        "analysis": ("OC-21", (
-            ("crash", "", "ValueError"),
         )),
     },
     "dn-021": {
