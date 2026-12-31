@@ -412,9 +412,9 @@ class RunStatus(str, Enum):
     NOT_RUN = "not_run"       # the target was not ready (see problems): nothing was converted
 
 
-#: The contracts whose stored runs this one still reads, each by the rules it was written under. 0.8 has the same
-#: fields; the one rule that differs is in _schema_agrees.
-READABLE_VERSIONS = ("0.8", CONTRACT_VERSION)
+#: The contracts whose stored runs this one still reads, each by the rules it was written under. What a later
+#: one added is None in them: not recorded. The one rule that differs, for 0.8, is in _schema_agrees.
+READABLE_VERSIONS = ("0.8", "0.9", CONTRACT_VERSION)
 
 
 class MigrationRun(BaseModel):

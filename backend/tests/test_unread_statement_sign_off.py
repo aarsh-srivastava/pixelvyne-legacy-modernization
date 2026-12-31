@@ -317,7 +317,7 @@ def test_the_counts_the_json_and_the_exit_code_keep_the_sign_off_apart():
     result = result_of(TABLES + ADD_COLUMN)
     counts = result.metrics.objects
     assert (counts.total, counts.passed, counts.passed_needs_review) == (4, 2, 2)
-    assert result.contract_version == CONTRACT_VERSION == "0.9"
+    assert result.contract_version == CONTRACT_VERSION == "0.10"
     stored = result.model_dump(mode="json")
     assert MigrationRun.model_validate(stored) == result
     assert {o["object_id"]: o["status"] for o in stored["objects"]}[T] == REVIEW
@@ -331,7 +331,7 @@ def test_the_html_report_never_says_that_nothing_is_left():
     assert "ALTER TABLE (1.sql line 3)" in page and "passed, needs sign-off" in page
     assert "2 of 4 objects passed what could be checked but still need a person&#x27;s sign-off" in page \
         or "2 of 4 objects passed what could be checked but still need a person's sign-off" in page
-    assert "nothing needs a person" not in page and "Contract 0.9." in page
+    assert "nothing needs a person" not in page and "Contract 0.10." in page
     clean = render_run_report(result_of(TABLES))
     assert "nothing needs a person" in clean and "what could be checked" not in clean
 
@@ -354,7 +354,7 @@ def test_a_run_of_0_8_loads_and_renders_unchanged():
     loaded = MigrationRun.model_validate(stored)
     assert json.dumps(loaded.model_dump(mode="json"), sort_keys=True) == before        # its version too
     page = migration_runs.report_html(stored)
-    assert "Contract 0.8." in page and "Contract 0.9." not in page
+    assert "Contract 0.8." in page and "Contract 0.10." not in page
     assert json.dumps(stored, sort_keys=True) == before
 
 
@@ -389,7 +389,7 @@ def test_a_table_that_is_not_ready_can_never_be_said_to_pass():
         MigrationRun.model_validate(stored)
 
 
-@pytest.mark.parametrize("version", ["0.7", "0.10", "1.0", None])
+@pytest.mark.parametrize("version", ["0.7", "0.11", "1.0", None])
 def test_a_run_of_any_other_version_is_refused_with_a_message(version):
     with pytest.raises(migration_runs.UnreadableRun, match="cannot turn into a report.*JSON download still works"):
         migration_runs.report_html(stored_08() | {"contract_version": version})

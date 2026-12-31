@@ -24,13 +24,14 @@ from pydantic import BaseModel, Field, field_validator, model_validator
 
 from app.contracts.object_ids import normalize_identifier, parse_object_id
 
+# 0.10: ForeignKeyDef says how the key works;
 # 0.9: a table or sequence that is ready may also end passed_needs_review (no field changed);
 # 0.8: ReadinessReport and RepairTicket;
 # 0.7: pipeline contracts (pipeline.py, schema_defs.py); RepairRun, AttemptRecord, RepairOutcome
 #      and FailureCategory moved here from orchestration/repair_loop.py (still re-exported there);
 # 0.6: TestCase.generation, ExecutionError.context; 0.5: TestCase.setup/action/order_by;
 # 0.4: RepairContext, failure_code; 0.3: .model
-CONTRACT_VERSION = "0.9"
+CONTRACT_VERSION = "0.10"
 
 
 # ---------------------------------------------------------------- enums
