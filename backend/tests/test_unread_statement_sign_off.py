@@ -50,7 +50,7 @@ def count(name: str, table: str) -> str:
 
 
 CODE = count("cnt_t", "t") + count("cnt_lone", "lone")
-ADD_COLUMN = "ALTER TABLE t ADD note VARCHAR2(9);\n"
+ADD_COLUMN = "ALTER TABLE t DROP COLUMN note;\n"
 
 
 def result_of(ddl: str, code: str = CODE, **kwargs):
@@ -67,15 +67,15 @@ def reason(result, object_id: str) -> str:
 
 @pytest.mark.parametrize("statement, what", [
     (ADD_COLUMN, "ALTER TABLE"),
-    ("ALTER TABLE t MODIFY code VARCHAR2(20);\n", "ALTER TABLE"),
+    ("ALTER TABLE t RENAME COLUMN code TO c;\n", "ALTER TABLE"),
     ("ALTER TABLE t DROP COLUMN code;\n", "ALTER TABLE"),
-    ("alter table legacy.t add note varchar2(9);\n", "ALTER TABLE"),
-    ('ALTER TABLE "T" ADD note VARCHAR2(9);\n', "ALTER TABLE"),
+    ("alter table legacy.t DROP COLUMN note;\n", "ALTER TABLE"),
+    ('ALTER TABLE "T" DROP COLUMN note;\n', "ALTER TABLE"),
     ("CREATE INDEX t_ix ON t (UPPER(code));\n", "CREATE INDEX"),
     ("CREATE BITMAP INDEX t_ix ON t (code);\n", "CREATE BITMAP INDEX"),
     ("CREATE INDEX t_ix ON t (code) INDEXTYPE IS ctxsys.context;\n", "CREATE INDEX"),
-    ('ALTER TABLE"T"ADD note VARCHAR2(9);\n', "ALTER TABLE"),
-    ("ALTER TABLE t RENAME CONSTRAINT a TO b ADD x NUMBER;\n", "ALTER TABLE"),
+    ('ALTER TABLE"T" DROP COLUMN note;\n', "ALTER TABLE"),
+    ("ALTER TABLE t RENAME CONSTRAINT a TO b DROP COLUMN x;\n", "ALTER TABLE"),
     # the upload has nothing of the schema PROD, but it has a table of that name
     ("ALTER TABLE prod.t ADD CONSTRAINT t_pk PRIMARY KEY (id);\n", "ALTER TABLE"),
     ("CREATE UNIQUE INDEX prod.t_ux ON prod.t (code);\n", "CREATE UNIQUE INDEX"),
@@ -104,7 +104,7 @@ def test_a_constraint_that_was_read_in_full_asks_for_nothing(statement):
 
 
 @pytest.mark.parametrize("statement, status", [
-    ("ALTER TABLE t ADD x NUMBER ADD UNIQUE (code);\n", HUMAN), ("ALTER TABLE t ADD CONSTRAINT c UNIQUE (code) DISABLE;\n", HUMAN),
+    ("ALTER TABLE t DROP COLUMN x ADD UNIQUE (code);\n", HUMAN), ("ALTER TABLE t ADD CONSTRAINT c UNIQUE (code) DISABLE;\n", HUMAN),
     ("CREATE UNIQUE INDEX t_ux ON t (UPPER(code));\n", HUMAN), ("ALTER TABLE prod.t ADD UNIQUE (code);\n", REVIEW),
 ])
 def test_a_constraint_that_was_not_read_in_full_stays_listed(statement, status):
@@ -299,7 +299,7 @@ def test_a_change_whose_target_cannot_be_read_never_passes(statement):
 
 
 def test_a_name_that_may_be_a_synonym_can_mean_any_object():
-    result = result_of(TABLES + "CREATE SYNONYM s FOR t;\nALTER TABLE s ADD x NUMBER;\n")
+    result = result_of(TABLES + "CREATE SYNONYM s FOR t;\nALTER TABLE s DROP COLUMN x;\n")
     assert PASSED not in statuses(result).values()
 
 
@@ -406,7 +406,7 @@ def test_status_values_are_the_contracts():
 # ================================================================== on PostgreSQL, with the real check of the target
 
 EMPLOYEES, TRIGGER = "table:legacy.employees", human_fix.TRIGGER
-UNREAD = {"99_keys.sql": "ALTER TABLE employees ADD note VARCHAR2(9);\n"}
+UNREAD = {"99_keys.sql": "ALTER TABLE employees DROP COLUMN note;\n"}
 
 
 def on_postgres(env, stages):

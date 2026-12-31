@@ -1,19 +1,21 @@
-"""The constraints an upload gives its tables, and nothing left out without a word (D3 PR D: FK-1, FK-8, OC-01, OC-02).
+"""The constraints of an upload's tables and the columns it changes later, none lost without a word (D3 PR D: FK-1, FK-8, OC-01, OC-02).
 
 SQLGlot reads the columns. The constraints are read here, from the statement's own text, because SQLGlot loses a
 whole table over a state such as NOT NULL ENABLE or USING INDEX, and because half of them stand outside the CREATE TABLE:
 
 * inside it, on a column or on their own, named or not: PRIMARY KEY, UNIQUE, FOREIGN KEY, CHECK, NOT NULL;
 * ALTER TABLE ... ADD [CONSTRAINT k] ..., also several or in brackets, and MODIFY (id NOT NULL);
+* ALTER TABLE ... ADD and MODIFY of columns: name, type and default, with the constraints written on them;
 * CREATE UNIQUE INDEX, which refuses a second row like a constraint does; one that a DROP INDEX names later, or in
   another file, also after ALTER INDEX ... RENAME TO, is a problem, because what the upload ends with cannot be told.
 
-An ALTER TABLE that gives a constraint and also does something that is not read is a problem too. SQL*Plus commands
+An ALTER TABLE that gives a constraint or a column and also does something that is not read is a problem too. SQL*Plus commands
 between the statements (REM, PROMPT, SET, ...) are no SQL (``sql_text``).
 
 DEFERRABLE and NOVALIDATE on a foreign key are read, because PostgreSQL has the same (D3 PR E). What cannot be read, or
 has a state with no rule (DISABLE; DEFERRABLE on anything else), is a ``problem``: the table needs a
-person (table_support). ALTER TABLE statements that say nothing about constraints are not judged here.
+person (table_support). An ALTER TABLE that only does something else (DROP COLUMN, a partition)
+is not judged here.
 """
 
 from __future__ import annotations
@@ -40,6 +42,10 @@ _ABOUT_CONSTRAINTS = re.compile(r"\b(?:CONSTRAINTS?|PRIMARY|UNIQUE|FOREIGN|REFER
 _STATES = frozenset("ENABLE DISABLE VALIDATE NOVALIDATE RELY NORELY NOT DEFERRABLE INITIALLY USING EXCEPTIONS".split())
 #: What a further clause of the same ALTER TABLE can start with.
 _CLAUSES = frozenset("ADD MODIFY DROP ENABLE DISABLE RENAME".split())
+_NEXT_CLAUSE = frozenset("ADD MODIFY DROP RENAME".split())           # reserved words: none is a column's name or type
+#: What ADD and MODIFY can also be followed by. A column with one of these names is taken for unread, never lost.
+_NO_COLUMN = frozenset("COLUMN PARTITION SUBPARTITION OVERFLOW DEFAULT CLUSTERING".split())
+_NO_COLUMN_PAIRS = frozenset({("SUPPLEMENTAL", "LOG"), ("PERIOD", "FOR"), ("NESTED", "TABLE"), ("OPAQUE", "TYPE"), ("LOB", "()")})
 _STARTS = frozenset("CONSTRAINT PRIMARY UNIQUE FOREIGN CHECK REFERENCES".split())
 
 
@@ -72,9 +78,17 @@ class Item:
     text: str
 
 
+@dataclass(frozen=True, slots=True)
+class Change:
+    """A column that an ALTER TABLE adds, or what it gives a column that is there: a type, a default or both."""
+
+    word: str                              # "ADD" | "MODIFY"
+    item: Item
+
+
 @dataclass(slots=True)
 class Statement:
-    """A CREATE TABLE, an ALTER TABLE or a CREATE UNIQUE INDEX, with the constraints it gives ``table``."""
+    """A CREATE TABLE, an ALTER TABLE or a CREATE UNIQUE INDEX, with what it gives ``table``."""
 
     kind: str                              # "table" | "alter" | "index" | "drop" | "rename" (the last two of an index)
     table: tuple[str, ...]                 # the name's parts, as written
@@ -88,8 +102,15 @@ class Statement:
     index: str = ""                        # the name of the index created, dropped or renamed, as Oracle stores it
     new: str = ""                          # the name ALTER INDEX ... RENAME TO gives it
     dropped: bool = False                  # a DROP INDEX names it
+    changes: list[Change] = field(default_factory=list)  # ALTER TABLE: the columns it adds and changes
+    gone: list[str] = field(default_factory=list)        # ALTER TABLE: the columns it drops or renames, as written
     enables: bool = False                  # an ALTER TABLE that says ENABLE CONSTRAINT k, which also validates k
-    unread: list[str] = field(default_factory=list)      # the clauses of an ALTER TABLE that change no constraint
+    unread: list[str] = field(default_factory=list)      # the other clauses of an ALTER TABLE that change no constraint
+
+    @property
+    def says_something(self) -> bool:
+        """Whether an ALTER TABLE or CREATE UNIQUE INDEX changes what is known of its table."""
+        return bool(self.constraints or self.problems or self.changes or self.gone)
 
     @property
     def complete(self) -> bool:
@@ -364,8 +385,8 @@ class _Reader:
             following = tokens[at + 1] if at + 1 < len(tokens) else None
             if word == "ADD" and following is not None and following.word == "()":
                 for part in _split(following.inside):
-                    if not self.item(part, made):
-                        self._new_column(part, made)
+                    if not self.item(part, made) and not self._column_change(word, part, made):
+                        self._unread(part, made)
                 at += 2
             elif word == "ADD" and following is not None and following.word in _STARTS:
                 found = self.constraint(tokens, at + 1)
@@ -378,23 +399,22 @@ class _Reader:
                 if at < len(tokens) and tokens[at].word not in _CLAUSES:
                     made.problems.append(f"ALTER TABLE ... {self.shown(tokens[at:])} is in a form PixelVyne does not read")
                     break
-            elif word == "ADD":
-                self._new_column(tokens[at + 1:], made)
-                break
-            elif word == "MODIFY" and following is not None:
-                parts = _split(following.inside) if following.word == "()" else [tokens[at + 1:]]
-                if not all(self._not_null(part, made) for part in parts):
+            elif word in ("ADD", "MODIFY") and following is not None:
+                end = at + 2                              # one column, up to the next clause, or several in brackets
+                while following.word != "()" and end < len(tokens) and tokens[end].word not in _NEXT_CLAUSE:
+                    end += 1
+                parts = _split(following.inside) if following.word == "()" else [tokens[at + 1:end]]
+                if not all(self._column_change(word, part, made) for part in parts):
                     self._unread(tokens[at:], made)
-                if following.word != "()":
                     break
-                at += 2
+                at = end
             elif (after := self._changes_nothing(tokens, at)) is not None:
                 made.enables |= tokens[after - 2].word == "CONSTRAINT"
                 at = after
             else:
                 self._unread(tokens[at:], made)
                 break
-        if made.constraints or made.problems:            # what else it does would be lost without a word
+        if made.constraints or made.problems or made.changes:            # what else it does would be lost without a word
             made.problems += [f"ALTER TABLE ... {text} is in a form PixelVyne does not read" for text in made.unread]
         return made
 
@@ -412,27 +432,34 @@ class _Reader:
             return at + 2 if at + 2 <= len(words) else None
         return None
 
-    def _new_column(self, tokens: list[Token], made: Statement) -> None:
-        """A column added later: its constraints are read, but the column itself is not (yet)."""
-        before = len(made.constraints)
-        if tokens:
-            self.column(tokens, made)
-        if tokens and len(made.constraints) > before:
-            self._unread(tokens, made)
-        else:
-            made.unread.append(f"ADD {self.shown(tokens)}")
-
-    def _not_null(self, tokens: list[Token], made: Statement) -> bool:
-        if len(tokens) < 3 or not _is_name(tokens[0]):
+    def _column_change(self, word: str, tokens: list[Token], made: Statement) -> bool:
+        """Reads the column that ADD or MODIFY gives; False when it gives something else, such as a partition."""
+        words = [t.word for t in tokens]
+        if not _is_name(tokens[0]) or words[0] in _STARTS | _NO_COLUMN or tuple(words[:2]) in _NO_COLUMN_PAIRS:
             return False
-        found = self.constraint(tokens, 1)
-        if found is None or found[0].kind != "not_null" or found[1] < len(tokens):
-            return False
-        made.constraints.append(Constraint("not_null", (self.raw(tokens[:1]),), not_validated=found[0].not_validated))
-        made.problems += found[2]
+        name, before = self.raw(tokens[:1]), len(made.constraints)
+        text = self.column(tokens, made)
+        nullable = any(w == "NULL" and last not in ("NOT", "DEFAULT", "SET") for last, w in zip(words, words[1:]))
+        if word == "MODIFY" and (nullable or text == name and len(made.constraints) == before):
+            # NULL takes a NOT NULL back, which another statement may give
+            made.problems.append(f"ALTER TABLE ... MODIFY {self.shown(tokens)} is in a form PixelVyne does not read")
+        made.changes.append(Change(word, Item(name, text)))
         return True
 
+    def _gone(self, tokens: list[Token], made: Statement) -> None:
+        """The columns that DROP, SET UNUSED or RENAME COLUMN takes away or renames, and their new names."""
+        for at, token in enumerate(tokens):
+            following = tokens[at + 1:at + 4]
+            if token.word not in ("COLUMN", "DROP", "UNUSED") or not following:
+                continue
+            if following[0].word == "()":
+                made.gone += [self.raw(part[:1]) for part in _split(following[0].inside)]
+            elif token.word == "COLUMN" or token.word == "UNUSED" and following[0].word != "COLUMN":
+                new_name = following[2:] if [t.word for t in following[1:2]] == ["TO"] else []
+                made.gone += [self.raw([t]) for t in [following[0], *new_name]]
+
     def _unread(self, tokens: list[Token], made: Statement) -> None:
+        self._gone(tokens, made)
         if _ABOUT_CONSTRAINTS.search(self.flat[tokens[0].start:tokens[-1].end]):
             made.problems.append(f"ALTER TABLE ... {self.shown(tokens)} changes its constraints in a way PixelVyne does not read")
         else:
@@ -485,7 +512,7 @@ def upload_statements(sources: Iterable[str]) -> list[list[Statement]]:
 
 def definitions(sources: Iterable[str]) -> list[list[tuple[Statement, str]]]:
     """For each source, (statement, its text without comments) for each ALTER TABLE and CREATE UNIQUE INDEX that says
-    something about its table's constraints; ENABLE CONSTRAINT only where the upload has a NOVALIDATE one.
+    something about its table's columns or constraints; ENABLE CONSTRAINT only where the upload has a NOVALIDATE one.
     ``Statement.complete`` tells whether every clause of it was read."""
     sources = list(sources)
     if not any(re.search(r"\b(?:ALTER\s|UNIQUE\s)", without_comments(sql_text(s)), re.I) for s in sources):
@@ -495,7 +522,7 @@ def definitions(sources: Iterable[str]) -> list[list[tuple[Statement, str]]]:
     for source, made in zip(sources, files, strict=True):
         text = without_comments(sql_text(source))
         found.append([(s, text[s.start:s.end].strip().rstrip(";") + ";" + (f'\nDROP INDEX "{s.index}";' if s.dropped else ""))
-                      for s in made if s.kind in ("alter", "index") and (s.constraints or s.problems or s.enables and unvalidated)])
+                      for s in made if s.kind in ("alter", "index") and (s.says_something or s.enables and unvalidated)])
     return found
 
 
