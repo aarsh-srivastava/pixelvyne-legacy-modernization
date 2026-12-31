@@ -302,6 +302,13 @@ are written by hand there (no live Oracle runs are authorised).
   * When a statement of the second kind names no object that can be read, the upload is refused.
   * What depends on such an object, in any way that would block it had the object failed, is still converted and
     tested, and also ends `passed_needs_review` at best, naming the object. Everything else is untouched.
+* **A unique key of several columns that can hold NULL never ends plain `passed`** (`app/migration/null_uniqueness.py`).
+  With `UNIQUE (a, b)`, Oracle refuses a second `(1, NULL)`; PostgreSQL accepts it, because no NULL equals another.
+  `NULLS NOT DISTINCT` is no way out: it also refuses a second `(NULL, NULL)`, which Oracle accepts. So the table, and
+  what depends on it, ends `passed_needs_review` at best, with a reason that names the key and its nullable columns. It
+  holds for constraints and unique indexes, inside or outside the `CREATE TABLE`; not for a key of one column, nor when
+  every column is `NOT NULL`, in the primary key or has `CHECK (... IS NOT NULL)`. A difference in the target still ends
+  `needs_human`.
 * **An unclear end of a statement refuses the upload**, with the file and line: code after a PL/SQL unit without
   a line with only `/` between them, another statement or a SQL*Plus command at the start of a line after SQL
   without its `;`, a string or comment that is never closed, and a `CREATE` that would be lost for another

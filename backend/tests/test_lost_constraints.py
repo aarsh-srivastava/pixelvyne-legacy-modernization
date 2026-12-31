@@ -84,7 +84,11 @@ KEPT = {
 def test_db_each_constraint_is_compared_with_the_target(ddl, constraint, reason):
     good = on_postgres(DEPT + LONE + ddl, target(constraint))
     assert good.status is RunStatus.COMPLETED, good.problems
-    passed(good, EMP, CNT_EMP, CNT_LONE)
+    if constraint == "UNIQUE (d, v)":                    # ready, but NULLs in it differ (test_nullable_unique_keys.py)
+        assert {good.outcome(i).status for i in (EMP, CNT_EMP)} == {ObjectStatus.PASSED_NEEDS_REVIEW}
+    else:
+        passed(good, EMP, CNT_EMP)
+    passed(good, CNT_LONE)
     bad = on_postgres(DEPT + LONE + ddl, target())
     assert bad.status is RunStatus.NOT_RUN and bad.outcome(EMP).status is ObjectStatus.NEEDS_HUMAN
     assert reason in bad.outcome(EMP).reason
