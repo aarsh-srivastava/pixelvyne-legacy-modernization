@@ -137,7 +137,8 @@ def test_a_harmless_handler_is_not_stopped(body):
     code = proc(body)
     assert reasons(code) == {}
     objects = parse_sources({"01.sql": TABLES, "02.sql": code})
-    assert routes_for(objects)["procedure:legacy.p"] is Route.RULES
+    # a routine that keeps a sequence number goes to a person for that (SEQUENCE_PASSED_ON), not for its handler
+    assert routes_for(objects)["procedure:legacy.p"] is (Route.REVIEW if "NEXTVAL" in body else Route.RULES)
 
 
 ONE = proc(UPDATE, "one_change", "")
