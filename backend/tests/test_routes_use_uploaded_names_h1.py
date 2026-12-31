@@ -14,7 +14,13 @@ from pathlib import Path
 import pytest
 
 from app.contracts import ObjectType, Route, SourceFile
-from app.migration.features import analyze_package, detect_features, known_names
+from app.migration.features import (
+    column_types,
+    detect_features,
+    known_names,
+    package_symbols,
+    quoted_case_names,
+)
 from app.orchestration.pipeline import analyse
 from app.orchestration.run_result import _ROUTE_BY_HANDLING, routes_for
 from app.parsers.oracle_parser import parse_sources_detailed
@@ -57,13 +63,15 @@ def _objects(files):
 
 
 def _converter_routes(objects):
-    """The route the converter's own classification implies (the converter builds packages and
-    names exactly like this, migration/converter.py)."""
-    names = known_names(objects)
-    packages = {o.name.lower(): analyze_package(o.source_code, [x.source_code for x in objects if x is not o])
-                for o in objects if o.type == ObjectType.PACKAGE}
-    return {o.object_id: _ROUTE_BY_HANDLING[detect_features(o.source_code, package=o.package, packages=packages,
-                                                            names=names).handling]
+    """The route the converter's own classification implies: the same packages, names, column types
+    and quoted names, built with the same functions as migration/converter.py. The helper was missing
+    the column types (the converter has passed them since F2's CHAR_PADDING), which only showed once
+    sample 2's CHAR(3) comparison reached this test."""
+    names, columns, quoted = known_names(objects), column_types(objects), quoted_case_names(objects)
+    packages = package_symbols(objects)
+    return {o.object_id: _ROUTE_BY_HANDLING[detect_features(
+                o.source_code, package=o.package, packages=packages, names=names, columns=columns,
+                references=[o.object_id, *o.depends_on], unsupported=quoted).handling]
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
@@ -109,6 +117,52 @@ def test_routes_for_agrees_with_the_converter_for_every_object(files):
     objects = _objects(files)
     routes = routes_for(objects)
     assert {k: v for k, v in routes.items() if k in _converter_routes(objects)} == _converter_routes(objects)
+
+
+# ------------------------------------------------------------------ the helper above hides nothing
+
+
+def _sample(folder):
+    if not any(folder.glob("*.sql")):
+        pytest.skip(f"{folder.name} is not in this checkout yet")
+    return {p.name: p.read_text() for p in sorted(folder.glob("*.sql"))}
+
+
+@pytest.mark.parametrize("files", [CALLS, SAMPLE_DIR, SAMPLE_2_DIR], ids=["calls", "sample 1", "sample 2"])
+def test_the_helper_answers_for_every_code_object(files):
+    """No object is left out of the comparison: what the helper has no route for is a table, sequence or package."""
+    objects = _objects(_sample(files) if isinstance(files, Path) else files)
+    compared = set(_converter_routes(objects))
+    assert compared
+    assert {o.type.value for o in objects if o.object_id not in compared} <= {"table", "sequence", "package"}
+    assert set(routes_for(objects)) == {o.object_id for o in objects}
+
+
+@pytest.mark.parametrize("name", ["known_names", "column_types", "quoted_case_names", "package_symbols",
+                                  "detect_features"])
+@pytest.mark.parametrize("error", [ValueError, AssertionError, KeyError])
+def test_an_error_inside_the_helper_reaches_the_test(monkeypatch, name, error):
+    def broken(*args, **kwargs):
+        raise error("broken on purpose")
+
+    monkeypatch.setitem(globals(), name, broken)
+    with pytest.raises(error, match="broken on purpose"):
+        test_routes_for_agrees_with_the_converter_for_every_object(CALLS)
+
+
+def test_one_wrong_or_missing_route_fails_the_comparison(monkeypatch):
+    real = routes_for
+    code = sorted(_converter_routes(_objects(CALLS)))
+    assert len(code) == 4
+    for object_id in code:
+        for routes in ({object_id: Route.REVIEW}, None):          # a wrong route, then no route
+            def wrong(objects, routes=routes, object_id=object_id):
+                found = {**real(objects), **(routes or {})}
+                return found if routes else {k: v for k, v in found.items() if k != object_id}
+
+            monkeypatch.setitem(globals(), "routes_for", wrong)
+            with pytest.raises(AssertionError):
+                test_routes_for_agrees_with_the_converter_for_every_object(CALLS)
 
 
 def test_sample_1_routes_are_unchanged():

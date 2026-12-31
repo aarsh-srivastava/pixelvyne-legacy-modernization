@@ -1,0 +1,113 @@
+{
+ "recorded": "Oracle AI Database 26ai Free 23.26.4.0.0, schema of samples/oracle after scripts/seed_oracle.py, 30 Dec 2026: the rows of each query of oracle_catalog.py",
+ "rows": {
+  "triggers": [
+   ["EMP_SALARY_AUDIT_TRG", "ENABLED"]
+  ],
+  "policies": [],
+  "owner": [
+   ["LEGACY", "AL32UTF8"]
+  ],
+  "columns": [
+   ["DEPARTMENTS", "DEPT_ID", "NUMBER", null, 6, 0, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["DEPARTMENTS", "DEPT_NAME", "VARCHAR2", null, null, null, 60, "B", "N", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["EMPLOYEES", "EMP_ID", "NUMBER", null, 6, 0, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["EMPLOYEES", "FULL_NAME", "VARCHAR2", null, null, null, 100, "B", "N", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["EMPLOYEES", "EMAIL", "VARCHAR2", null, null, null, 100, "B", "Y", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["EMPLOYEES", "DEPT_ID", "NUMBER", null, 6, 0, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["EMPLOYEES", "MANAGER_ID", "NUMBER", null, 6, 0, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["EMPLOYEES", "HIRE_DATE", "DATE", null, null, null, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["EMPLOYEES", "BASE_SALARY", "NUMBER", null, 10, 2, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["EMPLOYEES", "PERF_RATING", "VARCHAR2", null, null, null, 1, "B", "Y", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["EMPLOYEES", "STATUS", "VARCHAR2", null, null, null, 10, "B", "N", "'ACTIVE' ", "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["ORG_CHART", "EMP_ID", "NUMBER", null, 6, 0, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["ORG_CHART", "FULL_NAME", "VARCHAR2", null, null, null, 100, "B", "N", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["ORG_CHART", "MANAGER_ID", "NUMBER", null, 6, 0, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["ORG_CHART", "DEPTH", "NUMBER", null, null, null, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["ORG_CHART", "REPORTING_LINE", "VARCHAR2", null, null, null, 4000, "B", "Y", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["PAYROLL_RUNS", "RUN_ID", "NUMBER", null, null, null, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["PAYROLL_RUNS", "EMP_ID", "NUMBER", null, 6, 0, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["PAYROLL_RUNS", "PAY_MONTH", "DATE", null, null, null, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["PAYROLL_RUNS", "GROSS_PAY", "NUMBER", null, 12, 2, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["PAYROLL_RUNS", "DAYS_WORKED", "NUMBER", null, 3, 0, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["PAYROLL_RUNS", "CREATED_AT", "DATE", null, null, null, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["PV_DISPOSABLE_COPY", "CREATED_AT", "DATE", null, null, null, 0, null, "N", "SYSDATE ", "NO", "NO", "NO", "NO", null],
+   ["PV_DISPOSABLE_COPY", "NOTE", "VARCHAR2", null, null, null, 200, "B", "N", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"],
+   ["SALARY_AUDIT", "AUDIT_ID", "NUMBER", null, null, null, 0, null, "N", null, "NO", "NO", "NO", "NO", null],
+   ["SALARY_AUDIT", "EMP_ID", "NUMBER", null, 6, 0, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["SALARY_AUDIT", "OLD_SALARY", "NUMBER", null, 10, 2, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["SALARY_AUDIT", "NEW_SALARY", "NUMBER", null, 10, 2, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["SALARY_AUDIT", "CHANGED_ON", "DATE", null, null, null, 0, null, "Y", null, "NO", "NO", "NO", "NO", null],
+   ["SALARY_AUDIT", "CHANGE_TYPE", "VARCHAR2", null, null, null, 10, "B", "Y", null, "NO", "NO", "NO", "NO", "USING_NLS_COMP"]
+  ],
+  "key_columns": [
+   ["LEGACY", "SYS_C008938", "DEPT_NAME"],
+   ["LEGACY", "SYS_C008939", "DEPT_ID"],
+   ["LEGACY", "SYS_C008940", "FULL_NAME"],
+   ["LEGACY", "SYS_C008941", "HIRE_DATE"],
+   ["LEGACY", "SYS_C008942", "BASE_SALARY"],
+   ["LEGACY", "SYS_C008943", "STATUS"],
+   ["LEGACY", "SYS_C008944", "EMP_ID"],
+   ["LEGACY", "SYS_C008945", "DEPT_ID"],
+   ["LEGACY", "SYS_C008946", "MANAGER_ID"],
+   ["LEGACY", "SYS_C008947", "PAY_MONTH"],
+   ["LEGACY", "SYS_C008948", "RUN_ID"],
+   ["LEGACY", "SYS_C008949", "EMP_ID"],
+   ["LEGACY", "SYS_C008950", "AUDIT_ID"],
+   ["LEGACY", "SYS_C008951", "CREATED_AT"],
+   ["LEGACY", "SYS_C008952", "NOTE"]
+  ],
+  "constraints": [
+   ["DEPARTMENTS", "SYS_C008938", "C", "\"DEPT_NAME\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["DEPARTMENTS", "SYS_C008939", "P", null, null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", "SYS_C008939"],
+   ["EMPLOYEES", "SYS_C008940", "C", "\"FULL_NAME\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["EMPLOYEES", "SYS_C008941", "C", "\"HIRE_DATE\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["EMPLOYEES", "SYS_C008942", "C", "\"BASE_SALARY\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["EMPLOYEES", "SYS_C008943", "C", "\"STATUS\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["EMPLOYEES", "SYS_C008944", "P", null, null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", "SYS_C008944"],
+   ["EMPLOYEES", "SYS_C008945", "R", null, "LEGACY", "DEPARTMENTS", "SYS_C008939", "NO ACTION", "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["EMPLOYEES", "SYS_C008946", "R", null, "LEGACY", "EMPLOYEES", "SYS_C008944", "NO ACTION", "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["PAYROLL_RUNS", "SYS_C008947", "C", "\"PAY_MONTH\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["PAYROLL_RUNS", "SYS_C008948", "P", null, null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", "SYS_C008948"],
+   ["PAYROLL_RUNS", "SYS_C008949", "R", null, "LEGACY", "EMPLOYEES", "SYS_C008944", "NO ACTION", "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["PV_DISPOSABLE_COPY", "SYS_C008951", "C", "\"CREATED_AT\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["PV_DISPOSABLE_COPY", "SYS_C008952", "C", "\"NOTE\" IS NOT NULL", null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", null],
+   ["SALARY_AUDIT", "SYS_C008950", "P", null, null, null, null, null, "ENABLED", "VALIDATED", "NOT DEFERRABLE", "SYS_C008950"]
+  ],
+  "unique_indexes": [
+   ["DEPARTMENTS", "SYS_C008939"],
+   ["EMPLOYEES", "SYS_C008944"],
+   ["PAYROLL_RUNS", "SYS_C008948"],
+   ["SALARY_AUDIT", "SYS_C008950"]
+  ],
+  "tables": [
+   ["DEPARTMENTS", "N", "NO", "NO", null, "NO"],
+   ["EMPLOYEES", "N", "NO", "NO", null, "NO"],
+   ["PAYROLL_RUNS", "N", "NO", "NO", null, "NO"],
+   ["PV_DISPOSABLE_COPY", "N", "NO", "NO", null, "NO"],
+   ["SALARY_AUDIT", "N", "NO", "NO", null, "NO"]
+  ],
+  "sequences": [
+   ["PAYROLL_RUN_SEQ", 1, 9999999999999999999999999999, 1, "N", 1000, "N", "N"],
+   ["SALARY_AUDIT_SEQ", 1, 9999999999999999999999999999, 1, "N", 1, "N", "N"]
+  ],
+  "objects": [
+   ["FUNCTION", "GET_EMP_GRADE", "VALID"],
+   ["FUNCTION", "TOP_EARNERS", "VALID"],
+   ["PACKAGE", "PAYROLL_PKG", "VALID"],
+   ["PACKAGE BODY", "PAYROLL_PKG", "VALID"],
+   ["PROCEDURE", "APPLY_RAISE", "VALID"],
+   ["PROCEDURE", "CALC_BONUS", "VALID"],
+   ["PROCEDURE", "MONTHLY_PAYROLL", "VALID"],
+   ["SEQUENCE", "PAYROLL_RUN_SEQ", "VALID"],
+   ["SEQUENCE", "SALARY_AUDIT_SEQ", "VALID"],
+   ["TABLE", "DEPARTMENTS", "VALID"],
+   ["TABLE", "EMPLOYEES", "VALID"],
+   ["TABLE", "PAYROLL_RUNS", "VALID"],
+   ["TABLE", "PV_DISPOSABLE_COPY", "VALID"],
+   ["TABLE", "SALARY_AUDIT", "VALID"],
+   ["TRIGGER", "EMP_SALARY_AUDIT_TRG", "VALID"],
+   ["VIEW", "ORG_CHART", "VALID"]
+  ]
+ }
+}

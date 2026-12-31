@@ -12,7 +12,9 @@ when they disagree.
 | Fix check | `fix_verifications` (`FixVerificationRecord`) | queued → running → done / failed | mirror |
 
 The run or fix row changes only by one conditional `UPDATE … WHERE` (`orchestration/leases.py`): the
-worker claims it, keeps a heartbeat, and finishes it; a stale check fails it if its worker is gone.
+worker claims it, keeps a heartbeat, and finishes it; a stale check fails it if its worker is gone. For the live
+engine the error then says that the outcome is not known, because the worker may have committed to the target just before;
+the run page and the report show that instead of a failure. The status stays `failed`.
 
 The job row only **mirrors** it for progress: stage text, percent, and the final status, error and
 summary. The UI's run page reads the run's status; it takes only the stage and percent of an

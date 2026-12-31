@@ -601,7 +601,7 @@ def test_with_generated_runs_after_the_run_and_never_changes_the_exit_code(monke
         monkeypatch.setattr(m, "PipelineEngine", lambda *a, **k: PipelineEngine(
             FakeStages(), oracle_answers="recorded", tests_for=one_test, redis_check=lambda url: None,
             gemini_configured=lambda: True))
-        monkeypatch.setattr(m, "PreparedTargetSchema", FakeSchemaMigrator)
+        monkeypatch.setattr(m, "schema_migrator", lambda *_: FakeSchemaMigrator())
         return m
 
     for name, value in SECRETS.items():

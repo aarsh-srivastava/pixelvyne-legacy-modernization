@@ -7,8 +7,8 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
 | Container | What it is |
 | --- | --- |
 | `web` | Caddy: the built dashboard, HTTPS, security headers, `/api` forwarded to `api` |
-| `api` | FastAPI (2 workers); runs `alembic upgrade head` at start |
-| `worker` | Celery: migration runs and fix checks |
+| `api` | FastAPI (2 workers); answers 503 until the database is at its revision |
+| `worker` | Celery: migration runs and fix checks; does not start until the database is at its revision |
 | `app-db` | PostgreSQL 16: projects, files, runs, fixes, users, audit (backed up) |
 | `target-db` | PostgreSQL 16: each run's throwaway test database (not backed up) |
 | `redis` | the job queue (nothing persisted) |
@@ -21,7 +21,12 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
    and fill in every value. Generate passwords with `openssl rand -hex 24`; the same
    password goes in `APP_DB_PASSWORD` and in `APP_DATABASE_URL` (likewise for the target).
    `chmod 600 deploy/env.prod`. It is in `.gitignore`: never commit it.
-3. Start: `docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod up -d --build`
+3. Build, set up the platform database, then start. Starting never does the second step for you:
+   ```bash
+   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod build
+   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod run --rm api alembic upgrade head
+   docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod up -d
+   ```
 4. The first admin:
    `docker compose -f deploy/docker-compose.prod.yml --env-file deploy/env.prod exec api python scripts/create_user.py you@example.com --name "Your Name" --role admin`
    It asks for the password twice (12+ characters). Everyone else is added on the Users screen.
@@ -34,8 +39,15 @@ published. The developer stack (`docker-compose.yml` at the root) is separate an
 * Alerts: set `ALERT_WEBHOOK_URL` to a Slack, Teams or Google Chat incoming webhook; a failed
   run, a stale run and a fix check that could not run post there. Logs: `docker compose ... logs -f api worker`
   (JSON, credentials redacted).
-* Upgrade: `git pull`, then the same `up -d --build`. Alembic migrates the database at start.
-  Take a backup first.
+* Upgrade: `git pull`, then `deploy/upgrade.sh`. It builds, stops the API and worker (a run in progress
+  finishes first, at most 15 minutes), takes a backup, migrates the database, and starts them again: a
+  short outage, longer if a run was in progress. If the backup or the migration fails, they stay stopped.
+  A run still waiting in the queue is marked failed after 20 minutes, and the stop counts towards that:
+  start it again after the upgrade. To stop them by hand: `docker compose ... stop api`,
+  then `docker compose ... stop -t 960 worker`.
+* If the site answers 503, `docker compose ... logs api worker` shows the database's revision and the
+  one the code expects. **Newer than the code:** go back to the code that has that revision. Do not run
+  `alembic downgrade`: it can lose data.
 
 ## Live Oracle runs (PV_ENGINE=live)
 
@@ -47,16 +59,23 @@ The worker can run the real pipeline instead of the demo: `PV_ENGINE=live` in `d
   code does outside the database are not. `ORACLE_DSN` must point to a copy of the customer's
   Oracle, never to production. `PV_ORACLE_NON_PRODUCTION=true` is your confirmation of that; live
   runs are refused without it.
+* **Mark the copy.** The schema of `ORACLE_USER` must also hold a table named `PV_DISPOSABLE_COPY`,
+  or the run is refused before it runs or deploys anything. `scripts/seed_oracle.py` creates it for the
+  sample. On another copy, create it by hand as that user, after checking that it really is a copy:
+  `CREATE TABLE pv_disposable_copy (note VARCHAR2(200))`. Never create it in a production database.
 * **Prepare the target first.** Create `pv_deployer` and `pv_runner` with
-  `scripts/setup_target_roles.py`, and the tables the code needs (until M3 creates them). Set
+  `scripts/setup_target_roles.py`, and the tables the code needs (or see the next point). Set
   `TARGET_DEPLOYER_URL`, `TARGET_RUNNER_URL` and `TARGET_DATABASE_NAME`. If tables are missing,
   the run reports them and deploys nothing.
+* **Or let the run create the tables** in an empty target database, with the rows of the Oracle copy:
+  `PV_TARGET_PREPARATION=migrate`, and `TARGET_SCHEMA_OWNER_URL` for the role that
+  `scripts/setup_target_roles.py --schema-owner` creates. The rules are in `docs/oracle-copy.md`.
+  Every such run needs a new, empty database.
 * **One live run at a time per target database.** A second one is refused at once; start it again
   when the first has finished. The lock is released when a run ends, fails or its worker stops.
 * **Time limits.** Oracle: 10 s to connect, 60 s per call (a stuck call fails that test, and the
   object needs a person). PostgreSQL roles: 30 s per statement. A whole run: 15 minutes.
-* **Not yet:** fix checks on live runs (refused with an explanation), Gemini (off), creating
-  tables or copying data (M3).
+* **Not yet:** fix checks on live runs (refused with an explanation), Gemini (off).
 
 ## What this stack is not (yet)
 

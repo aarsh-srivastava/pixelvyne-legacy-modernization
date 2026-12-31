@@ -71,7 +71,7 @@ LOOSE = ("ALTER TABLE t0 MODIFY (id DEFAULT {n}(1));", "ALTER TABLE t0 RENAME TO
          "CREATE MATERIALIZED VIEW mv AS SELECT {n}(id) c FROM t0;", "CREATE INDEX ix ON t0 ({n}(id));", "RENAME {n} TO t9;",
          "CREATE TYPE ty AS TABLE OF {n};\n/", "GRANT SELECT ON {n} TO x;", "CREATE SYNONYM sz FOR {n};",
     "INSERT INTO t0 SELECT 1 FROM {n};",
-         "CREATE FORCE VIEW fv AS SELECT 1 c FROM {n};", "BEGIN\n  {n};\nEND;\n/", "COMMENT ON TABLE {n} IS 'x';", "DROP TABLE {n};",
+         "CREATE MATERIALIZED VIEW LOG ON {n};", "BEGIN\n  {n};\nEND;\n/", "COMMENT ON TABLE {n} IS 'x';", "DROP TABLE {n};",
          "CREATE GLOBAL TEMPORARY TABLE gt (a {n});", "ALTER TRIGGER {n} DISABLE;", "ANALYZE TABLE {n} COMPUTE STATISTICS;")
 
 BAD_NAMES = ("My Table", "ORDER LINES", "a-b", "Emp.Old", "50% off", "É t", "it's", "My  Table")

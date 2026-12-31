@@ -120,12 +120,13 @@ def test_a_name_in_the_package_s_own_code_stops_every_member(parts):
     assert names(code) == {"a", "pk.m1", "pk.m2", "x"}
 
 
-def test_a_member_whose_end_is_not_certain_stops_the_package():
-    # the parser reads m1 up to the END m1 of a later local procedure
+def test_a_member_whose_end_is_not_certain_refuses_the_upload():
+    # an END m1 closes a later local procedure: the parser itself refuses that (#68)
     code = package(end="END;\n  g \"My Table\"%ROWTYPE;\n  PROCEDURE m0 IS\n    PROCEDURE m1 IS BEGIN NULL; END m1;\n"
                        "  BEGIN\n    NULL;\n  END m0;").replace("PROCEDURE m1 IS BEGIN NULL; END m1;",
                                                                "PROCEDURE q IS BEGIN NULL;\n  END m1;")
-    assert {"pk.m1", "pk.m2"} <= names(code)
+    with pytest.raises(MigrationInputError, match="cannot tell where"):
+        names(code)
 
 
 DEFINED = 'CREATE TABLE "My Table" (id NUMBER);\n'
@@ -170,6 +171,10 @@ WRITE = proc("wr", "DELETE emp;")
     ('CREATE SEQUENCE "My Seq";\n' + proc("a", 'SELECT "My Seq".CURRVAL INTO v FROM dual;', "v NUMBER;"), {"*", "a"}),
     ('CREATE FUNCTION f RETURN NUMBER IS BEGIN DELETE "My Table"; RETURN 1; END f;\n/\n'
      "CREATE TABLE q (a NUMBER, b NUMBER AS (f()));\n" + proc("a", "DELETE q;"), {"f", "q", "a"}),
+    (USER + 'CREATE FORCE VIEW fv AS SELECT * FROM "My Table";\n/\n' + proc("b", "SELECT id INTO n FROM fv;", "n NUMBER;"),
+     {"a", "fv", "b"}),
+    # a SQL*Plus line in front of a routine takes nothing of it away
+    ('SET DEFINE OFF\nCREATE PROCEDURE a IS\n  r "My Table"%ROWTYPE;\nBEGIN\n  NULL;\nEND a;\n/\n', {"a"}),
     # rows, rights and indexes of a script that do not have the name say nothing about objects
     (DEFINED + "INSERT INTO emp VALUES (1, 'a');\nGRANT SELECT ON emp TO x;\nCREATE INDEX i ON emp(ename);\n"
      'SELECT COUNT(*) "Rows in emp" FROM emp;\n' + READ + WRITE, {"*"}),
@@ -180,12 +185,10 @@ def test_what_reaches_the_name_is_stopped_and_nothing_else(code, reached):
 
 @pytest.mark.parametrize("code, words", [
     ('CREATE PROCEDURE a IS BEGIN DELETE "My Table"; END a;\nCREATE PROCEDURE b IS BEGIN NULL; END b;\n/\n', '"/"'),
-    (USER + 'CREATE FORCE VIEW fv AS SELECT * FROM "My Table";\n', "defines no object"),
     ('CREATE VIEW v AS SELECT * FROM "My Table";\nCREATE MATERIALIZED VIEW mv AS SELECT * FROM v;\n', "does not read"),
     ('CREATE TRIGGER t AFTER LOGON ON DATABASE BEGIN DELETE "My Table"; END;\n/\n', "which table fires it"),
     (USER + 'ALTER TABLE "My Table" ADD FOREIGN KEY (x) REFERENCES emp ON DELETE CASCADE;\n', "defines no object"),
     ('CREATE VIEW v AS SELECT 1 x FROM "My Table";\nALTER VIEW v COMPILE;\nRENAME v TO w;\n', "does not read"),
-    ('SET DEFINE OFF\nCREATE PROCEDURE a IS\n  r "My Table"%ROWTYPE;\nBEGIN\n  NULL;\nEND a;\n/\n', "may be missing"),
     ("CREATE TABLE unsupported_name_0123456789ab (x NUMBER);\n", "PixelVyne's own"),
 ])
 def test_an_upload_that_does_not_say_who_reaches_it_is_refused_as_a_whole(code, words):
@@ -211,19 +214,47 @@ class Deployer:
         return DeployResult(True)
 
 
-def test_a_run_ends_these_objects_as_needs_human_and_passes_the_rest():
-    deployer, fake = Deployer(), FakeStages()
+def run_of(files: list[SourceFile], deployer: Deployer):
+    """The whole pipeline with the real converter; every test of a converted object passes."""
+    fake = FakeStages()
 
     @contextlib.contextmanager
     def stages(env, objects, options, llm):
         yield ObjectStages(converter=OracleToPostgresConverter(deployer, objects), validate=fake.validate,
                            oracle_answers="recorded", stand_in=True)
 
+    return PipelineEngine(stages, oracle_answers="recorded", tests_for=one_test).run_migration(
+        files, MigrationOptions(), ENV, schema=FakeSchemaMigrator(), run_id="t1")
+
+
+def test_no_object_of_a_run_passes_when_something_it_depends_on_did_not():
+    """Random uploads through the whole pipeline: a stopped object never leaves what uses it as passed."""
+    logging.getLogger("sqlglot").setLevel(logging.ERROR)
+    passed = dependants = 0
+    for seed in range(60):
+        drawn = upload(seed)
+        if drawn.refused:
+            continue
+        files = [SourceFile.of(name, text) for name, text in drawn.files.items()]
+        found, result = analyse(files), run_of(files, Deployer())
+        good = {o.object_id for o in result.objects if o.status.value in ("passed", "passed_needs_review")}
+        found_ids = {o.object_id for o in found.objects}
+        assert {o.object_id for o in result.objects} == found_ids
+        assert not good & drawn.reached, seed
+        for obj in found.objects:
+            bad = {d for d in obj.depends_on if d not in good and d != obj.object_id
+                   and (d in found_ids or "unsupported_name_" in d) and not d.startswith("package:")}       # not DUAL
+            assert not (bad and obj.object_id in good), f"seed {seed}: {obj.object_id} passed, but {sorted(bad)} did not"
+            dependants += bool(bad)
+        passed += len(good)
+    assert passed > 200 and dependants > 200
+
+
+def test_a_run_ends_these_objects_as_needs_human_and_passes_the_rest():
+    deployer = Deployer()
     code = (DEFINED + 'CREATE TABLE ch (id NUMBER REFERENCES "My Table");\n' + USER + proc("b", "a(p_id);")
             + proc("c", "DELETE FROM ch;") + OTHER)
-    result = PipelineEngine(stages, oracle_answers="recorded", tests_for=one_test).run_migration(
-        [SourceFile.of("01.sql", BASE), SourceFile.of("02.sql", code)], MigrationOptions(), ENV,
-        schema=FakeSchemaMigrator(), run_id="t1")
+    result = run_of([SourceFile.of("01.sql", BASE), SourceFile.of("02.sql", code)], deployer)
     status = {o.object_id.split(".", 1)[1]: o for o in result.objects}
     needs = {n for n, o in status.items() if o.status.value == "needs_human"}
     assert {n for n in needs if not n.startswith("unsupported_name_")} == {"a", "b", "c", "ch"} and len(needs) == 5

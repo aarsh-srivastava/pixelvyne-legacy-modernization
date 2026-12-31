@@ -74,6 +74,11 @@ def _points_to(resolver: NameResolver, text: str, target: str, package: str | No
                current: str | None = None) -> bool:
     """Whether ``text`` (a _name_pattern match), in code of schema ``current``, names ``target`` by
     the parser's rules."""
+    parts = split_reference(text)
+    try:
+        written = ".".join(normalize_name(p) for p in parts)
+    except ValueError:                                 # a name no id can hold ("HR ".dept) is no object's
+        return False
     ref = parse_object_id(target)
     if ref.kind != "unresolved":
         return resolver.resolve(text, ref.kind, package, current) == target
@@ -83,10 +88,8 @@ def _points_to(resolver: NameResolver, text: str, target: str, package: str | No
         found = resolver.resolve(text, kind, package, current)
         if found and not found.startswith("unresolved:"):
             return False
-    parts = split_reference(text)
     if not 1 <= len(parts) <= 3:
         return False
-    written = ".".join(normalize_name(p) for p in parts)
     return make_unresolved_id(written, default_schema=normalize_name(current) if current else DEFAULT_SCHEMA) == target
 
 

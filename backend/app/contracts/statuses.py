@@ -11,6 +11,11 @@ from __future__ import annotations
 from enum import Enum
 
 
+#: How the reason of an object starts when PixelVyne did not read all that can define it (0.9). The reports show such
+#: a reason even for an object that no test ran.
+SIGN_OFF = "Needs sign-off: "
+
+
 class ObjectStatus(str, Enum):
     PASSED = "passed"
     PASSED_NEEDS_REVIEW = "passed_needs_review"
