@@ -1,9 +1,9 @@
 {
-  "contract_version": "0.8",
-  "run_id": "sample-20261117090326",
+  "contract_version": "0.11",
+  "run_id": "sample-20261230102656",
   "status": "completed",
-  "started_at": "2026-11-17T09:03:26.697048Z",
-  "finished_at": "2026-11-17T09:03:27.146898Z",
+  "started_at": "2026-12-30T10:26:56.530461Z",
+  "finished_at": "2026-12-30T10:26:57.191878Z",
   "engine": "OracleToPostgresConverter + repair loop (scripts/build_run_fixture.py; Gemini off)",
   "stand_in": false,
   "oracle_answers": "recorded",
@@ -77,7 +77,7 @@
       {
         "object_id": "table:legacy.departments",
         "status": "present",
-        "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+        "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.departments",
           "target_schema": "public",
@@ -105,12 +105,13 @@
           "foreign_keys": []
         },
         "rows_copied": null,
-        "parity": null
+        "parity": null,
+        "known_differences": []
       },
       {
         "object_id": "table:legacy.employees",
         "status": "present",
-        "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+        "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.employees",
           "target_schema": "public",
@@ -194,7 +195,11 @@
               "ref_columns": [
                 "dept_id"
               ],
-              "on_delete": "no_action"
+              "on_delete": "no_action",
+              "on_update": "no_action",
+              "deferrable": false,
+              "initially_deferred": false,
+              "validated": true
             },
             {
               "name": "employees_manager_id_fkey",
@@ -205,17 +210,22 @@
               "ref_columns": [
                 "emp_id"
               ],
-              "on_delete": "no_action"
+              "on_delete": "no_action",
+              "on_update": "no_action",
+              "deferrable": false,
+              "initially_deferred": false,
+              "validated": true
             }
           ]
         },
         "rows_copied": null,
-        "parity": null
+        "parity": null,
+        "known_differences": []
       },
       {
         "object_id": "table:legacy.payroll_runs",
         "status": "present",
-        "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+        "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.payroll_runs",
           "target_schema": "public",
@@ -278,17 +288,22 @@
               "ref_columns": [
                 "emp_id"
               ],
-              "on_delete": "no_action"
+              "on_delete": "no_action",
+              "on_update": "no_action",
+              "deferrable": false,
+              "initially_deferred": false,
+              "validated": true
             }
           ]
         },
         "rows_copied": null,
-        "parity": null
+        "parity": null,
+        "known_differences": []
       },
       {
         "object_id": "table:legacy.salary_audit",
         "status": "present",
-        "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+        "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
         "definition": {
           "object_id": "table:legacy.salary_audit",
           "target_schema": "public",
@@ -344,7 +359,8 @@
           "foreign_keys": []
         },
         "rows_copied": null,
-        "parity": null
+        "parity": null,
+        "known_differences": []
       },
       {
         "object_id": "sequence:legacy.payroll_run_seq",
@@ -361,7 +377,8 @@
           "cycle": false
         },
         "rows_copied": null,
-        "parity": null
+        "parity": null,
+        "known_differences": []
       },
       {
         "object_id": "sequence:legacy.salary_audit_seq",
@@ -378,7 +395,8 @@
           "cycle": false
         },
         "rows_copied": null,
-        "parity": null
+        "parity": null,
+        "known_differences": []
       }
     ],
     "problems": []
@@ -427,7 +445,7 @@
           "needs_review": false,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:26.924794Z"
+          "produced_at": "2026-12-30T10:26:56.886917Z"
         },
         "final_validation": {
           "object_id": "function:legacy.get_emp_grade",
@@ -454,7 +472,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 5.34
+                "duration_ms": 5.24
               },
               "diffs": []
             },
@@ -479,7 +497,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.77
+                "duration_ms": 3.87
               },
               "diffs": []
             },
@@ -504,7 +522,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.59
+                "duration_ms": 3.79
               },
               "diffs": []
             },
@@ -529,7 +547,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.8
+                "duration_ms": 3.83
               },
               "diffs": []
             },
@@ -554,7 +572,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 5.11
+                "duration_ms": 3.86
               },
               "diffs": []
             }
@@ -563,7 +581,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "c4b3f6566f124d988700d66c1b470012",
+        "run_id": "9826bd9fee514007b4d89a83c9507d9d",
         "category": null,
         "last_validation": {
           "object_id": "function:legacy.get_emp_grade",
@@ -590,7 +608,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 5.34
+                "duration_ms": 5.24
               },
               "diffs": []
             },
@@ -615,7 +633,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.77
+                "duration_ms": 3.87
               },
               "diffs": []
             },
@@ -640,7 +658,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.59
+                "duration_ms": 3.79
               },
               "diffs": []
             },
@@ -665,7 +683,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.8
+                "duration_ms": 3.83
               },
               "diffs": []
             },
@@ -690,7 +708,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 5.11
+                "duration_ms": 3.86
               },
               "diffs": []
             }
@@ -746,7 +764,7 @@
           "needs_review": false,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:26.895431Z"
+          "produced_at": "2026-12-30T10:26:56.851722Z"
         },
         "final_validation": {
           "object_id": "function:legacy.payroll_pkg.net_pay",
@@ -773,7 +791,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 8.73
+                "duration_ms": 10.43
               },
               "diffs": []
             },
@@ -798,7 +816,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.39
+                "duration_ms": 4.52
               },
               "diffs": []
             },
@@ -823,7 +841,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.42
+                "duration_ms": 3.88
               },
               "diffs": []
             }
@@ -832,7 +850,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "d4c8f0644f7a455d866c490a834869d3",
+        "run_id": "51bd1918d7114ad8bd0f03d5d0c94a8b",
         "category": null,
         "last_validation": {
           "object_id": "function:legacy.payroll_pkg.net_pay",
@@ -859,7 +877,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 8.73
+                "duration_ms": 10.43
               },
               "diffs": []
             },
@@ -884,7 +902,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.39
+                "duration_ms": 4.52
               },
               "diffs": []
             },
@@ -909,7 +927,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.42
+                "duration_ms": 3.88
               },
               "diffs": []
             }
@@ -965,7 +983,7 @@
           "needs_review": false,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:26.962833Z"
+          "produced_at": "2026-12-30T10:26:56.923530Z"
         },
         "final_validation": {
           "object_id": "function:legacy.top_earners",
@@ -992,7 +1010,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 5.69
+                "duration_ms": 5.21
               },
               "diffs": []
             },
@@ -1017,7 +1035,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.63
+                "duration_ms": 3.97
               },
               "diffs": []
             },
@@ -1042,7 +1060,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.42
+                "duration_ms": 4.38
               },
               "diffs": []
             },
@@ -1067,7 +1085,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.18
+                "duration_ms": 3.91
               },
               "diffs": []
             },
@@ -1092,7 +1110,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.02
+                "duration_ms": 3.84
               },
               "diffs": []
             }
@@ -1101,7 +1119,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "fa5f479996214ee1a5cc609169267050",
+        "run_id": "4ee191c066894c33b1510292de5c75de",
         "category": null,
         "last_validation": {
           "object_id": "function:legacy.top_earners",
@@ -1128,7 +1146,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 5.69
+                "duration_ms": 5.21
               },
               "diffs": []
             },
@@ -1153,7 +1171,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.63
+                "duration_ms": 3.97
               },
               "diffs": []
             },
@@ -1178,7 +1196,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.42
+                "duration_ms": 4.38
               },
               "diffs": []
             },
@@ -1203,7 +1221,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.18
+                "duration_ms": 3.91
               },
               "diffs": []
             },
@@ -1228,7 +1246,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.02
+                "duration_ms": 3.84
               },
               "diffs": []
             }
@@ -1296,7 +1314,7 @@
           "needs_review": false,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:27.025697Z"
+          "produced_at": "2026-12-30T10:26:56.993860Z"
         },
         "final_validation": {
           "object_id": "procedure:legacy.apply_raise",
@@ -1368,7 +1386,7 @@
                         "emp_id": "104",
                         "old_salary": "85000.50",
                         "new_salary": "90950.54",
-                        "changed_on": "2026-11-17T00:00:00",
+                        "changed_on": "2026-12-30T00:00:00",
                         "change_type": "RAISE"
                       }
                     ],
@@ -1377,7 +1395,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 5.9
+                "duration_ms": 5.77
               },
               "diffs": []
             },
@@ -1406,7 +1424,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 6.0
+                "duration_ms": 3.93
               },
               "diffs": []
             },
@@ -1435,7 +1453,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.88
+                "duration_ms": 3.84
               },
               "diffs": []
             }
@@ -1444,7 +1462,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "e52c4e617f514a8db37d6b569ea39bc1",
+        "run_id": "b3e6666ab79b4e1d931befcd0ab0ce58",
         "category": null,
         "last_validation": {
           "object_id": "procedure:legacy.apply_raise",
@@ -1516,7 +1534,7 @@
                         "emp_id": "104",
                         "old_salary": "85000.50",
                         "new_salary": "90950.54",
-                        "changed_on": "2026-11-17T00:00:00",
+                        "changed_on": "2026-12-30T00:00:00",
                         "change_type": "RAISE"
                       }
                     ],
@@ -1525,7 +1543,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 5.9
+                "duration_ms": 5.77
               },
               "diffs": []
             },
@@ -1554,7 +1572,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 6.0
+                "duration_ms": 3.93
               },
               "diffs": []
             },
@@ -1583,7 +1601,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.88
+                "duration_ms": 3.84
               },
               "diffs": []
             }
@@ -1639,7 +1657,7 @@
           "needs_review": false,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:27.055594Z"
+          "produced_at": "2026-12-30T10:26:57.025032Z"
         },
         "final_validation": {
           "object_id": "procedure:legacy.calc_bonus",
@@ -1670,7 +1688,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.99
+                "duration_ms": 5.56
               },
               "diffs": []
             },
@@ -1699,7 +1717,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.51
+                "duration_ms": 4.2
               },
               "diffs": []
             },
@@ -1728,7 +1746,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.0
+                "duration_ms": 4.89
               },
               "diffs": []
             },
@@ -1757,7 +1775,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.92
+                "duration_ms": 4.16
               },
               "diffs": []
             },
@@ -1786,7 +1804,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.59
+                "duration_ms": 4.05
               },
               "diffs": []
             },
@@ -1819,7 +1837,7 @@
                   "message": "query returned no rows",
                   "context": "PL/pgSQL function calc_bonus(numeric,character varying) line 9 at SQL statement"
                 },
-                "duration_ms": 1.77
+                "duration_ms": 2.1
               },
               "diffs": []
             }
@@ -1828,7 +1846,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "58a79493b3c54cd29624b4e79dab1071",
+        "run_id": "28c293a5f128418d9cc04a9b6eec090f",
         "category": null,
         "last_validation": {
           "object_id": "procedure:legacy.calc_bonus",
@@ -1859,7 +1877,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.99
+                "duration_ms": 5.56
               },
               "diffs": []
             },
@@ -1888,7 +1906,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.51
+                "duration_ms": 4.2
               },
               "diffs": []
             },
@@ -1917,7 +1935,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.0
+                "duration_ms": 4.89
               },
               "diffs": []
             },
@@ -1946,7 +1964,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.92
+                "duration_ms": 4.16
               },
               "diffs": []
             },
@@ -1975,7 +1993,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.59
+                "duration_ms": 4.05
               },
               "diffs": []
             },
@@ -2008,7 +2026,7 @@
                   "message": "query returned no rows",
                   "context": "PL/pgSQL function calc_bonus(numeric,character varying) line 9 at SQL statement"
                 },
-                "duration_ms": 1.77
+                "duration_ms": 2.1
               },
               "diffs": []
             }
@@ -2068,7 +2086,7 @@
           "needs_review": true,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:27.105586Z"
+          "produced_at": "2026-12-30T10:26:57.151862Z"
         },
         "final_validation": {
           "object_id": "procedure:legacy.monthly_payroll",
@@ -2102,26 +2120,18 @@
                     "table": "payroll_runs",
                     "inserted": [
                       {
-                        "run_id": "1007",
-                        "emp_id": "108",
+                        "run_id": "1000",
+                        "emp_id": "101",
                         "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "7166.67",
+                        "gross_pay": "22500.00",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
                       },
                       {
-                        "run_id": "1004",
-                        "emp_id": "105",
+                        "run_id": "1001",
+                        "emp_id": "102",
                         "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "9583.38",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1003",
-                        "emp_id": "104",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "9583.38",
+                        "gross_pay": "12500.00",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
                       },
@@ -2134,10 +2144,42 @@
                         "created_at": "2026-09-15T00:00:00"
                       },
                       {
-                        "run_id": "1001",
-                        "emp_id": "102",
+                        "run_id": "1003",
+                        "emp_id": "104",
                         "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "12500.00",
+                        "gross_pay": "9583.38",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1004",
+                        "emp_id": "105",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "9583.38",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1005",
+                        "emp_id": "106",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "7833.33",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1006",
+                        "emp_id": "107",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "8500.00",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1007",
+                        "emp_id": "108",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "7166.67",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
                       },
@@ -2156,30 +2198,6 @@
                         "gross_pay": "10916.73",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1005",
-                        "emp_id": "106",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "7833.33",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1000",
-                        "emp_id": "101",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "22500.00",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1006",
-                        "emp_id": "107",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "8500.00",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
                       }
                     ],
                     "deleted": [],
@@ -2187,7 +2205,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 5.89
+                "duration_ms": 9.0
               },
               "diffs": []
             }
@@ -2196,7 +2214,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "477bdca3d97f4c0c8a31ff9c9df4ce22",
+        "run_id": "90850c0f14c84fbe9c95111728c3a35d",
         "category": null,
         "last_validation": {
           "object_id": "procedure:legacy.monthly_payroll",
@@ -2230,26 +2248,18 @@
                     "table": "payroll_runs",
                     "inserted": [
                       {
-                        "run_id": "1007",
-                        "emp_id": "108",
+                        "run_id": "1000",
+                        "emp_id": "101",
                         "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "7166.67",
+                        "gross_pay": "22500.00",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
                       },
                       {
-                        "run_id": "1004",
-                        "emp_id": "105",
+                        "run_id": "1001",
+                        "emp_id": "102",
                         "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "9583.38",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1003",
-                        "emp_id": "104",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "9583.38",
+                        "gross_pay": "12500.00",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
                       },
@@ -2262,10 +2272,42 @@
                         "created_at": "2026-09-15T00:00:00"
                       },
                       {
-                        "run_id": "1001",
-                        "emp_id": "102",
+                        "run_id": "1003",
+                        "emp_id": "104",
                         "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "12500.00",
+                        "gross_pay": "9583.38",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1004",
+                        "emp_id": "105",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "9583.38",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1005",
+                        "emp_id": "106",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "7833.33",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1006",
+                        "emp_id": "107",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "8500.00",
+                        "days_worked": "30",
+                        "created_at": "2026-09-15T00:00:00"
+                      },
+                      {
+                        "run_id": "1007",
+                        "emp_id": "108",
+                        "pay_month": "2026-09-01T00:00:00",
+                        "gross_pay": "7166.67",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
                       },
@@ -2284,30 +2326,6 @@
                         "gross_pay": "10916.73",
                         "days_worked": "30",
                         "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1005",
-                        "emp_id": "106",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "7833.33",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1000",
-                        "emp_id": "101",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "22500.00",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
-                      },
-                      {
-                        "run_id": "1006",
-                        "emp_id": "107",
-                        "pay_month": "2026-09-01T00:00:00",
-                        "gross_pay": "8500.00",
-                        "days_worked": "30",
-                        "created_at": "2026-09-15T00:00:00"
                       }
                     ],
                     "deleted": [],
@@ -2315,7 +2333,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 5.89
+                "duration_ms": 9.0
               },
               "diffs": []
             }
@@ -2371,7 +2389,7 @@
           "needs_review": false,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:27.122655Z"
+          "produced_at": "2026-12-30T10:26:57.174924Z"
         },
         "final_validation": {
           "object_id": "procedure:legacy.payroll_pkg.close_month",
@@ -2402,7 +2420,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.93
+                "duration_ms": 8.26
               },
               "diffs": []
             },
@@ -2431,7 +2449,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.05
+                "duration_ms": 6.55
               },
               "diffs": []
             }
@@ -2440,7 +2458,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "2dcae37cb43f4ab99eebf663639f0bb0",
+        "run_id": "a51a7f21267c493ba900b6338b4aa20f",
         "category": null,
         "last_validation": {
           "object_id": "procedure:legacy.payroll_pkg.close_month",
@@ -2471,7 +2489,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 4.93
+                "duration_ms": 8.26
               },
               "diffs": []
             },
@@ -2500,7 +2518,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.05
+                "duration_ms": 6.55
               },
               "diffs": []
             }
@@ -2543,7 +2561,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+      "reason": "present in public.departments as the Oracle DDL defines it (the 2 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2555,7 +2573,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+      "reason": "present in public.employees as the Oracle DDL defines it (the 9 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2567,7 +2585,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+      "reason": "present in public.payroll_runs as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2579,7 +2597,7 @@
       "source_file": "01_schema.sql",
       "route": "schema",
       "status": "passed",
-      "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys) with the rights the target setup grants; prepared before the run, not migrated by it",
+      "reason": "present in public.salary_audit as the Oracle DDL defines it (the 6 columns with their types, NOT NULL and defaults, the primary, unique and foreign keys, the CHECK rules) with the rights the target setup grants; prepared before the run, not migrated by it",
       "category": null,
       "blocked_by": [],
       "repair": null,
@@ -2628,7 +2646,7 @@
           "needs_review": false,
           "model": null,
           "failure_code": null,
-          "produced_at": "2026-11-17T09:03:26.998204Z"
+          "produced_at": "2026-12-30T10:26:56.960354Z"
         },
         "final_validation": {
           "object_id": "trigger:legacy.emp_salary_audit_trg",
@@ -2696,7 +2714,7 @@
                         "emp_id": "106",
                         "old_salary": "64000.00",
                         "new_salary": "70000.00",
-                        "changed_on": "2026-11-17T00:00:00",
+                        "changed_on": "2026-12-30T00:00:00",
                         "change_type": "RAISE"
                       }
                     ],
@@ -2705,7 +2723,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 8.47
+                "duration_ms": 7.12
               },
               "diffs": []
             },
@@ -2771,7 +2789,7 @@
                         "emp_id": "106",
                         "old_salary": "64000.00",
                         "new_salary": "60000.00",
-                        "changed_on": "2026-11-17T00:00:00",
+                        "changed_on": "2026-12-30T00:00:00",
                         "change_type": "CUT"
                       }
                     ],
@@ -2780,7 +2798,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 3.87
+                "duration_ms": 4.11
               },
               "diffs": []
             },
@@ -2805,7 +2823,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.26
+                "duration_ms": 3.81
               },
               "diffs": []
             }
@@ -2814,7 +2832,7 @@
           "failed": 0,
           "status": "passed"
         },
-        "run_id": "2c7d3c36fe74463b82d93ddb08a71b5c",
+        "run_id": "114a81e54a52418caa81c9378ad5fd2d",
         "category": null,
         "last_validation": {
           "object_id": "trigger:legacy.emp_salary_audit_trg",
@@ -2882,7 +2900,7 @@
                         "emp_id": "106",
                         "old_salary": "64000.00",
                         "new_salary": "70000.00",
-                        "changed_on": "2026-11-17T00:00:00",
+                        "changed_on": "2026-12-30T00:00:00",
                         "change_type": "RAISE"
                       }
                     ],
@@ -2891,7 +2909,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 8.47
+                "duration_ms": 7.12
               },
               "diffs": []
             },
@@ -2957,7 +2975,7 @@
                         "emp_id": "106",
                         "old_salary": "64000.00",
                         "new_salary": "60000.00",
-                        "changed_on": "2026-11-17T00:00:00",
+                        "changed_on": "2026-12-30T00:00:00",
                         "change_type": "CUT"
                       }
                     ],
@@ -2966,7 +2984,7 @@
                   }
                 ],
                 "error": null,
-                "duration_ms": 3.87
+                "duration_ms": 4.11
               },
               "diffs": []
             },
@@ -2991,7 +3009,7 @@
                 "rows": null,
                 "table_diffs": [],
                 "error": null,
-                "duration_ms": 3.26
+                "duration_ms": 3.81
               },
               "diffs": []
             }
@@ -3047,10 +3065,10 @@
           "needs_review": false,
           "model": null,
           "failure_code": "needs_gemini",
-          "produced_at": "2026-11-17T09:03:27.083963Z"
+          "produced_at": "2026-12-30T10:26:57.058054Z"
         },
         "final_validation": null,
-        "run_id": "aeeae62398704a728b589b88a54f122e",
+        "run_id": "5cd800a0e5d1478d8290cd79e51e9dcf",
         "category": "unsupported",
         "last_validation": null,
         "last_deployed_version": null
@@ -3281,6 +3299,26 @@
     "findings": [
       {
         "severity": "warning",
+        "code": "ANALYSIS_INCOMPLETE",
+        "object_id": "table:legacy.departments",
+        "source_file": "02_seed_data.sql",
+        "line": 4,
+        "text": "INSERT INTO departments ...",
+        "detail": "STATEMENT_NOT_READ: INSERT (4 statements, on lines 4, 5, 6, 7): PixelVyne does not read this statement, so nothing it does is migrated or checked",
+        "blocks": []
+      },
+      {
+        "severity": "warning",
+        "code": "ANALYSIS_INCOMPLETE",
+        "object_id": "table:legacy.employees",
+        "source_file": "02_seed_data.sql",
+        "line": 10,
+        "text": "INSERT INTO employees ...",
+        "detail": "STATEMENT_NOT_READ: INSERT (11 statements, on lines 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20): PixelVyne does not read this statement, so nothing it does is migrated or checked",
+        "blocks": []
+      },
+      {
+        "severity": "warning",
         "code": "SEMANTIC_RISK",
         "object_id": "procedure:legacy.monthly_payroll",
         "source_file": "05_procedures.sql",
@@ -3322,7 +3360,7 @@
   },
   "tickets": [
     {
-      "ticket_id": "sample-20261117090326/view:legacy.org_chart",
+      "ticket_id": "sample-20261230102656/view:legacy.org_chart",
       "object_id": "view:legacy.org_chart",
       "status": "open",
       "location": {

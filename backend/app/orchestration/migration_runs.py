@@ -36,6 +36,7 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.contracts import MigrationInputError, MigrationRun, SourceFile, Stage
+from app.contracts.pipeline import COMMIT_UNKNOWN, READABLE_VERSIONS
 from app.database.models import Job, MigrationRunRecord, SourceFile as SourceFileRow
 from app.database.session import SessionLocal
 from app.orchestration import leases
@@ -53,11 +54,16 @@ STALE_RUNNING_MESSAGE = ("The worker stopped before this run finished (no sign o
                          "{minutes} minutes). Start a new run.")
 REDELIVERED_MESSAGE = ("The worker stopped during this run and the task was delivered again; it was not "
                        "run twice. Start a new run.")
+#: Starts the error of a run that nobody saw the end of. The run page looks for these words.
+OUTCOME_UNKNOWN = "The outcome of this run is not known"
+_LOOK_FIRST = ("The target may already hold its tables, rows or converted code. Look into the target before you start "
+               "another run. A run that creates the tables needs an empty target and refuses any other.")
+OUTCOME_UNKNOWN_MESSAGE = f"{OUTCOME_UNKNOWN}: the worker stopped before it finished. {_LOOK_FIRST}"
 M = MigrationRunRecord
 
 EngineFn = Callable[..., MigrationRun]
 #: Engine refusals whose message is shown as written: they name settings, never values.
-SHOWN_REFUSALS = ("DemoModeRefused", "LiveRunRefused", "LiveTargetUnreachable")
+SHOWN_REFUSALS = ("DemoModeRefused", "LiveRunRefused", "LiveTargetUnreachable", "StoppedWithTables")
 
 
 class RunRefused(ValueError):
@@ -95,11 +101,13 @@ class InvalidSchemaMap(RunRefused):
 
 
 def frozen_schema_map(project: Any) -> dict[str, str]:
-    """The project's map as the run's own snapshot, checked again: a run never starts with a map the
-    API would refuse. Raises InvalidSchemaMap with every problem."""
-    from app.schema.schema_map import SchemaMapError, default_schema_map, validate_schema_map
+    """The project's established map as the run's own snapshot, checked again: a run never starts with
+    a map the API would refuse. Raises SchemaMapBlocked (missing or unverified: schema/map_state.py) or
+    InvalidSchemaMap with every problem. A missing map is never replaced by a default."""
+    from app.schema.map_state import require_established
+    from app.schema.schema_map import SchemaMapError, validate_schema_map
 
-    stored = project.schema_map if project is not None and project.schema_map is not None else default_schema_map()
+    stored = require_established(project)
     try:
         return validate_schema_map(stored)
     except SchemaMapError as exc:
@@ -109,16 +117,19 @@ def frozen_schema_map(project: Any) -> dict[str, str]:
 def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
     """A queued run with the project's files frozen into it, and the job that will execute it.
 
-    Commits. Raises ProjectHasNoFiles, UnsupportedSourceDialect, InvalidSchemaMap, or ActiveRunExists
-    (also when a concurrent request won). The run keeps a snapshot of the project's schema map."""
+    Commits. Raises SchemaMapBlocked (the project's map is missing or unverified), ProjectHasNoFiles,
+    UnsupportedSourceDialect, InvalidSchemaMap, or ActiveRunExists (also when a concurrent request won).
+    The run keeps a snapshot of the project's established schema map."""
     from app.database.models import Project
     from app.orchestration.dialect import dialect_for
+    from app.schema.map_state import require_established
 
     project = db.get(Project, project_id)
     try:
         dialect_for(project.source_dialect if project is not None else "oracle")
     except ValueError as exc:
         raise UnsupportedSourceDialect(f"This project's source language cannot be migrated yet: {exc}.") from None
+    require_established(project)              # before the files: a blocked project says so even when it is empty
     files = db.scalars(select(SourceFileRow).where(SourceFileRow.project_id == project_id)
                        .order_by(SourceFileRow.path)).all()
     if not files:
@@ -135,7 +146,7 @@ def create_run(db: Session, project_id: uuid.UUID) -> MigrationRunRecord:
         project_id=project_id, job_id=job.id, status="queued",
         inputs=[{"path": f.path, "sha256": f.sha256, "size_bytes": f.size_bytes, "content": f.content}
                 for f in files],
-        schema_map=frozen_schema_map(project))
+        schema_map=frozen_schema_map(project), schema_map_established=True)
     db.add(run)
     try:
         db.commit()
@@ -169,8 +180,21 @@ def mark_if_stale(db: Session, run: MigrationRunRecord, *, now: datetime | None 
             return False
         minutes = max(1, int(leases.LEASE_TIMEOUT.total_seconds() // 60))
         return _finish(db, run, [M.status == "running", leases.not_alive(M, at)], status="failed",
-                       error=STALE_RUNNING_MESSAGE.format(minutes=minutes))
+                       error=_nobody_saw(STALE_RUNNING_MESSAGE.format(minutes=minutes)))
     return False
+
+
+def _nobody_saw(message: str, live: str = OUTCOME_UNKNOWN_MESSAGE) -> str:
+    """What to say of a run that began and whose end nobody saw, because its worker is gone or it crashed. The demo's
+    target is thrown away with it; a live run may have committed to a real one just before, and nothing here can tell."""
+    from app.config import settings
+    from app.orchestration.live_engine import LiveRunRefused, engine_name
+
+    try:
+        demo = engine_name(settings.PV_ENV, settings.PV_ENGINE) == "demo"
+    except LiveRunRefused:
+        demo = False
+    return message if demo else live
 
 
 def _finish(db: Session, run: MigrationRunRecord, where: list, *, status: str, error: str | None = None,
@@ -233,16 +257,14 @@ def frozen_sources(inputs: list[dict[str, Any]]) -> tuple[list[SourceFile], str 
                 "Upload them again under a plain name.")
 
 
-def run_schema_map(run) -> tuple[dict[str, str], str | None]:
+def run_schema_map(db: Session, run: MigrationRunRecord, *, for_fix: bool = False) -> tuple[dict[str, str], str | None]:
     """The map a run (or a fix check of it) is analysed, translated and routed with: its own snapshot,
-    checked again, since what is valid can change (the upload schema comes from ORACLE_USER).
-    Returns (map, None), or ({}, a refusal safe to show)."""
-    from app.schema.schema_map import SchemaMapError, effective_schema_map, validate_schema_map
+    allowed only while it equals the project's established map, read now (schema/map_state.py).
+    Returns (map, None), or ({}, a refusal safe to show). Never a default."""
+    from app.database.models import Project
+    from app.schema.map_state import map_for_run
 
-    try:
-        return validate_schema_map(effective_schema_map(run.schema_map)), None
-    except SchemaMapError as exc:
-        return {}, f"The run's schema map cannot be used: {'; '.join(exc.problems)}"
+    return map_for_run(run, db.get(Project, run.project_id, populate_existing=True), for_fix=for_fix)
 
 
 def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
@@ -267,9 +289,14 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
             if leases.is_alive(run):
                 log.info("run %s: delivered again while its worker is alive; left to that worker", run.id)
                 return run.status
-            _finish(db, run, [M.status == "running", leases.not_alive(M)], status="failed", error=REDELIVERED_MESSAGE)
+            _finish(db, run, [M.status == "running", leases.not_alive(M)], status="failed",
+                    error=_nobody_saw(REDELIVERED_MESSAGE))
             return run.status
         if run.status != "queued":            # completed, failed or cancelled: nothing to do
+            return run.status
+        schema_map, refusal = run_schema_map(db, run)
+        if refusal:                           # before the lease (D5), on every delivery and retry
+            _finish(db, run, [M.status == "queued"], status="failed", error=refusal)
             return run.status
         lease = leases.claim(db, run)
         if lease is None:                     # another delivery claimed it first
@@ -280,8 +307,8 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
             _finish(db, run, [M.status == "running", M.lease == lease], status="failed",
                     error=f"The input cannot be migrated: {unusable}")
             return run.status
-        schema_map, refusal = run_schema_map(run)
-        if refusal:                           # e.g. ORACLE_USER changed since the run was queued
+        schema_map, refusal = run_schema_map(db, run)    # again: the map may have changed meanwhile
+        if refusal:
             _finish(db, run, [M.status == "running", M.lease == lease], status="failed", error=refusal)
             return run.status
         outcome: dict[str, Any]
@@ -294,8 +321,10 @@ def execute_run(run_id: str | uuid.UUID, engine: EngineFn | None = None, *,
                 outcome = {"status": "failed", "error": f"The input cannot be migrated: {exc}"}
             except Exception as exc:  # noqa: BLE001 - a crash is the run's outcome, never the worker's
                 log.warning("migration run %s stopped: %s", run.id, describe(exc))
-                message = str(exc) if exc.__class__.__name__ in SHOWN_REFUSALS else \
-                    f"The run stopped unexpectedly ({type(exc).__name__}). Nothing was kept; start a new run."
+                kind = type(exc).__name__
+                message = str(exc) if kind in SHOWN_REFUSALS else _nobody_saw(
+                    f"The run stopped unexpectedly ({kind}). Nothing was kept; start a new run.",
+                    f"{OUTCOME_UNKNOWN}: it stopped unexpectedly ({kind}). {_LOOK_FIRST}")
                 outcome = {"status": "failed", "error": message}
             else:
                 outcome = {"status": "completed", "result": result.model_dump(mode="json"),
@@ -311,8 +340,20 @@ def summary(result: dict[str, Any] | None) -> dict[str, Any] | None:
     if not result:
         return None
     counts = result.get("metrics", {}).get("objects", {})
-    return {"outcome": result.get("status"), "objects": counts, "tickets": len(result.get("tickets", [])),
+    unknown = any(str(p).startswith(COMMIT_UNKNOWN) for p in result.get("problems", []))
+    return {"outcome": "outcome_unknown" if unknown else result.get("status"), "objects": counts, "tickets": len(result.get("tickets", [])),
             "problems": len(result.get("problems", []))}
+
+
+class UnreadableRun(ValueError):
+    """The stored run was written for a contract this version does not read."""
+
+
+def unknown_report_html(error: str) -> str:
+    """The report of a run that nobody saw the end of (OUTCOME_UNKNOWN): it has no result to show."""
+    from app.reporting.run_report import unknown_outcome_html
+
+    return unknown_outcome_html(error)
 
 
 def report_html(result: dict[str, Any]) -> str:
@@ -321,6 +362,9 @@ def report_html(result: dict[str, Any]) -> str:
     from app.reporting.run_report import render_run_report
     from app.validation.golden_tests import GOLDEN_TESTS
 
+    if result.get("contract_version") not in READABLE_VERSIONS:
+        raise UnreadableRun(f"This run was written for contract {result.get('contract_version')}, which this version of "
+                            "PixelVyne cannot turn into a report. The JSON download still works.")
     run = MigrationRun.model_validate(result)
     descriptions = {c.test_id: c.description for cases in GOLDEN_TESTS.values() for c in cases}
     return render_run_report(run, descriptions=descriptions)

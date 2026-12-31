@@ -33,7 +33,9 @@ from app.orchestration.live_engine import (
     live_target_lock,
 )
 from app.orchestration.oracle_dialect import OracleDialect
+from app.orchestration.source_guard import NOT_DISPOSABLE
 from app.validation.answer_key import recorded_result
+from tests.marked_oracle import MarkerCursor
 from tests.target_pg import ADMIN_URL
 from tests.test_migration_runs import api, app_db, new_project  # noqa: F401 - fixtures
 
@@ -251,6 +253,19 @@ def test_an_unprepared_target_deploys_nothing(api, app_db, monkeypatch, target):
 
 # ------------------------------------------------------------------ one live run per target
 
+def _wait_for_the_ended_session_to_release_the_lock(target):
+    """Return once a session that has just ended has released the live-run lock.
+
+    Closing or terminating a session returns before its PostgreSQL process has exited, and only that
+    exit releases the lock. PostgreSQL wakes this blocking request when it happens. A lock that is
+    never released still fails the test (LockNotAvailable).
+    """
+    with psycopg.connect(target.deployer_url.get_secret_value(), autocommit=True) as waiter:
+        waiter.execute("SET lock_timeout = '30s'")
+        waiter.execute("SELECT pg_advisory_lock(%s)", (LIVE_LOCK_KEY,))
+        assert waiter.execute("SELECT pg_advisory_unlock(%s)", (LIVE_LOCK_KEY,)).fetchone()[0]
+
+
 def test_a_second_live_run_on_the_same_target_fails_fast(api, app_db, monkeypatch, target):
     _live(monkeypatch, target)
     with psycopg.connect(target.deployer_url.get_secret_value(), autocommit=True) as other:
@@ -258,6 +273,7 @@ def test_a_second_live_run_on_the_same_target_fails_fast(api, app_db, monkeypatc
         run_id = _start(api)
         assert _execute(run_id) == "failed"
         assert _row(app_db, run_id).error == BUSY
+    _wait_for_the_ended_session_to_release_the_lock(target)
     with live_target_lock(target):      # the other run's session ended: free again
         pass
 
@@ -272,6 +288,7 @@ def test_the_lock_is_released_when_the_run_fails(api, app_db, monkeypatch, targe
     assert _execute(run_id) == "failed"
     with psycopg.connect(target.deployer_url.get_secret_value(), autocommit=True) as probe:
         assert probe.execute("SELECT pg_try_advisory_lock(%s)", (LIVE_LOCK_KEY,)).fetchone()[0]
+        probe.execute("SELECT pg_advisory_unlock(%s)", (LIVE_LOCK_KEY,))    # free now, for the next test
 
 
 def test_the_lock_is_released_when_the_worker_dies(target):
@@ -288,6 +305,7 @@ def test_the_lock_is_released_when_the_worker_dies(target):
         admin.execute("SELECT pg_terminate_backend(%s)", (pid,))
     with contextlib.suppress(psycopg.Error):
         holder.close()
+    _wait_for_the_ended_session_to_release_the_lock(target)
     with live_target_lock(target):
         pass
 
@@ -420,6 +438,11 @@ def test_the_clis_generated_tests_use_the_same_oracle_limits(monkeypatch):
         def __setattr__(self, name, value):
             seen[name] = value
 
+        def cursor(self):
+            return MarkerCursor(marked)
+
+    marked = True
+
     class Driver:
         @staticmethod
         def connect(**kw):
@@ -434,3 +457,28 @@ def test_the_clis_generated_tests_use_the_same_oracle_limits(monkeypatch):
     monkeypatch.setattr(settings, "ORACLE_CALL_TIMEOUT_SECONDS", 120)
     cli.oracle_connector(env, Driver)()
     assert (seen["tcp_connect_timeout"], seen["call_timeout"]) == (5.0, 120_000)
+    marked = False      # --with-generated runs code on Oracle too: only on a marked throwaway copy
+    with pytest.raises(LiveRunRefused, match="PV_DISPOSABLE_COPY"):
+        cli.oracle_connector(env, Driver)()
+
+
+def test_a_live_run_on_an_unmarked_oracle_fails_with_its_reason_and_deploys_nothing(api, app_db, monkeypatch, target):
+    class Conn:
+        call_timeout = 0
+        cursor = staticmethod(lambda: MarkerCursor(marked=False))
+
+    class Driver:
+        connect = staticmethod(lambda **kw: contextlib.nullcontext(Conn()))
+
+    def routines():
+        with psycopg.connect(target.deployer_url.get_secret_value()) as conn:
+            return conn.execute("SELECT p.oid, p.xmin::text FROM pg_proc p JOIN pg_namespace n "
+                                "ON n.oid = p.pronamespace WHERE n.nspname NOT IN ('pg_catalog', "
+                                "'information_schema') ORDER BY 1").fetchall()
+
+    _live(monkeypatch, target)
+    monkeypatch.setattr(live_engine, "source_dialect", lambda: OracleDialect(driver=Driver))
+    before = routines()
+    run_id = _start(api)
+    assert _execute(run_id) == "failed"
+    assert _row(app_db, run_id).error == NOT_DISPOSABLE and routines() == before
