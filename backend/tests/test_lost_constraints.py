@@ -13,7 +13,7 @@ import random
 
 import pytest
 
-from app.contracts import ObjectStatus, RunStatus
+from app.contracts import MigrationInputError, ObjectStatus, RunStatus
 from app.migration import check_rules
 from app.migration.plsql_translator import column_types_from_ddl
 from app.migration.prepared_target import oracle_tables_by_schema
@@ -183,13 +183,17 @@ def test_db_a_table_without_a_rule_never_stops_the_run():
     "ALTER TABLE emp ADD CONSTRAINT k FOREIGN KEY (d) REFERENCES finance.dept (id);\n",
     "ALTER TABLE emp ADD FOREIGN KEY (d) REFERENCES hr.ghost (id);\n",
     'ALTER TABLE emp ADD FOREIGN KEY (d) REFERENCES"Hr".dept (id);\n',
-    'ALTER TABLE emp ADD FOREIGN KEY (d) REFERENCES "MY DEPT" (id);\n',
 ])
 def test_a_key_given_later_blocks_like_one_in_the_create_table(change):
     result = offline(DEPT + LONE + PLAIN + change)
     assert result.outcome(EMP).status is ObjectStatus.NEEDS_HUMAN
     blocked(result, "cnt_emp")
     passed(result, CNT_LONE)
+
+
+def test_a_later_key_to_a_name_no_id_can_hold_refuses_the_upload():
+    with pytest.raises(MigrationInputError, match="uses a name it cannot handle"):
+        offline(DEPT + LONE + PLAIN + 'ALTER TABLE emp ADD FOREIGN KEY (d) REFERENCES "MY DEPT" (id);\n')
 
 
 def test_a_key_given_in_another_file_is_a_dependency():
