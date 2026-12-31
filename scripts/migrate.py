@@ -3,7 +3,7 @@
 Reads every .sql file in the folder, prints the readiness report (what can proceed, what
 stops and why, with file and line) before anything is converted, then runs the engine:
 schema check, then convert, deploy, test and repair each object against live Oracle.
-Writes the run as JSON (contract 0.8, every object with its final status) and the HTML
+Writes the run as JSON (contract 0.10, every object with its final status) and the HTML
 report next to it.
 
 Safety (P0, the same rules as the worker's live engine):
