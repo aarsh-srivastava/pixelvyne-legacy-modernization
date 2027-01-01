@@ -4,7 +4,8 @@
 nested blocks and handlers) and the routines and the trigger it uses. ``diverges`` runs it many times. Every
 statement that can fail may fail, every condition may go either way, and each change is written to two
 databases: in Oracle's a failed statement undoes itself, in PostgreSQL's a caught error also undoes everything
-since the BEGIN of the block that catches it. When a run ends normally and the two differ, the converted code
+since the BEGIN of the block that catches it. For RETURNING INTO a variable that is too small, or for several rows, it takes the
+worse case, that Oracle keeps the change (not verified). When a run ends normally and the two differ, the converted code
 would have lost a change. The interpreter shares no code with app.migration.caught_errors.
 """
 
@@ -26,6 +27,11 @@ SIMPLE = [
     ("SELECT salary INTO v FROM emp WHERE emp_id = p_id FOR UPDATE;", "change", (GENERAL, NO_ROW, MANY)),
     ("LOCK TABLE emp IN EXCLUSIVE MODE;", "change", (GENERAL,)),
     ("FORALL i IN 1..3 INSERT INTO emp (emp_id) VALUES (i);", "rows", (GENERAL, DUP)),
+    ("UPDATE emp SET salary = 1 WHERE emp_id = p_id RETURNING salary INTO v;", "change", (GENERAL, DUP)),
+    ("UPDATE emp SET salary = 1 WHERE salary = p_id RETURNING salary INTO v;", "late", (MANY,)),
+    ("DELETE FROM emp WHERE emp_id > p_id RETURNING salary INTO v;", "late", (MANY,)),
+    ("UPDATE emp SET salary = 1 WHERE emp_id = p_id RETURNING ename INTO w;", "late", (GENERAL,)),
+    ("DELETE FROM emp WHERE emp_id = p_id RETURN ename INTO w;", "late", (GENERAL,)),
     ("v := v + 1;", "none", (GENERAL,)),
     ("w := 'abcdef';", "none", (GENERAL,)),
     ("v := 5;", "none", ()),
@@ -243,6 +249,9 @@ class _Run:
                     self.fail(errors)
                     self.change()
                 return
+            if does == "late":                       # the value does not fit: Oracle may keep the change
+                self.change()
+                return self.fail(errors)
             before = self.oracle[:], self.postgres[:]
             try:
                 if does == "trigger":

@@ -1332,6 +1332,40 @@ def _declared_synonyms(sources: dict[str, str], schemas: set[str]) -> dict[str, 
     return found
 
 
+#: In a table's oracle_features: an ALTER TABLE of the upload changes it, so its CREATE TABLE does not say for
+#: certain which columns, types and keys it has.
+ALTERED_TABLE = "ALTERED_BY_UPLOAD"
+_WRITTEN_NAME = r'(?:(?:"[^"]+"|[\w$#]+)\s*\.\s*)?("[^"]+"|[\w$#]+)'
+_ALTER_TABLE = re.compile(r"\bALTER\s*TABLE\b\s*(?:IF\s+EXISTS\b\s*)?", re.I)
+#: A whole name: in SQL given as text, one that the literal ends in ('ALTER TABLE em' || 'p') may go on.
+_WHOLE_NAME = re.compile(_WRITTEN_NAME + r"(?![\w$#])\s*(?![\s'.])", re.I)
+_RENAME = re.compile(rf"\bRENAME\s+(?:{_WRITTEN_NAME}\s+)?TO\s+{_WRITTEN_NAME}", re.I)
+#: SQL text that goes on in another string: what it changes cannot be read.
+_CUT_TEXT = re.compile(r"\b(?:ALTER|RENAME)\s*[^\w\s;]?'(?!')", re.I)
+
+
+def _altered_tables(sources: dict[str, str]) -> set[str] | None:
+    """The names, in lower case and in any schema, of the tables an ALTER TABLE or a RENAME changes, also in SQL
+    given as text. None: one of them cannot be read, so it may be any table."""
+    found: set[str] = set()
+    for text in sources.values():
+        readings = [remove_comments(text)]
+        try:
+            readings.append(mask_oracle(text))          # a comment here is a space: ALTER/*c*/TABLE
+        except ValueError:
+            pass
+        if _CUT_TEXT.search(readings[0]):
+            return None
+        for reading in readings:
+            for match in _ALTER_TABLE.finditer(reading):
+                name = _WHOLE_NAME.match(reading, match.end())
+                if name is None:
+                    return None
+                found.add(name.group(1).strip('"').lower())
+            found |= {name.strip('"').lower() for match in _RENAME.finditer(reading) for name in match.groups() if name}
+    return found
+
+
 def resolve_object_dependencies(
     objects: list[IRObject],
     declared_names: dict[str, str] | None = None,
@@ -2217,6 +2251,10 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         raise MigrationInputError("; ".join(refused[:5]) + more + ". Nothing was migrated.")
 
     synonyms = _declared_synonyms(sources, {DEFAULT_SCHEMA, *declared_schemas})
+    altered = _altered_tables(sources)
+    for obj in objects:
+        if obj.type == ObjectType.TABLE and (altered is None or obj.name in altered):
+            obj.oracle_features = sorted({*obj.oracle_features, ALTERED_TABLE})
     reference_notes = resolve_object_dependencies(objects, declared_names, declared_schemas, synonyms)
 
     return ParseResult(
