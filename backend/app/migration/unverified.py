@@ -160,9 +160,11 @@ def _indexed(u, unread: list, objects: list[IRObject]) -> list[str]:
     return [table for code in codes for index, table in _INDEX_ON.findall(code) if (_parts(_split(index)) or [""])[-1] == name[-1]]
 
 
-def changed_by_unread(unread: Iterable, objects: Iterable[IRObject], locations: Mapping) -> Changes:
+def changed_by_unread(unread: Iterable, objects: Iterable[IRObject], locations: Mapping,
+                      reenabled: frozenset[str] = frozenset()) -> Changes:
     """{object_id: the unread statements that can change it}. Raises MigrationInputError when a statement
-    changes one object and it cannot be told which."""
+    changes one object and it cannot be told which. ``reenabled``: the triggers enabled only because a later
+    ENABLE undoes a DISABLE, whose source no longer says DISABLE (trigger_state.with_state)."""
     from app.schema.schema_map import upload_schema
 
     uploaded, unread = list(objects), list(unread)
@@ -196,7 +198,7 @@ def changed_by_unread(unread: Iterable, objects: Iterable[IRObject], locations: 
             start = locations.get(target)
             if u.what.startswith("DROP ") and u.what != "DROP INDEX" and start and order.before(u, start):
                 continue
-            if _ENABLES_TRIGGER.match(u.code) and not _DISABLED.search(source[target]):
+            if _ENABLES_TRIGGER.match(u.code) and target not in reenabled and not _DISABLED.search(source[target]):
                 continue
             found[target].append(said)
             for member in uploaded:       # what changes a package changes its routines

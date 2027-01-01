@@ -29,6 +29,7 @@ from app.contracts import (
 )
 from app.parsers.statements import SourceStatement, changes_no_object, described, needs_slash, scan
 from app.migration.features import mask_oracle
+from app.parsers.trigger_state import trigger_history, with_state
 from app.upload_schema import upload_schema
 
 DEFAULT_SCHEMA = upload_schema(settings)
@@ -1876,6 +1877,8 @@ class ParseResult:
     #: is both), "synonym" (a CREATE SYNONYM of the upload, not followed; detail empty, written = its target),
     #: or "other_spelling" (emp where the upload declares "Emp"; detail = the declared spelling).
     reference_notes: dict[str, dict[str, tuple[str, str, str]]] = field(default_factory=dict)
+    #: triggers the upload disables and enables again (OC-35): readiness says that this is assumed to have run.
+    reenabled_triggers: frozenset[str] = frozenset()
     #: joined_words of every file: the words that are two words in the upload.
     joined_words: frozenset[str] = frozenset()
     #: what the files hold and the parser did not read, in file order.
@@ -2257,12 +2260,20 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
             obj.oracle_features = sorted({*obj.oracle_features, ALTERED_TABLE})
     reference_notes = resolve_object_dependencies(objects, declared_names, declared_schemas, synonyms)
 
+    # ENABLE / DISABLE statements (OC-35)
+    states, reenabled = trigger_history(sources, [o.object_id for o in objects if o.type is ObjectType.TRIGGER])
+    for obj in objects:
+        if obj.type is ObjectType.TRIGGER:
+            obj.source_code = with_state(obj.source_code, f'"{declared_names[obj.object_id]}"',
+                                         states[obj.object_id])
+
     return ParseResult(
         objects=sorted(objects, key=lambda obj: (obj.type.value, obj.object_id)),
         locations=locations,
         declared_names=declared_names,
         declared_schemas=declared_schemas,
         reference_notes=reference_notes,
+        reenabled_triggers=reenabled,
         joined_words=frozenset().union(*map(joined_words, sources.values())),
         unread=tuple(unread),
     )

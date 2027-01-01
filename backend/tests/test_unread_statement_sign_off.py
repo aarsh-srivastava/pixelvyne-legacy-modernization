@@ -256,8 +256,7 @@ def test_everything_that_depends_on_the_table_needs_the_sign_off_and_names_it():
 
 
 @pytest.mark.parametrize("statement, object_id", [
-    ("DROP TRIGGER trg;\n", "trigger:legacy.trg"), ("ALTER TRIGGER trg DISABLE;\n", "trigger:legacy.trg"),
-    ("DROP FUNCTION cnt_t;\n", CNT), ("DROP VIEW v_t;\n", "view:legacy.v_t"),
+    ("DROP TRIGGER trg;\n", "trigger:legacy.trg"), ("DROP FUNCTION cnt_t;\n", CNT), ("DROP VIEW v_t;\n", "view:legacy.v_t"),
 ])
 def test_other_kinds_of_objects_are_covered_too(statement, object_id):
     code = (CODE + "CREATE VIEW v_t AS SELECT id FROM t;\n/\n"

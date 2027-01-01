@@ -44,7 +44,8 @@ class OracleDialect:
             raise MigrationInputError("the upload holds no table, view, sequence, routine, package or trigger, only "
                                       f"statements PixelVyne does not read: {listed}{more}")
         return ParsedSources(parsed.objects, parsed.locations, parsed.declared_names, parsed.declared_schemas,
-                             parsed.reference_notes, parsed.joined_words, parsed.unread)
+                             parsed.reference_notes, parsed.joined_words, parsed.unread,
+                             parsed.reenabled_triggers)
 
     # 2 ------------------------------------------------------------------ detect
     def detect(self, parsed: ParsedSources, graph) -> Detection:
@@ -60,11 +61,12 @@ class OracleDialect:
         routes = routes_for(parsed.objects)
         readiness = build_readiness(parsed.objects, routes, graph, references, parsed.locations,
                                     reference_notes=parsed.reference_notes, joined_words=parsed.joined_words,
-                                    unread=parsed.unread)
+                                    unread=parsed.unread, reenabled_triggers=parsed.reenabled_triggers)
         keys = later_keys(parsed.unread, parsed.objects)
         return Detection(routes=routes, references=references, readiness=readiness,
                          reach=with_unseen_uses(parsed.objects, graph, parsed.joined_words, [key for key, _ in keys]),
-                         changed=changed_by_unread(parsed.unread, parsed.objects, parsed.locations), later_keys=keys,
+                         changed=changed_by_unread(parsed.unread, parsed.objects, parsed.locations, parsed.reenabled_triggers),
+                         later_keys=keys,
                          looser_keys=nullable_unique_keys(parsed.objects))
 
     # 3 ------------------------------------------------------------------ translate

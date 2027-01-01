@@ -461,6 +461,7 @@ CONNECT_BY_PATH_HINT = (
 CONNECT_BY_PATH_DETAIL = ("hierarchical query (CONNECT BY); SYS_CONNECT_BY_PATH must fail like ORA-30004 when a "
                           "value contains the separator")
 
+_CREATE_TRIGGER = re.compile(r"(?:(?!\bCREATE\b)[\s\S])*+\bCREATE\s+(?:OR\s+REPLACE\s+)?(?:(?:NON)?EDITIONABLE\s+)?TRIGGER\b", re.I)
 _SELECT_INTO = re.compile(r"\bSELECT\b(?:(?!\bFROM\b).)*?\bINTO\b", re.I | re.S)
 _ROWNUM = re.compile(r"\bROWNUM\b", re.I)
 _TOP_N = re.compile(
@@ -571,6 +572,14 @@ def detect_features(
         match = pattern.search(masked)
         if match:
             report.add(feature, Handling.REVIEW, detail, *where(match))
+
+    from app.parsers.trigger_state import switched_off
+
+    if _CREATE_TRIGGER.match(masked) and switched_off(masked):
+        report.add("DISABLED_TRIGGER", Handling.REVIEW,
+                   "the upload leaves this trigger disabled (CREATE TRIGGER ... DISABLE, ALTER TRIGGER ... DISABLE or "
+                   "ALTER TABLE ... DISABLE ALL TRIGGERS), so Oracle does not fire it. PixelVyne would create it "
+                   "switched on: leave it out, or create it and disable it by hand")
 
     if not report.features & {"DYNAMIC_SQL", "SYSTEM_PACKAGE"} and (runs := runs_sql_text(source)):
         # OPEN rc FOR v_sql, SYS."DBMS_UTILITY".EXEC_DDL_STATEMENT(v): what it runs is only known when it runs

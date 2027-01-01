@@ -257,6 +257,7 @@ def build_readiness(
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] | None = None,
     joined_words: frozenset[str] | None = None,
     unread: Iterable = (),
+    reenabled_triggers: Iterable[str] = (),
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -363,6 +364,12 @@ def build_readiness(
             if not reason.startswith("refers to "):
                 findings.append(_finding(FindingCode.ANALYSIS_INCOMPLETE, by_id[object_id], locations.get(object_id),
                                          None, None, reason))
+    # OC-35: an ENABLE after a DISABLE counts, but nothing here shows that the script got that far.
+    for object_id in sorted(reenabled_triggers):
+        findings.append(_finding(
+            FindingCode.ANALYSIS_INCOMPLETE, by_id[object_id], locations.get(object_id), None, None,
+            "this script disables and re-enables the trigger. It is created enabled, assuming the script ran "
+            "without errors"))
     findings += _unread_findings(unread, objects) if objects else []
     # Decision D2 (17 Dec): an upload with no object in the upload schema (ORACLE_USER) is not
     # reinterpreted: every schema keeps its name and its own entry in the map. Say so once.

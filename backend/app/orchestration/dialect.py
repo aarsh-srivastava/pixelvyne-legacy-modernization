@@ -62,6 +62,7 @@ class ParsedSources:
     reference_notes: Mapping[str, Mapping[str, tuple[str, str, str]]] = field(default_factory=dict)
     joined_words: frozenset[str] | None = None
     unread: tuple[Any, ...] = ()
+    reenabled_triggers: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)
