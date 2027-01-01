@@ -48,3 +48,34 @@ object with its body; its members are part of its text. The only exception is th
 **Not seen:** a redaction policy (Oracle Data Redaction), Label Security and Real Application Security. An
 ordinary Oracle user cannot read their definitions, and they can change or hide what every query of that user
 returns. Whoever makes the copy has to make sure that the user sees the rows as they are.
+
+## Data
+
+After the copy, each database is read again with new queries, in which it writes its values as text itself.
+The copied values are not used. Each side has its own query and its own formats:
+
+| Type | Oracle writes | PostgreSQL writes |
+| --- | --- | --- |
+| Number | `TO_CHAR(c, 'TM9', 'NLS_NUMERIC_CHARACTERS=''.,''')`: every digit, no session setting | `c::text`: every digit |
+| `DATE` | `TO_CHAR(c, 'SYYYY-MM-DD HH24:MI:SS')` | `to_char(c, 'YYYY-MM-DD HH24:MI:SS')`; a fraction of a second, infinity or a year before 1 is written as "not exact" and never matches |
+| `VARCHAR2` | the text itself | the text itself |
+
+Both texts then become the same bytes:
+
+- **Number:** plain decimal digits without an exponent or trailing zeros, so `.5`, `0.50` and `5E-1` are
+  `0.5`. It is read with full precision and never as a floating-point number. NaN and infinity are refused.
+- **Text:** UTF-8, unchanged. Blanks at the end count.
+- **NULL:** the byte `N`. Any other value is `V`, its length in bytes, `:`, and the bytes. No text can look
+  like NULL or move into the next column.
+- **Empty text:** Oracle stores it as NULL, so it arrives as NULL. An empty text in PostgreSQL is a
+  difference, and an empty text from the Oracle driver stops the copy.
+- **Row:** the SHA-256 of its columns in Oracle's column order.
+- **Table:** the number of rows, and the SHA-256 of the sorted row hashes. The order of rows does not matter,
+  and a row that occurs twice counts twice.
+
+Both numbers must be equal. All of Oracle's tables are read in one READ ONLY transaction, so they show the same
+moment. Oracle and PostgreSQL do not share a transaction: only PostgreSQL's side is rolled back when
+something differs, and nothing was written in Oracle.
+
+When PostgreSQL refuses a row, the reason names the table, the kind of error and the constraint. PostgreSQL's own
+message is dropped, because it quotes the row.
