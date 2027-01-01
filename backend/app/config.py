@@ -49,6 +49,8 @@ class Settings(BaseSettings):
     # defaults: a live run is refused until both are set. Secret: they hold the roles' passwords.
     TARGET_DEPLOYER_URL: SecretStr | None = None
     TARGET_RUNNER_URL: SecretStr | None = None
+    # pv_schema_owner (setup_target_roles.py --schema-owner): only for a run that creates the tables itself.
+    TARGET_SCHEMA_OWNER_URL: SecretStr | None = None
     # Live runs execute the Oracle originals during tests, so they are allowed only against a
     # non-production copy of Oracle. The operator confirms ORACLE_DSN is such a copy by setting this.
     PV_ORACLE_NON_PRODUCTION: bool = False

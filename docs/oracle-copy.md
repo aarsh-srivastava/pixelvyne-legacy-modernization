@@ -79,3 +79,20 @@ something differs, and nothing was written in Oracle.
 
 When PostgreSQL refuses a row, the reason names the table, the kind of error and the constraint. PostgreSQL's own
 message is dropped, because it quotes the row.
+
+## The role that owns the tables
+
+`pv_schema_owner` (`scripts/setup_target_roles.py --schema-owner`) creates and owns the tables and sequences.
+It is no superuser, cannot create databases, roles, schemas or temporary tables, and belongs to no role; no
+role belongs to it. It may create only in the mapped schemas. It gives `pv_deployer` SELECT, REFERENCES and
+TRIGGER on each table, and `pv_runner` SELECT, INSERT, UPDATE and DELETE, plus USAGE and SELECT on each
+sequence: the rights they have on a prepared target. Its URL, `TARGET_SCHEMA_OWNER_URL`, is a secret and is
+masked like the other two.
+
+The setup stops, and changes nothing, when the role could do more than that in this database: a schema outside the
+map in which PUBLIC may create, an earlier grant, or an object it owns elsewhere. Settings that were made for
+the role in this database are reset.
+
+**Converted code never runs as this role, but the role alone does not ensure it.** PostgreSQL runs a trigger that a
+foreign key with ON DELETE CASCADE or SET NULL fires as the owner of the table. Such keys must therefore be refused
+before a table is created for this role; the code that creates the tables does that.
