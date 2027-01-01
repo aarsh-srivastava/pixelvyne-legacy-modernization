@@ -169,6 +169,14 @@ def plan_order(objects, graph, tests_for: Callable[[str], list]) -> list:
     return [by_id[i] for i in needs_first([o.object_id for o in plan], needed)]
 
 
+class StoppedWithTables(RuntimeError):
+    """The run crashed after the schema migrator had committed. The message is safe to show."""
+
+    def __init__(self, cause: str):
+        super().__init__(f"The run stopped unexpectedly ({cause}) after the tables were created and filled. They are still "
+                         "in the target, perhaps with some converted code, so a new run needs another empty target.")
+
+
 @dataclass(frozen=True)
 class Analysis:
     """Steps 1 to 3: everything known before a database is touched."""
@@ -237,6 +245,12 @@ def with_sign_off(run: RepairRun, why: str | None) -> RepairRun:
     if why is None or run.outcome is RepairOutcome.NEEDS_HUMAN:
         return run
     return run.model_copy(update={"outcome": RepairOutcome.PASSED_NEEDS_REVIEW, "reason": f"{why}. {run.reason}"})
+
+
+def _known_differences(result: SchemaMigrationResult) -> dict[str, str]:
+    """{object_id: why} for what was created with a difference its checks cannot remove (0.11). Only the table
+    itself needs the sign-off for it: the code that uses it was tested on both databases."""
+    return {o.object_id: "; ".join(o.known_differences) for o in result.objects if o.known_differences}
 
 
 def _schema_sign_offs(result: SchemaMigrationResult, why: Mapping[str, str], own) -> SchemaMigrationResult:
@@ -363,7 +377,7 @@ def _cannot_migrate(result: SchemaMigrationResult, objects) -> tuple[SchemaMigra
     affected = frozenset(o.object_id for o in result.objects if o.object_id in reasons)
     if not affected:
         return result, affected
-    status = "missing" if result.mode == "prepared" else "failed"
+    status = "missing" if result.mode == "prepared" else "not_run"
     objects_out = [o if o.object_id not in affected else SchemaObjectOutcome(
         object_id=o.object_id, status=status, reason=reasons[o.object_id]) for o in result.objects]
     return result.model_copy(update={"objects": objects_out}), affected
@@ -416,6 +430,15 @@ class PipelineEngine:
         progress: ProgressSink | None = None,
         run_id: str | None = None,
     ) -> MigrationRun:
+        try:
+            return self._run(sources, options, env, schema=schema, progress=progress, run_id=run_id)
+        except Exception as exc:
+            if getattr(schema, "committed", False):     # a migrator that creates: its tables stay
+                raise StoppedWithTables(type(exc).__name__) from exc
+            raise
+
+    def _run(self, sources: list[SourceFile], options: MigrationOptions, env: TargetEnvironment, *,
+             schema: SchemaMigrator, progress: ProgressSink | None, run_id: str | None) -> MigrationRun:
         started = datetime.now(timezone.utc)
         run_id = run_id or f"run-{started:%Y%m%d%H%M%S}-{uuid.uuid4().hex[:6]}"
         tell = _Progress(progress)
@@ -430,13 +453,19 @@ class PipelineEngine:
         # 4: the schema check
         tell(Stage.SCHEMA, None, 0, len(objects))
         expected = {kind: [o.object_id for o in objects if o.type is t] for t, kind in SCHEMA_KINDS.items()}
-        schema_result = schema.migrate(sources, env, expected_tables=expected["table"],
-                                       expected_sequences=expected["sequence"])
+        # Before the tables: a run that cannot start must not leave any behind
+        gemini_problems = self._gemini_problems(options, env)
+        if gemini_problems and hasattr(schema, "refuse"):
+            schema_result = schema.refuse(env, [*expected["table"], *expected["sequence"]], gemini_problems)
+            gemini_problems = []                        # they are the result's own now
+        else:
+            schema_result = schema.migrate(sources, env, expected_tables=expected["table"],
+                                           expected_sequences=expected["sequence"])
         schema_result, gaps = _covering(schema_result, [*expected["table"], *expected["sequence"]])
         # What cannot be migrated or checked needs a person and blocks what uses it (G5); it never stops the
         # rest of the run. Everything else must be in the target as the sources define it.
         schema_result, set_aside = _cannot_migrate(schema_result, objects)
-        problems = gaps + self._not_ready(schema_result, options, env, set_aside)
+        problems = gaps + self._not_ready(schema_result, set_aside) + gemini_problems
 
         repairs, calls, not_converted, blocked_by, errors = {}, {}, {}, {}, {}
         failed: dict[str, tuple[ObjectStatus, dict]] = {}   # G5 roots: status, and the paths to what they block
@@ -446,6 +475,9 @@ class PipelineEngine:
         # An unread statement can have changed an object: neither it nor what uses it may end plain
         # passed (30 Dec). The same holds for a unique key that PostgreSQL checks in another way.
         needs_sign_off = sign_offs(analysis)
+        for object_id, known in _known_differences(schema_result).items():
+            unread = needs_sign_off.get(object_id)
+            needs_sign_off[object_id] = f"{unread}. Also: {known}" if unread else f"{SIGN_OFF}{known}"
         schema_result = _schema_sign_offs(schema_result, needs_sign_off, analysis.changed)
         for object_id in sorted(set_aside):
             failed[object_id] = (ObjectStatus.NEEDS_HUMAN, failure_paths(reach, object_id))
@@ -501,7 +533,8 @@ class PipelineEngine:
             stand_in=stand_in, oracle_answers=self.oracle_answers, options=options, sources=sources,
             objects=objects, routes=analysis.routes, schema_result=schema_result, repairs=repairs, calls=calls,
             not_converted=not_converted, blocked_by=blocked_by, errors=errors, problems=problems,
-            status=RunStatus.NOT_RUN if problems else RunStatus.COMPLETED, readiness=readiness,
+            status=(RunStatus.FAILED if schema_result.rolled_back else RunStatus.NOT_RUN if problems
+                    else RunStatus.COMPLETED), readiness=readiness,
             needs_sign_off=needs_sign_off.keys(),
             make_tickets=lambda outcomes: build_tickets(
                 run_id=run_id, outcomes=outcomes, objects=objects, readiness=readiness, graph=graph,
@@ -536,11 +569,15 @@ class PipelineEngine:
             if budget is not None:
                 budget.finish_object()
 
-    def _not_ready(self, schema_result: SchemaMigrationResult, options: MigrationOptions,
-                   env: TargetEnvironment, set_aside: frozenset[str] = frozenset()) -> list[str]:
+    def _not_ready(self, schema_result: SchemaMigrationResult, set_aside: frozenset[str]) -> list[str]:
         problems = list(schema_result.problems)
-        problems += [f"{o.object_id} is {o.status.value}: {o.reason}" for o in schema_result.objects
-                     if not o.ready and o.object_id not in set_aside]
+        if schema_result.mode == "prepared" or not problems:    # a migrated target is refused or rolled back as a whole
+            problems += [f"{o.object_id} is {o.status.value}: {o.reason}" for o in schema_result.objects
+                         if not o.ready and o.object_id not in set_aside]
+        return problems
+
+    def _gemini_problems(self, options: MigrationOptions, env: TargetEnvironment) -> list[str]:
+        problems = []
         if options.gemini:
             if not self.gemini_configured():
                 problems.append("Gemini is on for this run, but GEMINI_API_KEY is not configured")
@@ -593,7 +630,7 @@ def _covering(result: SchemaMigrationResult, expected: list[str]) -> tuple[Schem
     """The result with exactly one outcome per expected object, and the gaps as problems.
 
     ``ok`` is true for an empty list (Aarsh, 19 Nov), so the engine checks coverage itself.
-    An expected object with no outcome gets one (missing in prepared mode, failed when
+    An expected object with no outcome gets one (missing in prepared mode, not_run when
     migrated) saying the migrator gave none; an outcome for an object not discovered is
     dropped. Either makes the run not_run.
     """
@@ -607,7 +644,7 @@ def _covering(result: SchemaMigrationResult, expected: list[str]) -> tuple[Schem
         problems.append(f"the schema migrator returned no outcome for: {', '.join(absent)}")
     if extra:
         problems.append(f"the schema migrator returned outcomes for objects not in the sources: {', '.join(extra)}")
-    status = "missing" if result.mode == "prepared" else "failed"
+    status = "missing" if result.mode == "prepared" else "not_run"
     filled = [o for o in result.objects if o.object_id not in extra]
     filled += [SchemaObjectOutcome(object_id=i, status=status, reason="the schema migrator returned no outcome for it")
                for i in absent]

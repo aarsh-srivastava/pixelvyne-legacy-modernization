@@ -80,6 +80,93 @@ something differs, and nothing was written in Oracle.
 When PostgreSQL refuses a row, the reason names the table, the kind of error and the constraint. PostgreSQL's own
 message is dropped, because it quotes the row.
 
+## The run
+
+`PV_TARGET_PREPARATION=migrate` with `PV_ENGINE=live`, or in the shell of `scripts/migrate.py`, turns this on.
+The default, `prepared`, only checks tables that somebody made before. Another word is refused, and `migrate`
+without `TARGET_SCHEMA_OWNER_URL` is refused; neither falls back to the other.
+
+1. **Checks before anything is created.** The Oracle schema is marked as a throwaway copy and is the only
+   schema in the upload. Everything above has a rule. No foreign key has a delete rule (PostgreSQL runs a
+   trigger that such a key fires as the owner of the table). The three roles are restricted and reach the same
+   database. The target is empty: apart from PostgreSQL's own objects it holds only the two helpers in
+   `pv_compat`, exactly as this version installs them. **Nothing in the target is ever dropped or emptied.**
+   A second run therefore needs another empty database.
+2. **One PostgreSQL transaction** as `pv_schema_owner`: tables, rows, foreign keys, next numbers, rights, and
+   then every check on this page. Any error or difference rolls all of it back.
+3. **Commit, then conversion** as `pv_deployer` and tests as `pv_runner`, as on a prepared target.
+
+| Result | Meaning |
+| --- | --- |
+| Run `not_run`, tables `not_run` | Refused in step 1. Nothing was created. |
+| Run `failed`, tables `failed` | Step 2 began and did not finish. It was rolled back. If only the answer to the commit was lost, the result says that the target has to be looked at. |
+| Run page and report "outcome not known" | The worker was killed, or the answer to the commit was lost. The target may already hold the tables, rows or converted code: **look into it before another run.** Nothing is run again by itself. |
+| Table `created` | Committed, and every check passed. With a known difference it needs a sign-off. |
+
+**Sequences.** PostgreSQL goes on from Oracle's `LAST_NUMBER`, which is above every number Oracle gave out; numbers
+from Oracle's cache may be skipped. The run is refused when that number is outside the range, or not above
+every value in the columns the code fills with the plain `seq.NEXTVAL`. If the code or its comments name the sequence in any
+other way (an expression, a variable, `CURRVAL`, a string), or the code runs dynamic SQL, a collision is not ruled out and the
+sequence needs a sign-off. This says that future numbers are safe, not which ones Oracle gave out before.
+
+**A number that the code keeps and passes on** can reach another table, where a copied row may already have it. The
+object stops for a person, with everything that depends on it, on a prepared target too. It is found in: `NEXTVAL` in
+a variable or a `RETURN`; any `CURRVAL`; `INSERT ALL`; an argument of a function that is not a known built-in;
+`RETURNING ... INTO` in a statement with `NEXTVAL` or of a column that a trigger or a default fills in that statement; and a trigger
+that reads or changes `:NEW.id` of such a column. Not found: a number that the code reads back from a table with a
+query (`SELECT id INTO v FROM t`).
+
+**One sequence twice in one statement** (`VALUES (s.NEXTVAL, s.NEXTVAL)`, defaults of the table included) stops the
+object too: Oracle gives a row the same number each time, PostgreSQL a new one each time, and the tests leave such
+columns out.
+
+**SQL that is built when it runs** (`EXECUTE IMMEDIATE`, `OPEN c FOR` a string or a variable, `DBMS_SQL`,
+`DBMS_UTILITY.EXEC_DDL_STATEMENT`) stops its object the same way.
+
+**Rows and the uploaded files.** `INSERT` and other statements in the files that change rows are not converted and not run. The
+rows come from Oracle's tables, and those are what is checked. A successful copy says nothing about the scripts.
+
+**The tests afterwards** run the original code on the Oracle copy. Its changes to rows are rolled back, but
+sequence numbers it draws are used up, on both databases.
+
+**Not shown by a run:** that the code in the Oracle copy is the code that was uploaded (only the names and
+kinds of objects are compared), and anything about another schema than the one migrated.
+
+## PostgreSQL settings
+
+A superuser can change how triggers and converted code run without touching a table: for the server, for all roles, a
+database, a role, or a role in one database. Before every run, prepared or migrated, each connection is asked for the
+value it really has, wherever that comes from. Another value than the one below refuses the run.
+
+| Checked on every connection | Must be | Because it |
+| --- | --- | --- |
+| `session_replication_role` | `origin` | switches triggers and foreign keys off |
+| `search_path` (not for `pv_schema_owner`) | `"$user", public` | decides which object a name means |
+| `plpgsql.variable_conflict` | `error` or not set | decides what a name in PL/pgSQL means |
+| `transform_null_equals`, `array_nulls` | `off`, `on` | change what NULL means |
+| `standard_conforming_strings` | `on` | changes what a backslash means |
+| `row_security` | `on` | changes what a row policy does |
+| `check_function_bodies` | `on` | otherwise a function with a wrong body is accepted |
+| `default_transaction_isolation`, `default_transaction_read_only` | `read committed`, `off` | change what a transaction sees or may write |
+| `DateStyle`, `IntervalStyle`, `bytea_output` | ISO, `postgres`, `hex` | change values written as text |
+| `zero_damaged_pages`, `allow_system_table_mods` | `off` | hide damaged rows, allow changes to the catalogue |
+| `local_preload_libraries` | empty | loads other code into the connection |
+
+`session_preload_libraries` is hidden from these roles, so the run is only refused when it is set for a role or the database. A
+role that was given the right to change a superuser setting (`GRANT SET ON PARAMETER`) is refused too. In an empty target,
+any setting made for the whole database counts as "not empty".
+
+**Not checked, and nothing is claimed about them:**
+
+- `session_preload_libraries` in the server's own configuration, and `shared_preload_libraries`: the roles may not read them.
+  An extension loaded there can change any statement.
+- `TimeZone`: it decides what the current date and time are.
+- `lc_numeric`, `lc_time`, `lc_monetary` and the database's collation: they decide how `to_char` writes, and how text sorts.
+- Timeouts, memory, planner and durability settings (`fsync`, `synchronous_commit`): they can stop a statement, change the
+  order of rows without an ORDER BY, or lose a commit in a crash.
+- Every setting that is not named here, and every change made after the check. Whoever later runs the code with another
+  role or other settings has to check them again.
+
 ## The role that owns the tables
 
 `pv_schema_owner` (`scripts/setup_target_roles.py --schema-owner`) creates and owns the tables and sequences.
@@ -95,4 +182,4 @@ the role in this database are reset.
 
 **Converted code never runs as this role, but the role alone does not ensure it.** PostgreSQL runs a trigger that a
 foreign key with ON DELETE CASCADE or SET NULL fires as the owner of the table. Such keys must therefore be refused
-before a table is created for this role; the code that creates the tables does that.
+before a table is created for this role; `schema/migrator.py` does that.

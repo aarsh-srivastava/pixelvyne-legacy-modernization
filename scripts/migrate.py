@@ -3,7 +3,7 @@
 Reads every .sql file in the folder, prints the readiness report (what can proceed, what
 stops and why, with file and line) before anything is converted, then runs the engine:
 schema check, then convert, deploy, test and repair each object against live Oracle.
-Writes the run as JSON (contract 0.10, every object with its final status) and the HTML
+Writes the run as JSON (contract 0.11, every object with its final status) and the HTML
 report next to it.
 
 Safety (P0, the same rules as the worker's live engine):
@@ -24,6 +24,11 @@ From the repo root on your laptop, after the same setup as run_repair.py --conve
     python scripts/migrate.py --gemini --gemini-budget 12     # opt-in: paid Gemini calls
     python scripts/migrate.py --with-generated     # M2 draft: also the generated tests, advisory
 
+To let the run create the tables itself, in an EMPTY target, and copy the rows (docs/oracle-copy.md):
+    python scripts/setup_target_roles.py --schema-owner      # no seed_target.py
+    export TARGET_SCHEMA_OWNER_URL=postgresql://pv_schema_owner:...@localhost:5433/target
+    PV_TARGET_PREPARATION=migrate python scripts/migrate.py
+
 Connections, as for run_repair.py. None of them is written to the run, the report or the output.
 * ORACLE_DSN, ORACLE_USER, ORACLE_PASSWORD, TARGET_DEPLOYER_URL, TARGET_RUNNER_URL and, with
   --gemini, REDIS_URL: the shell environment, else the laptop defaults in HOST_DEFAULTS
@@ -39,7 +44,9 @@ Exit codes:
                        a blocker (packages, which are never deployed on their own, aside)
     2  NOT RUN         unusable input, or the target is not ready; nothing was converted
     4  FAILED          the run stopped unexpectedly (a database unreachable, an engine fault);
-                       no run file was written. Objects may have been deployed: check the target
+                       no run file was written. Objects may have been deployed: check the target.
+                       Also when PV_TARGET_PREPARATION=migrate began and could not finish: the run
+                       file is written, the tables were rolled back and nothing was converted
 """
 
 from __future__ import annotations
@@ -53,7 +60,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT / "backend"))
 
-from pydantic import ValidationError  # noqa: E402
+from pydantic import SecretStr, ValidationError  # noqa: E402
 
 try:
     from app.config import settings  # noqa: E402 - first app import: it validates the configuration
@@ -73,12 +80,12 @@ from app.contracts import (  # noqa: E402
     Stage,
     TargetEnvironment,
 )
-from app.migration.prepared_target import PreparedTargetSchema  # noqa: E402
+from app.contracts.pipeline import COMMIT_UNKNOWN  # noqa: E402
 from app.orchestration.dialect import dialect_for  # noqa: E402
 from app.orchestration.live_engine import (  # noqa: E402
-    LiveRunRefused, LiveTargetUnreachable, confirmed_non_production, live_target_lock,
+    LiveRunRefused, LiveTargetUnreachable, confirmed_non_production, live_target_lock, schema_migrator,
 )
-from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, analyse  # noqa: E402
+from app.orchestration.pipeline import GEMINI_MAX_TRIES, PipelineEngine, StoppedWithTables, analyse  # noqa: E402
 from app.orchestration.stages import live_stages  # noqa: E402
 from app.schema.active import schema_map_in_use  # noqa: E402
 from app.schema.cli import SchemaMapFileError, add_schema_map_argument, load_schema_map  # noqa: E402
@@ -133,6 +140,13 @@ def environment(gemini: bool) -> TargetEnvironment:
     )
 
 
+def target_preparation(dialect):
+    """PV_TARGET_PREPARATION and, for "migrate", TARGET_SCHEMA_OWNER_URL: from the shell only, as the other URLs."""
+    owner_url = os.getenv("TARGET_SCHEMA_OWNER_URL")
+    return schema_migrator(os.getenv("PV_TARGET_PREPARATION", "prepared"),
+                           SecretStr(owner_url) if owner_url else None, dialect)
+
+
 def read_folder(folder: Path) -> list[SourceFile]:
     return [SourceFile.of(p.relative_to(folder).as_posix(), p.read_text(encoding="utf-8"))
             for p in sorted(folder.rglob("*.sql"))]
@@ -155,10 +169,15 @@ class PrintProgress:
         if stage is Stage.OBJECTS and object_id:
             print(f"  [{done + 1}/{total}] {object_id}", flush=True)
         elif stage is Stage.SCHEMA:
-            print("Checking the target schema ...", flush=True)
+            print("Preparing or checking the target schema ...", flush=True)
 
 
 def exit_status(run: MigrationRun) -> tuple[int, str]:
+    if run.status is RunStatus.FAILED and any(p.startswith(COMMIT_UNKNOWN) for p in run.problems):
+        return EXIT_FAILED, ("Exit 4 (NOT KNOWN): the target may already hold the tables; look into it before another run. "
+                             "Nothing was converted.")
+    if run.status is RunStatus.FAILED:
+        return EXIT_FAILED, "Exit 4 (FAILED): the tables could not be migrated; nothing was converted."
     if run.status is RunStatus.NOT_RUN:
         return EXIT_NOT_RUN, "Exit 2 (NOT RUN): the target is not ready; nothing was converted."
     stopped = [o.object_id for o in run.objects
@@ -275,15 +294,19 @@ def _migrate(args, dialect) -> int:
     try:
         print(f"Sources: {len(sources)} file(s) from {args.folder}")
         print_readiness(analyse(sources, dialect).readiness)
+        schema = target_preparation(dialect)
         with live_target_lock(env):      # one live run per target: the worker's lock (P0)
             run = PipelineEngine(live_stages, dialect=dialect).run_migration(
-                sources, options, env, schema=PreparedTargetSchema(), progress=PrintProgress())
+                sources, options, env, schema=schema, progress=PrintProgress())
     except LiveTargetUnreachable as exc:     # a database unreachable: exit 4, as documented
         print(str(exc))
         return EXIT_FAILED
     except LiveRunRefused as exc:            # e.g. another live run holds the target: nothing ran
         print(str(exc))
         return EXIT_NOT_RUN
+    except StoppedWithTables as exc:
+        print(f"\n{exc} No run file was written.")
+        return EXIT_FAILED
     except MigrationInputError as exc:
         print(f"The input cannot be migrated:\n{exc}\nNothing was run.")
         return EXIT_NOT_RUN
@@ -295,7 +318,11 @@ def _migrate(args, dialect) -> int:
         return EXIT_FAILED
 
     if run.problems:
-        print("\nThe target is not ready. Nothing was converted and Gemini was not called:")
+        print("\nIt is not known whether the tables were migrated. Nothing was converted and Gemini was not called:"
+              if any(p.startswith(COMMIT_UNKNOWN) for p in run.problems) else
+              "\nThe tables could not be migrated. Nothing was converted and Gemini was not called:"
+              if run.status is RunStatus.FAILED else
+              "\nThe target is not ready. Nothing was converted and Gemini was not called:")
         for problem in run.problems:
             print(f"  - {problem}")
     counts = run.metrics.objects
@@ -304,7 +331,7 @@ def _migrate(args, dialect) -> int:
           f"{len(run.tickets)} repair ticket(s).")
     for path in write_outputs(run, args.out):
         print(f"Wrote {path}")
-    if args.with_generated and run.status is not RunStatus.NOT_RUN:
+    if args.with_generated and run.status is RunStatus.COMPLETED:
         try:
             print(f"Wrote {run_generated_tests(sources, run, environment(args.gemini), args.out)}")
         except Exception as exc:  # noqa: BLE001 - advisory: never changes the run's outcome

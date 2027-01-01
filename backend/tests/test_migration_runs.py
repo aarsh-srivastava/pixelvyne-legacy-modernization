@@ -174,7 +174,7 @@ def test_runs_of_other_contract_versions_stay_readable_or_say_why_not(api, app_d
     project = new_project(api, {"a.sql": "-- a"})
     run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
     assert run_queued(api, run_id, fake_engine()) == "completed"
-    for version, code in (("0.8", 200), ("0.9", 200), ("0.10", 200), ("0.11", 409)):
+    for version, code in (("0.8", 200), ("0.9", 200), ("0.10", 200), ("0.11", 200), ("0.12", 409)):
         with session() as db:
             record = db.get(MigrationRunRecord, uuid.UUID(run_id))
             record.result = stored = {**record.result, "contract_version": version}
@@ -182,7 +182,7 @@ def test_runs_of_other_contract_versions_stay_readable_or_say_why_not(api, app_d
         page = api.get(f"/api/v1/runs/{run_id}/report")
         assert page.status_code == code, page.text
         if code == 409:
-            assert "was written for contract 0.11" in page.json()["detail"]
+            assert "was written for contract 0.12" in page.json()["detail"]
         else:
             assert f"Contract {version}." in page.text
         assert api.get(f"/api/v1/runs/{run_id}/report?format=json").json() == stored
@@ -279,6 +279,20 @@ def test_an_engine_crash_ends_failed_with_the_type_only(api):
     assert run["error"] == "The run stopped unexpectedly (ConnectionError). Nothing was kept; start a new run."
     assert "hunter2" not in api.get(f"/api/v1/runs/{run_id}").text
     assert api.get(f"/api/v1/runs/{run_id}/report").status_code == 409
+
+
+def test_a_crash_of_a_live_run_does_not_say_that_nothing_was_kept(api, monkeypatch):
+    """Converted code may already be in a real target, also in one that somebody prepared."""
+    from app.config import settings
+
+    project = new_project(api, {"a.sql": "-- a"})
+    run_id = api.post(f"/api/v1/projects/{project}/runs").json()["run_id"]
+    monkeypatch.setattr(settings, "PV_ENGINE", "live")
+    assert run_queued(api, run_id, fake_engine(raises=ConnectionError("password=hunter2"))) == "failed"
+    error = api.get(f"/api/v1/runs/{run_id}").json()["error"]
+    assert error.startswith(f"{migration_runs.OUTCOME_UNKNOWN}: it stopped unexpectedly (ConnectionError). The target may already hold")
+    assert "Nothing was kept" not in error and "hunter2" not in error
+    assert "Look into the target" in api.get(f"/api/v1/runs/{run_id}/report").text
 
 
 def test_unusable_input_ends_failed_with_its_message(api):

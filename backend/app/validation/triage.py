@@ -37,6 +37,7 @@ from enum import Enum
 
 from app.contracts.models import ExecutionResult, IRObject, ObjectType, TestCase, TestOutcome, TestStatus
 from app.migration.features import Handling, package_symbols, column_types, detect_features, known_names, quoted_case_names
+from app.migration.sequence_flow import generated_columns
 from app.validation.comparator import compare
 from app.validation.edge_catalogue import ACCEPTED_DIFFERENCES
 from app.validation.errors import HARNESS, categorize
@@ -88,14 +89,14 @@ def routing_reasons(objects: Iterable[IRObject]) -> dict[str, str]:
     objects = list(objects)
     packages = package_symbols(objects)
     names = known_names(objects)
-    columns = column_types(objects)
+    columns, generated = column_types(objects), generated_columns(objects)
     reasons = {}
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE):
             continue
         report = detect_features(obj.source_code, package=obj.package, packages=packages, names=names,
                                  columns=columns, references=[obj.object_id, *obj.depends_on],
-                                 unsupported=quoted_case_names(objects))
+                                 unsupported=quoted_case_names(objects), generated=generated)
         if report.handling is Handling.REVIEW:
             reasons[obj.object_id] = "routed to review: " + report.review_reason()
         elif report.handling is Handling.LLM:

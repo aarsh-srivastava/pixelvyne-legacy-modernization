@@ -39,6 +39,7 @@ from app.migration.allow_list import (
     SYNTAX_WORDS,
     UNRESOLVED,
 )
+from app.migration.sequence_flow import PASSED_ON, passed_on, passed_on_detail
 
 
 class Handling(str, Enum):
@@ -505,6 +506,7 @@ def detect_features(
     columns: Mapping[str, str] | None = None,
     references: Iterable[str] | None = None,
     unsupported: Mapping[str, str] | None = None,
+    generated: Mapping[str, set[str]] | None = None,
 ) -> FeatureReport:
     """Findings for one object's Oracle source.
 
@@ -520,6 +522,9 @@ def detect_features(
     schema the project's schema map leaves out, or one using such an object, goes to review
     (``OUTSIDE_SCHEMA_MAP``), as does a routine outside the upload schema (see
     ``schema_map_findings``).
+
+    ``generated`` are the uploaded tables' columns that a sequence fills (``sequence_flow.generated_columns``):
+    code that keeps such a number and passes it on goes to review.
 
     Each finding carries the line of its first occurrence in ``source``.
     """
@@ -561,6 +566,12 @@ def detect_features(
         if match:
             report.add(feature, Handling.REVIEW, detail, *where(match))
 
+    if not report.features & {"DYNAMIC_SQL", "SYSTEM_PACKAGE"} and (runs := runs_sql_text(source)):
+        # OPEN rc FOR v_sql, SYS."DBMS_UTILITY".EXEC_DDL_STATEMENT(v): what it runs is only known when it runs
+        report.add("DYNAMIC_SQL", Handling.REVIEW, f"dynamic SQL ({runs})")
+    kept = passed_on(masked, generated or {})
+    if kept:
+        report.add(PASSED_ON, Handling.REVIEW, passed_on_detail(kept[0]), line_of(masked, kept[1]), kept[0])
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _unknown_constructs(masked, report, packages, names)

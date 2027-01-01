@@ -211,6 +211,7 @@ class ParityCheck(BaseModel):
 
 
 class SchemaObjectStatus(str, Enum):
+    NOT_RUN = "not_run"      # migrated mode: refused before anything was created (0.11)
     CREATED = "created"      # migrated mode: created AND its data copied by this run (tables carry the evidence)
     PRESENT = "present"      # prepared mode: already in the target as expected
     MISSING = "missing"      # prepared mode: not in the target
@@ -221,7 +222,8 @@ class SchemaObjectStatus(str, Enum):
 #: Which statuses each mode may report.
 MODE_STATUSES = {
     "prepared": {SchemaObjectStatus.PRESENT, SchemaObjectStatus.MISSING, SchemaObjectStatus.MISMATCH},
-    "migrated": {SchemaObjectStatus.CREATED, SchemaObjectStatus.MISMATCH, SchemaObjectStatus.FAILED},
+    "migrated": {SchemaObjectStatus.CREATED, SchemaObjectStatus.MISMATCH, SchemaObjectStatus.FAILED,
+                 SchemaObjectStatus.NOT_RUN},
 }
 #: Statuses after which the engine may rely on the object.
 READY = {SchemaObjectStatus.CREATED, SchemaObjectStatus.PRESENT}
@@ -238,6 +240,8 @@ class SchemaObjectOutcome(BaseModel):
     definition: TableDef | SequenceDef | None = None   # what the target holds (or was created as)
     rows_copied: int | None = Field(default=None, ge=0)  # migrated mode, tables only
     parity: ParityCheck | None = None                     # migrated mode, tables only
+    #: 0.11: where PostgreSQL behaves differently from Oracle although every check passed; a person signs it off.
+    known_differences: list[str] = Field(default_factory=list)
 
     _reason = field_validator("reason")(_not_blank)
 
@@ -254,6 +258,10 @@ class SchemaObjectOutcome(BaseModel):
             raise ValueError(f"definition is for {self.definition.object_id}, not {self.object_id}")
         if self.status in READY and self.definition is None:
             raise ValueError(f"a {self.status.value} object needs its definition")
+        if self.known_differences and not self.ready:
+            raise ValueError("known differences belong to an object that is ready")
+        if self.status is SchemaObjectStatus.NOT_RUN and (self.definition or self.rows_copied is not None or self.parity):
+            raise ValueError("an object that was never started has no definition, rows or parity")
         if self.status is SchemaObjectStatus.MISSING and self.definition is not None:
             raise ValueError("a missing object has no definition")
         if not is_table and (self.rows_copied is not None or self.parity is not None):
@@ -304,6 +312,12 @@ class SchemaMigrationResult(BaseModel):
     def ok(self) -> bool:
         """Every object ready and no target-wide problem: the engine may convert."""
         return not self.problems and all(o.ready for o in self.objects)
+
+    @property
+    def rolled_back(self) -> bool:
+        """The migration began and did not succeed (0.11), as opposed to being refused before it began."""
+        return self.mode == "migrated" and any(
+            o.status in (SchemaObjectStatus.FAILED, SchemaObjectStatus.MISMATCH) for o in self.objects)
 
     @property
     def parity(self) -> Literal["verified", "rows_only", "mismatch", "not_checked"]:

@@ -19,7 +19,9 @@ Safety rules of the live engine (Aarsh's decisions of 10 Dec):
   tests before anything runs on it or is deployed to the target.
 * **Restricted roles only.** TARGET_DEPLOYER_URL and TARGET_RUNNER_URL; no admin connection. The
   target is prepared beforehand (setup_target_roles.py, the tables): if it is not, the engine's own
-  schema check reports it and nothing is deployed.
+  schema check reports it and nothing is deployed. With ``PV_TARGET_PREPARATION=migrate`` the run creates the
+  tables itself in an empty target, as pv_schema_owner (TARGET_SCHEMA_OWNER_URL), and copies the rows;
+  that role is used for nothing else, and no converted code runs as it.
 * **One live run per target database.** Live runs share the prepared target, so a second one fails
   at once. The lock is a PostgreSQL session advisory lock held on its own connection for the whole
   run: released when the run ends or fails, and by PostgreSQL itself if the worker dies. The worker
@@ -53,6 +55,9 @@ DEMO_OUTSIDE_DEVELOPMENT = ("PV_ENGINE=demo runs only with PV_ENV=development (t
 NON_PRODUCTION = ("Live runs execute the original code on Oracle during tests, so they are allowed only against "
                   "a non-production copy of Oracle. If ORACLE_DSN is such a copy, set "
                   "PV_ORACLE_NON_PRODUCTION=true. Nothing was run.")
+NO_SCHEMA_OWNER = ("PV_TARGET_PREPARATION=migrate needs TARGET_SCHEMA_OWNER_URL (pv_schema_owner on the empty target, "
+                   "from setup_target_roles.py --schema-owner). Nothing was run.")
+UNKNOWN_PREPARATION = ('PV_TARGET_PREPARATION must be "prepared" (the default) or "migrate". Nothing was run.')
 BUSY = ("Another live run is using this target database. Live runs share the prepared target, so only one "
         "runs at a time: start this run again when the other has finished. Nothing was run.")
 UNREACHABLE = ("The target database could not be reached as the deployer role (TARGET_DEPLOYER_URL) to start "
@@ -153,10 +158,27 @@ def source_dialect():
     return ORACLE
 
 
+def schema_migrator(preparation: str | None, owner_url: Any, dialect: Any) -> Any:
+    """Who makes the target's tables: ``prepared`` checks what is there, ``migrate`` creates and copies them.
+
+    The only place that reads the choice, for the worker and scripts/migrate.py. Any other word is refused, and
+    ``migrate`` without the owner's URL (a SecretStr) is refused, never replaced by ``prepared``."""
+    if preparation == "prepared":
+        from app.migration.prepared_target import PreparedTargetSchema
+
+        return PreparedTargetSchema()
+    if preparation != "migrate":
+        raise LiveRunRefused(UNKNOWN_PREPARATION)
+    if owner_url is None or not owner_url.get_secret_value().startswith(("postgresql://", "postgres://")):
+        raise LiveRunRefused(NO_SCHEMA_OWNER)
+    from app.schema.migrator import LiveSchemaMigrator
+
+    return LiveSchemaMigrator(owner_url, dialect)
+
+
 def run_live_migration(sources: list[SourceFile], *, run_id: str, progress: ProgressSink | None = None,
                        settings: Any = None) -> MigrationRun:
     """The pipeline as scripts/migrate.py runs it, with the worker's settings, under the target lock."""
-    from app.migration.prepared_target import PreparedTargetSchema
     from app.orchestration.pipeline import PipelineEngine
     from app.orchestration.stages import live_stages_with
 
@@ -164,7 +186,8 @@ def run_live_migration(sources: list[SourceFile], *, run_id: str, progress: Prog
         from app.config import settings
     env = live_environment(settings)
     dialect = source_dialect()
+    schema = schema_migrator(settings.PV_TARGET_PREPARATION, settings.TARGET_SCHEMA_OWNER_URL, dialect)
     with live_target_lock(env):
         engine = PipelineEngine(live_stages_with(dialect=dialect), dialect=dialect, label=LIVE_LABEL)
-        return engine.run_migration(sources, MigrationOptions(), env, schema=PreparedTargetSchema(),
+        return engine.run_migration(sources, MigrationOptions(), env, schema=schema,
                                     progress=progress, run_id=run_id)

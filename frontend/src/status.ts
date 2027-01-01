@@ -31,6 +31,8 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
     case 'running':
       return 'info'
     case 'needs_human':
+    case 'not_run':
+    case 'outcome_unknown':
     case 'open':
     case 'deployed_not_tested':
       return 'warn'
@@ -40,6 +42,19 @@ export function statusTone(status: string): 'good' | 'warn' | 'bad' | 'muted' | 
     default:
       return 'muted'
   }
+}
+
+/** Nobody saw the end of the run, or of its commit: the target may hold the tables. Both texts start with fixed words
+ *  (migration_runs.OUTCOME_UNKNOWN, contracts COMMIT_UNKNOWN). */
+export function outcomeUnknown(error?: string | null, problems?: string[] | null): boolean {
+  return Boolean(error?.startsWith('The outcome of this run is not known')
+    || problems?.some((p) => p.startsWith('PostgreSQL did not confirm the commit')))
+}
+
+/** A run's badge. A finished job says only that the engine returned; what the run came to is its outcome. */
+export function shownStatus(job: string, outcome?: string | null, unknown = false): string {
+  if (unknown) return 'outcome_unknown'
+  return job === 'completed' && outcome ? outcome : job
 }
 
 export const STATUS_ORDER: ObjectStatus[] = ['passed', 'passed_needs_review', 'needs_human', 'not_converted', 'error']

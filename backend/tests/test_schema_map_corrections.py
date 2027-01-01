@@ -1223,7 +1223,7 @@ def test_a_cursor_opened_for_sql_text_goes_to_review_while_quoted_names_are_uplo
                                                  "END;\n/\n"}).objects
         without_quoted = routes_for(plain)
     assert routes["function:legacy.f_x"].value == "review"
-    assert without_quoted["function:legacy.f_x"].value == "gemini"      # no quoted names: unchanged
+    assert without_quoted["function:legacy.f_x"].value == "review"      # since 30 Dec for every upload
 
 
 def test_a_newline_first_string_is_seen():

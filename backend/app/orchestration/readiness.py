@@ -56,6 +56,7 @@ from app.migration.features import (
     schema_map_findings,
     semantic_risks,
 )
+from app.migration.sequence_flow import generated_columns
 from app.migration.table_reach import with_unseen_uses
 from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unclear_keys, unresolved_reference_kinds
 from app.parsers.dependency_analyzer import DependencyGraph
@@ -131,10 +132,10 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     packages = package_symbols(objects)
     names = known_names(objects)
     columns = column_types(objects)
-    unsupported = quoted_case_names(objects)
+    unsupported, generated = quoted_case_names(objects), generated_columns(objects)
     return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names,
                                          columns=columns, references=[o.object_id, *o.depends_on],
-                                         unsupported=unsupported)
+                                         unsupported=unsupported, generated=generated)
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 

@@ -122,6 +122,9 @@ def download_report(run_id: uuid.UUID, format: Literal["html", "json"] = "html",
                     db: Session = Depends(get_db)) -> Response:
     """The run's report as a file: the HTML migration report, or the full MigrationRun JSON."""
     run = _run_or_404(db, run_id)
+    if format == "html" and run.result is None and (run.error or "").startswith(runs.OUTCOME_UNKNOWN):
+        return Response(runs.unknown_report_html(mask(run.error)), media_type="text/html",
+                        headers={"Content-Disposition": f'attachment; filename="pixelvyne-run-{run.id}.html"'})
     if run.status != "completed" or run.result is None:
         raise HTTPException(status.HTTP_409_CONFLICT, f"The run has no result yet: it is {run.status}.")
     name = f"pixelvyne-run-{run.id}"

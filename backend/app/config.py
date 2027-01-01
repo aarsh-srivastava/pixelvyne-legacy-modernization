@@ -51,6 +51,11 @@ class Settings(BaseSettings):
     TARGET_RUNNER_URL: SecretStr | None = None
     # pv_schema_owner (setup_target_roles.py --schema-owner): only for a run that creates the tables itself.
     TARGET_SCHEMA_OWNER_URL: SecretStr | None = None
+    # Who makes the target's tables in a live run (schema/migrator.py, docs/oracle-copy.md). Any other word stops
+    # the application; nothing else can turn "migrate" on, and it never falls back to "prepared".
+    #   prepared  somebody made them before; the run only checks them, never their data
+    #   migrate   the run creates them in an EMPTY target and copies the rows from the throwaway Oracle copy
+    PV_TARGET_PREPARATION: Literal["prepared", "migrate"] = "prepared"
     # Live runs execute the Oracle originals during tests, so they are allowed only against a
     # non-production copy of Oracle. The operator confirms ORACLE_DSN is such a copy by setting this.
     PV_ORACLE_NON_PRODUCTION: bool = False

@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 from collections.abc import Iterator, Mapping
+from typing import Any
 
 from app.contracts import ExecutionError, IRObject, MigrationInputError, ObjectIdCollisionError, TargetEnvironment
 from app.orchestration.dialect import Detection, ParsedSources, SourceRunner
@@ -75,11 +76,20 @@ class OracleDialect:
     # 4 ------------------------------------------------------------------ run on the source
     @contextlib.contextmanager
     def source_session(self, env: TargetEnvironment) -> Iterator[SourceRunner]:
+        from app.validation.oracle_runner import run_oracle
+
+        with self.source_connection(env) as conn:
+            def run(obj, case, watch_tables, objects=None):
+                return run_oracle(conn, obj, case, watch_tables, objects)
+            yield run
+
+    @contextlib.contextmanager
+    def source_connection(self, env: TargetEnvironment) -> Iterator[Any]:
+        """A connection to the throwaway copy, with the time limits; refused without the marker table."""
         driver = self.driver
         if driver is None:
             import oracledb as driver
         from app.orchestration.source_guard import require_disposable_copy
-        from app.validation.oracle_runner import run_oracle
 
         connect_seconds, call_ms = oracle_time_limits()
         with driver.connect(user=env.oracle_user, password=env.oracle_password.get_secret_value(),
@@ -87,9 +97,7 @@ class OracleDialect:
             conn.call_timeout = call_ms      # one round-trip; a hung call fails its test (never passes)
             require_disposable_copy(conn)    # before any code runs on this connection
 
-            def run(obj, case, watch_tables, objects=None):
-                return run_oracle(conn, obj, case, watch_tables, objects)
-            yield run
+            yield conn
 
     # 5 ------------------------------------------------------------------ classify errors
     def categorize(self, error: ExecutionError | None) -> str | None:

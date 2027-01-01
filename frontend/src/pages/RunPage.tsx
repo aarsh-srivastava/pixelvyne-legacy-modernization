@@ -4,7 +4,7 @@ import { useProjectName } from '../useProjectName'
 import { Badge, Empty, ErrorBox, Progress, Tabs } from '../components/ui'
 import { when } from '../format'
 import { href } from '../router'
-import { NOT_TESTED_LABEL, STATUS_ORDER, deployedWithoutTest, routeLabel, shortName, shownReason, shownUntested, statusLabel } from '../status'
+import { NOT_TESTED_LABEL, STATUS_ORDER, deployedWithoutTest, outcomeUnknown, routeLabel, shortName, shownReason, shownStatus, shownUntested, statusLabel } from '../status'
 import { FINISHED, type MigrationRun, type ObjectOutcome, type Run } from '../types'
 
 export const POLL_MS = 1500
@@ -37,10 +37,11 @@ export function RunPage({ runId, tab }: { runId: string; tab: string }) {
 
   if (!run) return <section><ErrorBox message={error} />{error ? null : <p className="muted">Loading…</p>}</section>
 
+  const unknown = outcomeUnknown(run.error, run.result?.problems)
   return (
     <section>
       <p className="crumbs"><a href={href.projects()}>Projects</a> / <a href={href.project(run.project_id)}>{projectName ?? 'project'}</a> / run</p>
-      <h1>Migration run <Badge status={run.status} /></h1>
+      <h1>Migration run <Badge status={shownStatus(run.status, run.result?.status, unknown)} /></h1>
       <ErrorBox message={error} />
       <dl className="facts">
         <div><dt>Started</dt><dd>{when(run.started_at ?? run.created_at)}</dd></div>
@@ -57,7 +58,9 @@ export function RunPage({ runId, tab }: { runId: string; tab: string }) {
       ) : null}
 
       {run.status === 'failed' || run.status === 'cancelled' ? (
-        <div className="card"><h2>The run {run.status}</h2><ErrorBox message={run.error ?? 'No reason was recorded.'} /></div>
+        <div className="card"><h2>{unknown ? 'The outcome is not known: look into the target before another run' : `The run ${run.status}`}</h2>
+          <ErrorBox message={run.error ?? 'No reason was recorded.'} />
+          {unknown ? <p><a className="button secondary" href={`${reportBase(run.id)}html`} download>Download report (HTML)</a></p> : null}</div>
       ) : null}
 
       {run.status === 'completed' && run.result ? <Result run={run} result={run.result} tab={tab} /> : null}
@@ -80,6 +83,12 @@ function Result({ run, result, tab }: { run: Run; result: MigrationRun; tab: str
       ) : null}
       {result.status === 'not_run' ? (
         <div className="card"><h2>The target was not ready: nothing was converted</h2>
+          <ul>{result.problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
+      ) : null}
+      {result.status === 'failed' ? (
+        <div className="card"><h2>{outcomeUnknown(null, result.problems)
+          ? 'It is not known whether the tables were migrated: look into the target before another run'
+          : 'The migration of the tables failed: nothing was converted'}</h2>
           <ul>{result.problems.map((p) => <li key={p}>{p}</li>)}</ul></div>
       ) : null}
       <div className="tiles">

@@ -74,7 +74,7 @@ export interface RunCreated {
   status: RunState
 }
 
-// ---- the contract's MigrationRun (0.8 to 0.10, the same fields here): only the fields the screens read
+// ---- the contract's MigrationRun (0.8 to 0.11, the same fields here): only the fields the screens read
 
 export type ObjectStatus = 'passed' | 'passed_needs_review' | 'needs_human' | 'not_converted' | 'error'
 
@@ -146,7 +146,7 @@ export interface Ticket {
 export interface MigrationRun {
   contract_version: string
   run_id: string
-  status: 'completed' | 'not_run'
+  status: 'completed' | 'not_run' | 'failed'     // failed: since contract 0.11
   oracle_answers: 'live' | 'recorded'
   engine: string
   objects: ObjectOutcome[]

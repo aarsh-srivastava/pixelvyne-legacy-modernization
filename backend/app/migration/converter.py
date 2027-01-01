@@ -116,6 +116,7 @@ from app.migration.plsql_translator import (
     translate_plsql,
 )
 from app.migration.postgres_deployer import DeployResult, DeployTarget, PostgresDeployer
+from app.migration.sequence_flow import generated_columns
 from app.migration.sql_translator import translate_sql
 
 ROUTINES = (ObjectType.FUNCTION, ObjectType.PROCEDURE, ObjectType.TRIGGER)
@@ -160,6 +161,7 @@ class OracleToPostgresConverter:
         self._quoted = quoted_case_names(objects)
         self._names = known_names(objects)
         self._columns = column_types(objects)
+        self._generated = generated_columns(objects)
 
     # --- the contract ------------------------------------------------------------------
 
@@ -204,7 +206,7 @@ class OracleToPostgresConverter:
         report = detect_features(obj.source_code, package=obj.package, packages=self._packages,
                                  names=self._names, columns=self._columns,
                                  references=[obj.object_id, *obj.depends_on],
-                                 unsupported=self._quoted)
+                                 unsupported=self._quoted, generated=self._generated)
         if report.handling is Handling.REVIEW:
             return self._result(obj, version, error=report.review_reason(), needs_review=True,
                                 failure="review_required")
