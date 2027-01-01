@@ -132,6 +132,27 @@ sequence numbers it draws are used up, on both databases.
 **Not shown by a run:** that the code in the Oracle copy is the code that was uploaded (only the names and
 kinds of objects are compared), and anything about another schema than the one migrated.
 
+## Known limits
+
+A `passed` object gave the same results in the tests that ran. **These cases are not covered, so `passed` does not rule them out:**
+
+- **A sequence number read back with a query.** The search for passed-on numbers is not complete. Code that runs
+  `SELECT id INTO v FROM t` and writes `v` to another table, or `INSERT INTO u SELECT id FROM t`, is not found and can end
+  `passed` today. Look at code that reads such a column before you rely on it.
+- **A trigger that renames `NEW`.** When a trigger with `REFERENCING NEW AS x` fills `:x.n` from a sequence, other code with
+  `RETURNING n INTO v` is not recognised as passing the number on. The rules convert neither of the two. With Gemini on
+  both can be converted, and that alone does not make them equivalent.
+- **SQL that is built when it runs.** The forms named above, Oracle's own packages, and calls with brackets to anything that is not
+  uploaded or known stop the object. That is no proof that every way to run such SQL is found. A function that is not uploaded
+  and is called without brackets (`v := run_it;`) is not seen before the tests, and not by them when no test reaches it.
+- **PostgreSQL settings** that are not checked: the list is in the next section.
+- **The moment around the commit.** When the outcome is not known, neither "it failed" nor "it is safe to run again" is meant.
+  Somebody has to look into the target first: it may hold everything.
+
+**What the payroll sample shows.** The complete run on a real Oracle (31 December 2026, commit `5001f4c`) has no disabled trigger,
+broken package, `IF NOT EXISTS`, `RETURNING`, `CURRVAL` or dynamic SQL. It shows that the rules for these leave the
+sample alone. It does not test them against Oracle.
+
 ## PostgreSQL settings
 
 A superuser can change how triggers and converted code run without touching a table: for the server, for all roles, a
