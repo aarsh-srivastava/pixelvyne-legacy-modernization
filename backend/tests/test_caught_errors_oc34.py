@@ -699,7 +699,7 @@ def test_the_payroll_package_with_a_type_declared_again_goes_to_review():
         text = files[name].replace("PACKAGE BODY payroll_pkg AS", f"PACKAGE BODY payroll_pkg AS\n  {subtype}")
         start = text.index("PROCEDURE close_month (p_pay_month IN DATE, p_total OUT NUMBER) IS", text.index("PACKAGE BODY"))
         end = text.index("END close_month;", start)
-        body = ("  x INTEGER;\n  BEGIN\n    UPDATE employees SET salary = salary + 1 WHERE emp_id = 1;\n    x := 9;\n"
+        body = ("  x INTEGER;\n  BEGIN\n    UPDATE employees SET base_salary = base_salary + 1 WHERE emp_id = 1;\n    x := 9;\n"
                 "  EXCEPTION WHEN OTHERS THEN p_total := -1;\n  ")
         files[name] = text[:text.index("\n", start) + 1] + body + text[end:]
         return routes_for(parse_sources(files))["procedure:legacy.payroll_pkg.close_month"]

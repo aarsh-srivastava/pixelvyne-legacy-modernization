@@ -43,6 +43,7 @@ from app.migration.allow_list import (
     UNRESOLVED,
 )
 from app.migration.private_calls import PackageInterface, package_interface, private_references
+from app.migration.bare_names import unknown_names, uploaded_columns
 from app.migration.sequence_flow import PASSED_ON, passed_on, passed_on_detail
 
 
@@ -643,7 +644,7 @@ def detect_features(
     _char_padding(masked, report, columns)
     _package_references(masked, report, package and package.lower(), packages)
     _package_options(masked, report, package and package.lower(), packages, references)
-    _unknown_constructs(masked, report, packages, names)
+    _unknown_constructs(masked, report, packages, names, package)
     _member_calls(masked, report, package and package.lower(), packages, names, columns)
     _caught_errors(masked, report, effects, package, source)
     if references is not None:
@@ -1091,19 +1092,23 @@ class KnownNames(set):
 
     standalone: frozenset[str] = frozenset()
     others: frozenset[str] = frozenset()
+    #: The columns of the upload's tables and views (bare_names.uploaded_columns); None: not worked out, so no bare name is judged.
+    columns: frozenset[str] | None = None
+    schemas: frozenset[str] = frozenset()
 
 
 def known_names(objects: Iterable) -> KnownNames:
-    """Lower-case names an object's code may call or use: every uploaded object's name,
+    """Lower-case names an object's code may call or use, and the upload's columns: every uploaded object's name,
     each package member as ``pkg.member`` and bare ``member``, and the schemas. Routines and
     packages of another schema than the upload's are left out: deployed code cannot call them."""
     from app.schema.schema_map import upload_schema
 
-    upload = upload_schema()
-    found, standalone, others = KnownNames(), set(), set()
+    objects, upload = list(objects), upload_schema()
+    found, standalone, others, schemas = KnownNames(), set(), set(), set()
     for obj in objects:
         schema = obj.object_id.split(":", 1)[1].split(".")[0].lower()
         found.add(schema)
+        schemas.add(schema)
         kind = getattr(obj.type, "value", obj.type)
         if schema != upload and kind in ("function", "procedure", "package"):
             continue        # not callable from the deployed (upload schema) code: multi-schema uploads
@@ -1113,6 +1118,7 @@ def known_names(objects: Iterable) -> KnownNames:
         elif kind != "trigger":
             (standalone if kind in ("function", "procedure") else others).add(obj.name.lower())
     found.standalone, found.others = frozenset(standalone), frozenset(others)
+    found.schemas, found.columns = frozenset(schemas), uploaded_columns(objects)
     return found
 
 
@@ -1212,7 +1218,8 @@ _PATTERN_FUNCTIONS = re.compile(
 
 
 def _unknown_constructs(
-    masked: str, report: FeatureReport, packages: Mapping[str, PackageSymbols], names: Iterable[str] | None
+    masked: str, report: FeatureReport, packages: Mapping[str, PackageSymbols], names: Iterable[str] | None,
+    package: str | None = None,
 ) -> None:
     """UNKNOWN_CONSTRUCT for reserved words, calls and attributes that are not allow-listed."""
     # Names compare the way Oracle compares them: unquoted names fold to upper case, quoted
@@ -1273,6 +1280,17 @@ def _unknown_constructs(
             or upper in known or upper in declared
         ):
             unknown(match.start(), f"{upper}(", f"function {upper} is not on the allow-list")
+
+    columns = getattr(names, "columns", None)
+    if columns is not None:
+        uploaded = columns | names.standalone | names.others | names.schemas | {k.lower() for k in packages}
+        own = packages.get((package or "").lower())
+        if own is not None:                  # what its package declares outside the members
+            uploaded |= {v.lower() for v in own.variables} | {m.lower() for m in own.members}
+            uploaded |= {w.strip('"').lower() for d in own.other_declarations for w in d.split()}
+        for name, position in unknown_names(masked, uploaded):
+            unknown(position, name, f"{name} is no variable, column or uploaded routine: it can be a function that is called without "
+                                    "brackets, and nothing says what it does")
 
     for match in re.finditer(r"([A-Za-z_][\w$#]*)\s*%\s*([A-Za-z_]+)", masked):
         prefix, attribute = match.group(1).upper(), match.group(2).upper()

@@ -372,7 +372,8 @@ def test_functions_that_call_each_other_are_not_understood(second):
     text = package(stmt="x := one;") + (
         "CREATE FUNCTION one RETURN NUMBER IS BEGIN RETURN two; END;\n/\n"
         f"CREATE FUNCTION two RETURN NUMBER IS BEGIN {second} END;\n/\n") + CALLER
-    result = run({"a.sql": text})
+    stops = {"function:legacy.two"} if "nope" in second else set()       # a name that nothing explains has no rule
+    result = run({"a.sql": text}, stages=Unsupported(stops, "unsupported"))
     assert statuses(result)[GOOD] == statuses(result)["procedure:legacy.caller"] == "not_converted"
 
 
