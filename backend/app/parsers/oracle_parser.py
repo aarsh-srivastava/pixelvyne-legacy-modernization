@@ -2048,6 +2048,10 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
             kind = get_object_kind(match)
             name = normalize_name(match.group("name"))
             line = _line_at(statement, match.start(), first_line)
+            if match.group("guard") and kind.startswith("PACKAGE"):
+                # stricter than for the other kinds until a package made this way was compared with Oracle
+                refused.append(f"{filename} line {line}: PixelVyne cannot read CREATE {kind} IF NOT EXISTS yet. Remove "
+                               "IF NOT EXISTS from the statement and upload the file again")
 
             written = match.group("schema")
             canonical = oracle_canonical(written) if written is not None else UPLOAD_SCHEMA
