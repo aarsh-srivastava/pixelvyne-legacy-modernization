@@ -40,6 +40,7 @@ from app.migration.allow_list import (
     SYNTAX_WORDS,
     UNRESOLVED,
 )
+from app.migration.private_calls import PackageInterface, package_interface, private_references
 from app.migration.sequence_flow import PASSED_ON, passed_on, passed_on_detail
 
 
@@ -275,6 +276,7 @@ class PackageSymbols:
     members: frozenset[str]
     other_declarations: tuple[str, ...] = ()  # TYPE, CURSOR, EXCEPTION ... at package level
     invoker_rights: bool = False              # AUTHID CURRENT_USER: names resolve in the caller's schema
+    interface: PackageInterface | None = None  # what code outside may use (None: not known, built by hand)
 
 
 # The package's own schema (hr.pay_pkg, in a multi-schema upload) is not part of its name.
@@ -377,7 +379,8 @@ def analyze_package(source: str, other_sources: Iterable[str] = ()) -> PackageSy
                 assigned=assigned,
             )
     return PackageSymbols(name, variables, members, tuple(other_declarations),
-                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)))
+                          invoker_rights=bool(_INVOKER_RIGHTS.search(masked)),
+                          interface=package_interface(masked))
 
 
 def literal_value(source: str, package: PackageSymbols, variable: str) -> str:
@@ -1253,6 +1256,18 @@ def _recognised_at(report: FeatureReport, word: str) -> bool:
     )
 
 
+def _private_references(
+    masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols]
+) -> None:
+    """OC-40: a private package member used from outside the package (PLS-00302 in Oracle)."""
+    from app.schema.schema_map import upload_schema
+
+    variables = {name: frozenset(v.upper() for v in pkg.variables) for name, pkg in packages.items()}
+    interfaces = {name: pkg.interface for name, pkg in packages.items()}
+    for found in private_references(masked, own, interfaces, variables, upload_schema()):
+        report.add("PRIVATE_PACKAGE_MEMBER", Handling.REVIEW, found.detail, line_of(masked, found.start), found.name)
+
+
 def _package_references(
     masked: str, report: FeatureReport, own: str | None, packages: Mapping[str, PackageSymbols]
 ) -> None:
@@ -1274,6 +1289,8 @@ def _package_references(
         pkg = packages.get(match.group(1).lower())
         if pkg:
             classify(pkg, match.group(2).lower(), "reference to")
+
+    _private_references(masked, report, own, packages)
 
     if own and own in packages:
         pkg = packages[own]
