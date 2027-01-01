@@ -38,9 +38,10 @@ _CURSOR = re.compile(r"\bCURSOR\s+([\w$#]+)\s*(?:\([^;]*?\)\s*)?(?:RETURN\s+[\w$
 _VIEW_COLUMNS = re.compile(r"\bVIEW\s+[\w$#.]+\s*\(", re.I)
 
 _SELECT = re.compile(r"(?<![\w$#])SELECT(?![\w$#])", re.I)
-#: What ends the list of tables of a query or statement. JOIN and ON do not: another table can follow a comma.
+#: What ends the list of tables of a query or statement. JOIN and ON do not, and neither does a CASE in an
+#: ON clause: another table can follow a comma.
 _ENDS_TABLES = {"SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "SET", "VALUES", "RETURNING", "UNION", "MINUS",
-                "INTERSECT", "FETCH", "WHEN", "THEN", "LOOP", "BEGIN", "MODEL", "FOR", "INTO"}
+                "INTERSECT", "FETCH", "LOOP", "BEGIN", "MODEL", "FOR", "INTO"}
 #: Between a table and its alias: FROM a PARTITION (p1) x, FROM a SAMPLE BLOCK (10) SEED (1) x
 _TABLE_PART = {"PARTITION", "SUBPARTITION", "SAMPLE", "BLOCK", "SEED"}
 

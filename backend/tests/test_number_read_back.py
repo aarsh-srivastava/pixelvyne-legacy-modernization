@@ -53,6 +53,7 @@ def _read(*code: str) -> dict[str, str]:
     "SELECT y.id INTO v FROM (SELECT MAX(n) q FROM plain) x, a y WHERE y.n = x.q;",
     "SELECT y.id INTO v FROM plain x JOIN plain w ON w.id = x.id, a y;", "SELECT y.id INTO v FROM plain x JOIN plain w USING (id), a y;",
     "SELECT y.id INTO v FROM plain x JOIN plain w ON (w.id = x.id AND w.n IN (1, 2)), plain z, a y;",
+    "SELECT y.id INTO v FROM plain x JOIN plain w ON w.id = CASE WHEN x.id = 1 THEN 1 ELSE 2 END, a y WHERE y.n = 1;",
     "FOR r IN (SELECT y.id FROM (SELECT 1 q FROM plain) x, a y) LOOP INSERT INTO b (id) VALUES (r.id); END LOOP;",
     "INSERT INTO b (id) SELECT y.id FROM (SELECT 1 q FROM plain) x, a y;", "SELECT id INTO v FROM (a);", "SELECT y.id INTO v FROM (a) y;",
     "SELECT y.id INTO v FROM ((a)) y;", "SELECT y.id INTO v FROM (plain x JOIN a y ON x.id = y.n);",
