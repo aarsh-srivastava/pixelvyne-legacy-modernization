@@ -14,7 +14,9 @@ Safety rules of the live engine (Aarsh's decisions of 10 Dec):
   sequence draws, autonomous transactions and outside effects are not), so a live run is refused
   unless the operator confirms with ``PV_ORACLE_NON_PRODUCTION=true`` that ORACLE_DSN is a copy.
   The worker and scripts/migrate.py both refuse without it. It is a fail-closed confirmation by the
-  operator, not a check of the database's identity.
+  operator, not a check of the database's identity. The database's side: the connected schema must own
+  the marker table PV_DISPOSABLE_COPY (source_guard.py), checked on the connection that runs the
+  tests before anything runs on it or is deployed to the target.
 * **Restricted roles only.** TARGET_DEPLOYER_URL and TARGET_RUNNER_URL; no admin connection. The
   target is prepared beforehand (setup_target_roles.py, the tables): if it is not, the engine's own
   schema check reports it and nothing is deployed.

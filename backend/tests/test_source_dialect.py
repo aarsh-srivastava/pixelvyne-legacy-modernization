@@ -42,6 +42,7 @@ from app.contracts.readiness import ReadinessObject
 from app.orchestration.dialect import Detection, ParsedSources, SourceDialect, dialect_for
 from app.orchestration.oracle_dialect import ORACLE, OracleDialect
 from app.orchestration.pipeline import PipelineEngine, analyse
+from tests.marked_oracle import MarkerCursor
 from tests.test_pipeline_engine import SAMPLE
 
 ADMIN_URL = os.getenv("PV_TEST_ADMIN_URL", "postgresql://sandbox:sandbox@localhost:5433/postgres")
@@ -112,6 +113,9 @@ def test_the_oracle_session_connects_with_the_environment_and_closes():
         def __setattr__(self, name, value):
             seen[name] = value
 
+        def cursor(self):
+            return MarkerCursor()
+
     class Driver:
         @staticmethod
         def connect(**kw):
@@ -125,6 +129,34 @@ def test_the_oracle_session_connects_with_the_environment_and_closes():
     # P0: a 10 s connect limit and a 60 s limit on every round-trip (python-oracledb units: s, ms)
     assert seen == {"user": "u", "password": "p", "dsn": "db:1521/X", "tcp_connect_timeout": 10,
                     "call_timeout": 60_000, "closed": True}
+
+
+def test_a_source_without_the_marker_is_refused_before_anything_runs_on_it(monkeypatch):
+    """The operator's word is not enough: one wrong ORACLE_DSN would run the code on production."""
+    from app.orchestration.live_engine import LiveRunRefused
+    from app.orchestration.source_guard import NOT_DISPOSABLE
+
+    closed = []
+
+    class Conn:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            closed.append(True)
+
+        def cursor(self):
+            return MarkerCursor(marked=False)       # any other statement fails its assertion
+
+    class Driver:
+        connect = staticmethod(lambda **kw: Conn())
+
+    env = TargetEnvironment(oracle_dsn="db:1521/X", oracle_user="u", oracle_password="p",
+                            deployer_url="postgresql://d:d@h/t", runner_url="postgresql://r:r@h/t", database_name="t")
+    with pytest.raises(LiveRunRefused) as refused:
+        with OracleDialect(driver=Driver).source_session(env):
+            pytest.fail("a session was given")
+    assert str(refused.value) == NOT_DISPOSABLE and closed == [True]
 
 
 def test_migrate_cli_accepts_only_the_oracle_dialect():

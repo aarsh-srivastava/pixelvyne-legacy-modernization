@@ -59,6 +59,10 @@ The worker can run the real pipeline instead of the demo: `PV_ENGINE=live` in `d
   code does outside the database are not. `ORACLE_DSN` must point to a copy of the customer's
   Oracle, never to production. `PV_ORACLE_NON_PRODUCTION=true` is your confirmation of that; live
   runs are refused without it.
+* **Mark the copy.** The schema of `ORACLE_USER` must also hold a table named `PV_DISPOSABLE_COPY`,
+  or the run is refused before it runs or deploys anything. `scripts/seed_oracle.py` creates it for the
+  sample. On another copy, create it by hand as that user, after checking that it really is a copy:
+  `CREATE TABLE pv_disposable_copy (note VARCHAR2(200))`. Never create it in a production database.
 * **Prepare the target first.** Create `pv_deployer` and `pv_runner` with
   `scripts/setup_target_roles.py`, and the tables the code needs (until M3 creates them). Set
   `TARGET_DEPLOYER_URL`, `TARGET_RUNNER_URL` and `TARGET_DATABASE_NAME`. If tables are missing,
