@@ -42,6 +42,7 @@ from app.contracts import (
     TicketLocation,
     parse_object_id,
 )
+from app.migration.caught_errors import RoutineEffects
 from app.migration.features import (
     OUTSIDE_SCHEMA_MAP,
     QUOTED_NAME,
@@ -133,9 +134,10 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
     names = known_names(objects)
     columns = column_types(objects)
     unsupported, generated = quoted_case_names(objects), generated_columns(objects)
+    effects = RoutineEffects(objects)
     return {o.object_id: detect_features(o.source_code, package=o.package, packages=packages, names=names,
                                          columns=columns, references=[o.object_id, *o.depends_on],
-                                         unsupported=unsupported, generated=generated)
+                                         unsupported=unsupported, effects=effects, generated=generated)
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
 
 
