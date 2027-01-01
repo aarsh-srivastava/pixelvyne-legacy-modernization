@@ -50,6 +50,17 @@ def _read(*code: str) -> dict[str, str]:
     "MERGE INTO b USING a t ON (b.n = t.n) WHEN MATCHED THEN UPDATE SET b.a_id = t.id;",
     "SELECT CASE WHEN n = 1 THEN 0 ELSE id END INTO v FROM a;", "IF x = 1 THEN SELECT id INTO v FROM a; END IF;",
     "SELECT q.num INTO v FROM (SELECT id num FROM a) q;", "SELECT id INTO v FROM plain, a;", "OPEN c FOR SELECT id FROM a;",
+    "SELECT y.id INTO v FROM (SELECT MAX(n) q FROM plain) x, a y WHERE y.n = x.q;",
+    "SELECT y.id INTO v FROM plain x JOIN plain w ON w.id = x.id, a y;", "SELECT y.id INTO v FROM plain x JOIN plain w USING (id), a y;",
+    "SELECT y.id INTO v FROM plain x JOIN plain w ON (w.id = x.id AND w.n IN (1, 2)), plain z, a y;",
+    "FOR r IN (SELECT y.id FROM (SELECT 1 q FROM plain) x, a y) LOOP INSERT INTO b (id) VALUES (r.id); END LOOP;",
+    "INSERT INTO b (id) SELECT y.id FROM (SELECT 1 q FROM plain) x, a y;", "SELECT id INTO v FROM (a);", "SELECT y.id INTO v FROM (a) y;",
+    "SELECT y.id INTO v FROM ((a)) y;", "SELECT y.id INTO v FROM (plain x JOIN a y ON x.id = y.n);",
+    "SELECT y.id INTO v FROM (plain x JOIN plain z ON x.id = z.n) JOIN a y ON y.n = x.n;", "SELECT y.id INTO v FROM ONLY (a) y;",
+    "SELECT y.id INTO v FROM a SAMPLE (10) y;", "SELECT y.id INTO v FROM a SAMPLE BLOCK (10) SEED (1) y;",
+    "SELECT y.id INTO v FROM a PARTITION (p1) y;", "SELECT y.id INTO v FROM plain PARTITION (p1) x, a y;",
+    "MERGE INTO a USING plain q ON (a.n = q.n) WHEN MATCHED THEN UPDATE SET a.n = a.id;", "DELETE a WHERE n = 1 RETURNING id INTO v;",
+    "DELETE a y WHERE y.n = 1 RETURNING y.id INTO v;", "SELECT CONNECT_BY_ROOT id INTO v FROM a CONNECT BY PRIOR id = n;",
 ])
 def test_a_number_that_is_read_back_is_found(body):
     assert _read(PROC % body) == {"p": "a.id"}
@@ -64,7 +75,9 @@ def test_a_number_that_is_read_back_is_found(body):
     "SELECT id INTO v FROM plain;",
     "INSERT INTO a (id, n) VALUES (s.NEXTVAL, x);", "INSERT INTO a (id, n) SELECT s.NEXTVAL, id FROM plain;",
     "INSERT INTO a (id, n) SELECT s.NEXTVAL, n FROM b;",
-    "UPDATE a SET id = s.NEXTVAL, n = 1;", "SELECT b.id INTO v FROM a, b;", "SELECT n id INTO v FROM a;", "SELECT n AS id INTO v FROM a;",
+    "UPDATE a SET id = s.NEXTVAL, n = 1;", "SELECT b.id INTO v FROM a, b;",
+    "SELECT x.id INTO v FROM plain x JOIN a y ON y.id = x.id, b;",
+    "SELECT x.id INTO v FROM (plain) x, a y;", "SELECT n id INTO v FROM a;", "SELECT n AS id INTO v FROM a;",
     "SELECT CASE WHEN id = 1 THEN n ELSE 0 END INTO v FROM a;", "UPDATE a SET n = 2 RETURNING n INTO v;",
     "v := x; -- SELECT id INTO v FROM a",
     "INSERT INTO b (id) VALUES (x);",
@@ -95,6 +108,10 @@ def test_the_old_value_in_a_trigger(body, taken, head, name):
     (VIEW + "CREATE VIEW v_b AS SELECT num + 1 more FROM v_a;\n/\n", "SELECT more INTO v FROM v_b;", "v_b.more"),
     ("CREATE VIEW v_a (k, num) AS SELECT n, id FROM a;\n/\n", "SELECT num INTO v FROM v_a;", "v_a.num"),
     ("CREATE VIEW v_a AS SELECT * FROM a;\n/\n", "SELECT id INTO v FROM v_a;", "v_a.id"),
+    ("CREATE VIEW v_a AS SELECT n FROM plain UNION SELECT id FROM a;\n/\n", "SELECT n INTO v FROM v_a;", "v_a.n"),
+    ("CREATE VIEW v_a AS SELECT q.num k FROM (SELECT id num FROM a) q;\n/\n", "SELECT k INTO v FROM v_a;", "v_a.k"),
+    ("CREATE VIEW v_a AS WITH q AS (SELECT id num FROM a) SELECT num k FROM q;\n/\n", "SELECT k INTO v FROM v_a;", "v_a.k"),
+    ("CREATE VIEW v_a AS SELECT y.id FROM (SELECT 1 q FROM plain) x, a y;\n/\n", "SELECT id INTO v FROM v_a;", "v_a.id"),
 ])
 def test_through_a_view(view, body, found):
     """The view stores nothing and gets no sign-off; the code that takes the number from it does."""

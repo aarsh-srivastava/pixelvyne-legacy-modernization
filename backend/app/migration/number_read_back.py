@@ -37,6 +37,13 @@ _OLD_AS = re.compile(r"\bREFERENCING\s(?:(?!\sFOR\s|;).)*?\bOLD\s+(?:AS\s+)?([\w
 _CURSOR = re.compile(r"\bCURSOR\s+([\w$#]+)\s*(?:\([^;]*?\)\s*)?(?:RETURN\s+[\w$#.%]+\s+)?IS\b([^;]*);", re.I)
 _VIEW_COLUMNS = re.compile(r"\bVIEW\s+[\w$#.]+\s*\(", re.I)
 
+_SELECT = re.compile(r"(?<![\w$#])SELECT(?![\w$#])", re.I)
+#: What ends the list of tables of a query or statement. JOIN and ON do not: another table can follow a comma.
+_ENDS_TABLES = {"SELECT", "WHERE", "GROUP", "HAVING", "ORDER", "CONNECT", "START", "SET", "VALUES", "RETURNING", "UNION", "MINUS",
+                "INTERSECT", "FETCH", "WHEN", "THEN", "LOOP", "BEGIN", "MODEL", "FOR", "INTO"}
+#: Between a table and its alias: FROM a PARTITION (p1) x, FROM a SAMPLE BLOCK (10) SEED (1) x
+_TABLE_PART = {"PARTITION", "SUBPARTITION", "SAMPLE", "BLOCK", "SEED"}
+
 
 def read_back(objects: Iterable) -> dict[str, str]:
     """{routine or trigger id: the columns whose numbers it reads back, in words}."""
@@ -60,8 +67,8 @@ def read_back(objects: Iterable) -> dict[str, str]:
         for view in views:
             text = code[view.object_id]
             shown = {name for _, name in _taken(text, numbers)}
-            if shown and _VIEW_COLUMNS.search(text):
-                shown = {"*"}                    # renamed by position: any column of it can be the number
+            if shown and (_VIEW_COLUMNS.search(text) or len(_SELECT.findall(text)) > 1):
+                shown = {"*"}                    # named by position, by another UNION branch or by an outer query: any column of it
             if shown:
                 numbers.setdefault(key_of_object(view.object_id), set()).update(shown)
         if numbers == before:
@@ -115,33 +122,66 @@ def _sources(tokens: list[str]) -> dict[str, str]:
     from app.validation.table_names import key_of_reference
 
     found: dict[str, str] = {}
+    listing = expected = False                  # inside a list of tables; a table stands next
+    outside: list[tuple[bool, bool]] = []       # the same for the code around each open bracket, and whether it holds a table
+    last: str | None = None                     # the table that was read last
     at = 0
     while at < len(tokens):
-        word = tokens[at].upper()
+        token, word = tokens[at], tokens[at].upper()
         before = tokens[at - 1].upper() if at else ""
-        starts = (word in ("FROM", "JOIN", "USING") or word == "UPDATE" and before != "FOR"
-                  or word == "INTO" and before in ("MERGE", "INSERT"))
         at += 1
-        while starts and at < len(tokens):
-            if tokens[at] == "(" or not _NAME.match(tokens[at]):
-                break                                       # a subquery: its own FROM is found too
+        if token == "(":
+            outside.append((listing, expected))
+            listing, last = expected, None
+        elif token == ")":
+            in_brackets = last if listing else None             # FROM (a) x
+            listing, held = outside.pop() if outside else (False, False)
+            expected = False
+            if held and in_brackets and (alias := _alias(tokens, at)):
+                found[alias] = in_brackets
+        elif token == ",":
+            expected = listing
+        elif word in ("FROM", "JOIN", "USING", "DELETE") or word == "UPDATE" and before != "FOR" or word == "INTO" and before == "MERGE":
+            listing = expected = True
+        elif word == "INTO" and before == "INSERT" or expected and _NAME.match(token) and word not in _ENDS_TABLES | {"ONLY", "LATERAL"}:
+            target = word == "INTO" and before == "INSERT"
+            listing, expected = listing and not target, False
+            at -= not target
+            if at >= len(tokens) or not _NAME.match(tokens[at]):
+                continue
             parts = [tokens[at]]
             at += 1
             while at + 1 < len(tokens) and tokens[at] == ".":
                 parts.append(tokens[at + 1])
                 at += 2
-            key = key_of_reference(".".join(parts))
-            if at < len(tokens) and tokens[at].upper() == "AS":
+            while at < len(tokens) and tokens[at].upper() in _TABLE_PART:
                 at += 1
-            alias = tokens[at] if at < len(tokens) and _NAME.match(tokens[at]) and tokens[at].upper() not in _END_OF_SOURCE else None
-            target = word == "INTO" and before == "INSERT"
-            for name in {parts[-1].lower(), (alias or parts[-1]).lower()}:
+                if at < len(tokens) and tokens[at] == "(":
+                    at = _closed(tokens, at)
+            key = last = key_of_reference(".".join(parts))
+            for name in {parts[-1].lower(), _alias(tokens, at) or parts[-1].lower()}:
                 found[name] = f"into {key}" if target and name not in found else found.get(name, key) if target else key
-            at += alias is not None
-            if at >= len(tokens) or tokens[at] != ",":
-                break
-            at += 1
+        elif word in _ENDS_TABLES:
+            listing = expected = False
     return found
+
+
+def _alias(tokens: list[str], at: int) -> str | None:
+    """The alias that stands at ``at``, after a table."""
+    if at < len(tokens) and tokens[at].upper() == "AS":
+        at += 1
+    named = at < len(tokens) and _NAME.match(tokens[at]) and tokens[at].upper() not in _END_OF_SOURCE
+    return tokens[at].lower() if named else None
+
+
+def _closed(tokens: list[str], at: int) -> int:
+    """The position after the bracket that opens at ``at`` is closed."""
+    depth = 0
+    for end in range(at, len(tokens)):
+        depth += (tokens[end] == "(") - (tokens[end] == ")")
+        if not depth:
+            return end + 1
+    return len(tokens)
 
 
 def _taken(text: str, numbers: Mapping[str, set[str]]) -> set[tuple[str, str]]:
@@ -225,7 +265,8 @@ def _in_statement(tokens: list[str], sources: Mapping[str, str], into: Mapping[s
 
 def _is_alias(before: str, following: str) -> bool:
     return (before == ")" or bool(_NAME.match(before)) and before not in ("SELECT", "DISTINCT", "UNIQUE", "ALL", "PRIOR", "RETURNING",
-                                                                       "THEN", "ELSE", "WHEN", "SET", "VALUES", "CASE", "RETURN")
+                                                                       "THEN", "ELSE", "WHEN", "SET", "VALUES", "CASE", "RETURN",
+                                                                       "CONNECT_BY_ROOT")
             ) and following in (",", "FROM", "INTO", "BULK", "")
 
 
