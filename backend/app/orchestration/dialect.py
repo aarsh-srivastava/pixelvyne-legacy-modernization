@@ -81,6 +81,8 @@ class Detection:
     later_keys: tuple[tuple[Any, str], ...] = ()
     #: table id -> its unique keys that PostgreSQL checks in another way, in words: the same limit as ``changed``.
     looser_keys: Mapping[str, str] = field(default_factory=dict)
+    #: routine or trigger id -> the columns whose sequence numbers it reads back: the same limit as ``changed``.
+    read_back: Mapping[str, str] = field(default_factory=dict)
     reach: Any = None                      # parsers.dependency_analyzer.DependencyGraph
 
 

@@ -113,8 +113,14 @@ sequence needs a sign-off. This says that future numbers are safe, not which one
 object stops for a person, with everything that depends on it, on a prepared target too. It is found in: `NEXTVAL` in
 a variable or a `RETURN`; any `CURRVAL`; `INSERT ALL`; an argument of a function that is not a known built-in;
 `RETURNING ... INTO` in a statement with `NEXTVAL` or of a column that a trigger or a default fills in that statement; and a trigger
-that reads or changes `:NEW.id` of such a column. Not found: a number that the code reads back from a table with a
-query (`SELECT id INTO v FROM t`).
+that reads or changes `:NEW.id` of such a column, also when the trigger gives `NEW` another name.
+
+**A number that the code reads back from a table** (`SELECT id INTO v FROM t`) can reach another table too. That is common and
+mostly harmless, so the object is converted and tested, but it and everything that depends on it ends `passed_needs_review`
+at best. It is found in the select list of a query (`SELECT INTO`, a cursor, a `FOR` loop, `INSERT ... SELECT`, a subquery, `*`), in
+what `UPDATE` or `MERGE` writes, in `RETURNING`, as `:OLD.id` in a trigger, and through a view. A column that is only
+compared, sorted or counted does not count. Only columns that the upload shows a sequence to fill are known, and a number is
+not followed from the second table into a third.
 
 **One sequence twice in one statement** (`VALUES (s.NEXTVAL, s.NEXTVAL)`, defaults of the table included) stops the
 object too: Oracle gives a row the same number each time, PostgreSQL a new one each time, and the tests leave such
