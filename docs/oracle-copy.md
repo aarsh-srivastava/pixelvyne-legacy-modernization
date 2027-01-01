@@ -142,8 +142,9 @@ A `passed` object gave the same results in the tests that ran. **These cases are
 - **A trigger that renames `NEW`.** `REFERENCING NEW AS x` with `:x.n` filled from a sequence counts like `:NEW.n`, so other code
   with `RETURNING n INTO v` stops. That both could be converted, by Gemini too, would not make them equivalent.
 - **SQL that is built when it runs.** The forms named above, Oracle's own packages, calls to anything that is not uploaded
-  or known, and names that nothing in the upload explains (`v := run_it;`) stop the object. That is no proof that every way to run
-  such SQL is found. A missing function that is called like an uploaded column, or like something declared in the same object, is not seen.
+  or known, and names that nothing in the upload explains (`v := run_it;`) stop the object. `DBMS_OUTPUT` is the exception: it only writes
+  text, and with Gemini on code that uses it can be converted. None of this is proof that every way to run such SQL is found. A
+  missing function that is called like an uploaded column, or like something declared in the same object, is not seen.
 - **PostgreSQL settings** that are not checked: the list is in the next section.
 - **The moment around the commit.** When the outcome is not known, neither "it failed" nor "it is safe to run again" is meant.
   Somebody has to look into the target first: it may hold everything.
