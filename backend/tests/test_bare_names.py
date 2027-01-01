@@ -48,13 +48,19 @@ UNKNOWN = [
     "SELECT MAX(id) INTO v FROM emp GROUP BY run_it;", "UPDATE emp SET name = run_it WHERE id = 1;",
     "INSERT INTO emp (id) VALUES (run_it);", "DELETE FROM emp WHERE id IN (run_it, 1);", "RETURN run_it;",
     "v := CASE WHEN p = 1 THEN run_it ELSE 0 END;", "v := CASE run_it WHEN 1 THEN 1 END;", "EXIT_IT;",
+    "v := legacy.run_it;", "SELECT legacy.run_it INTO v FROM dual;", "v := legacy.pkg.run_it;", "legacy.run_it;",
+    "FOR i IN REVERSE run_it..3 LOOP v := i; END LOOP;", "SELECT COUNT(ALL run_it) INTO v FROM emp;",
+    "SELECT EXTRACT(YEAR FROM run_it) INTO v FROM emp;", "v := LENGTH(TRIM('x' FROM run_it));", "v := LENGTH(TRIM(BOTH 'x' FROM run_it));",
+    "INSERT INTO emp VALUES run_it;", "SELECT id INTO v FROM emp START WITH run_it = 1 CONNECT BY PRIOR id = dept_id;",
+    "SELECT CONNECT_BY_ROOT run_it INTO v FROM emp CONNECT BY PRIOR id = dept_id;",
+    "SELECT id INTO v FROM emp FETCH FIRST run_it ROWS ONLY;",
     'v := "RUN_IT";', "FOR r IN (SELECT id FROM emp ORDER BY run_it) LOOP v := r.id; END LOOP;",
 ]
 
 
 @pytest.mark.parametrize("body", UNKNOWN)
 def test_a_name_that_nothing_explains_is_found(body):
-    found = _findings(_f(body))
+    found = _findings(OTHERS + _f(body))
     assert len(found) == 1 and "called without brackets" in found[0]
 
 
@@ -72,6 +78,12 @@ def test_in_a_declaration_a_view_and_a_trigger():
 
 KNOWN = [
     "v := p;", "v := emp_seq.NEXTVAL;", "v := other;", "other_proc;", "v := pkg.g;", "v := pkg.member;", "v := legacy.other;",
+    "v := legacy.pkg.g;",
+    "v := legacy.pkg.member; legacy.other_proc; v := legacy.emp_seq.NEXTVAL; v := legacy.f(1);", "DBMS_OUTPUT.NEW_LINE;",
+    "SELECT legacy.emp.id INTO v FROM legacy.emp, legacy.dept;", "INSERT INTO emp VALUES rs(1);", "INSERT INTO emp VALUES rec;",
+    "SELECT CONNECT_BY_ROOT id, LEVEL INTO v, v FROM emp START WITH id = 1 CONNECT BY PRIOR id = dept_id;",
+    "FOR i IN REVERSE 1..p LOOP v := i; END LOOP;", "SELECT id INTO v FROM emp ORDER BY id FETCH FIRST 1 ROWS ONLY;",
+    "SELECT EXTRACT(MONTH FROM hired), COUNT(DISTINCT id), COUNT(ALL id) INTO v, v, v FROM emp WHERE id IN (SELECT 1 FROM dept);",
     "SELECT COUNT(*) INTO v FROM emp e, dept d WHERE e.dept_id = d.id;",
     "SELECT e.id INTO v FROM (emp e JOIN dept d ON d.id = e.dept_id);",
     'SELECT e.id INTO v FROM"DEPT"d JOIN"EMP"e ON d.id = e.dept_id;', "DELETE emp e WHERE e.id = 1;", "UPDATE emp e SET e.name = 'x';",
@@ -129,14 +141,17 @@ def test_a_package_knows_its_own_names_and_others_only_its_qualified_ones():
     assert _findings(OTHERS + _f("v := member;"))
 
 
-@pytest.mark.parametrize("sample", ["oracle", "multi_schema", "oracle_orders"])
-def test_the_samples_have_no_such_name(sample):
+@pytest.mark.parametrize("sample, found", [
+    ("oracle", []), ("oracle_orders", []),
+    ("multi_schema", ["hr.headcount"]),           # a function of another schema: the call stopped before this rule too
+])
+def test_no_name_in_the_samples_stops_an_object_that_did_not_stop_before(sample, found):
     root = Path(__file__).resolve().parents[2] / "samples" / sample
     files = [SourceFile.of(p.name, p.read_text()) for p in sorted(root.rglob("*.sql")) if "postgres_target" not in p.parts]
     with schema_map_in_use({"legacy": "public", "hr": "hr", "finance": "finance"}):
         reports = feature_reports(analyse(files).objects)
     assert reports
-    assert [f.detail for r in reports.values() for f in r.findings if "is no variable" in f.detail] == []
+    assert [f.detail.split()[0] for r in reports.values() for f in r.findings if "is no variable" in f.detail] == found
 
 
 class RealRules(FakeStages):

@@ -1288,9 +1288,13 @@ def _unknown_constructs(
         if own is not None:                  # what its package declares outside the members
             uploaded |= {v.lower() for v in own.variables} | {m.lower() for m in own.members}
             uploaded |= {w.strip('"').lower() for d in own.other_declarations for w in d.split()}
-        for name, position in unknown_names(masked, uploaded):
-            unknown(position, name, f"{name} is no variable, column or uploaded routine: it can be a function that is called without "
-                                    "brackets, and nothing says what it does")
+        inside: dict[str, set[str] | None] = dict.fromkeys(names.standalone | names.others)
+        for key, symbols in packages.items():
+            inside[key.lower()] = {v.lower() for v in symbols.variables} | {m.lower() for m in symbols.members} | {
+                w.strip('"').lower() for d in symbols.other_declarations for w in d.split()}
+        for name, position in unknown_names(masked, uploaded, names.schemas, inside):
+            unknown(position, name, f"{name} is no variable, column or uploaded routine that this code can call: it can be a "
+                                    "function that is called without brackets, and nothing says what it does")
 
     for match in re.finditer(r"([A-Za-z_][\w$#]*)\s*%\s*([A-Za-z_]+)", masked):
         prefix, attribute = match.group(1).upper(), match.group(2).upper()

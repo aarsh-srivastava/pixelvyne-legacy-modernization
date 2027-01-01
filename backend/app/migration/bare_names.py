@@ -16,7 +16,7 @@ It is pattern matching. A function that is called like any uploaded column, or l
 from __future__ import annotations
 
 import re
-from collections.abc import Collection, Iterable, Iterator
+from collections.abc import Collection, Iterable, Iterator, Mapping
 
 from app.migration.allow_list import ORACLE_RESERVED
 
@@ -26,13 +26,14 @@ _NAME = re.compile(r'(?:[A-Za-z_][\w$#]*|"[^"]*")\Z')
 #: After one of these stands a value (or a whole statement, see _STATEMENT).
 _VALUE_AFTER = frozenset((
     ":= ( , = < > <= >= <> != ^= + - * / ** || .. => RETURN SELECT DISTINCT UNIQUE THEN ELSE AND OR NOT WHEN IF ELSIF WHILE "
-    "BETWEEN LIKE IN DEFAULT BY WHERE ON HAVING CASE PRIOR ESCAPE LIMIT OFFSET RETURNING MOD").split())
+    "BETWEEN LIKE IN DEFAULT BY WHERE ON HAVING CASE PRIOR ESCAPE LIMIT OFFSET RETURNING MOD REVERSE ALL VALUES WITH FIRST NEXT ZONE "
+    "CONNECT_BY_ROOT").split())
 _STATEMENT = frozenset("; BEGIN THEN ELSE LOOP >>".split())
 #: What can follow a value. Another word makes the name a keyword of a longer form (ROWS BETWEEN UNBOUNDED PRECEDING).
 _ENDS_VALUE = frozenset((
     "; , ) + - * / ** || = < > <= >= <> != ^= .. AND OR THEN LOOP FROM INTO IS IN NOT BETWEEN LIKE WHERE GROUP ORDER HAVING END "
     "WHEN ELSE AS ASC DESC NULLS BULK UNION MINUS INTERSECT FETCH CONNECT START RETURNING RETURN ESCAPE JOIN LEFT RIGHT FULL "
-    "INNER CROSS NATURAL FOR USING WITH MOD AT OFFSET LIMIT").split()) | {""}
+    "INNER CROSS NATURAL FOR USING WITH MOD AT OFFSET LIMIT ROW ROWS PERCENT MEMBER").split()) | {""}
 #: Values of the language that are written without brackets.
 _VALUES = frozenset((
     "TRUE FALSE NULL SQLCODE SQLERRM SYSDATE SYSTIMESTAMP CURRENT_DATE CURRENT_TIMESTAMP LOCALTIMESTAMP SESSIONTIMEZONE DBTIMEZONE "
@@ -41,7 +42,7 @@ _VALUES = frozenset((
 #: Other words that are no name of an upload where a value or a whole statement can stand. A word that Oracle does not reserve
 #: and that can stand there only as a name (ERROR, NEXT, KEY) is left out on purpose.
 _LANGUAGE = ORACLE_RESERVED | _VALUES | frozenset((
-    "COMMIT ROLLBACK RETURN EXIT CONTINUE RAISE MERGE RETURNING MATCHED RANGE DUAL BULK "
+    "CONNECT_BY_ROOT COMMIT ROLLBACK RETURN EXIT CONTINUE RAISE MERGE RETURNING MATCHED RANGE DUAL BULK "
     # data types
     "INT NUMERIC DEC REAL DOUBLE PRECISION SIGNTYPE NATURAL NATURALN POSITIVE POSITIVEN SIMPLE_INTEGER SIMPLE_FLOAT SIMPLE_DOUBLE "
     "PLS_INTEGER BINARY_INTEGER BINARY_FLOAT BINARY_DOUBLE STRING NVARCHAR2 NCHAR CLOB NCLOB BLOB BFILE BOOLEAN TIMESTAMP XMLTYPE "
@@ -129,9 +130,17 @@ def _declared(masked: str) -> set[str]:
     return found - {w.lower() for w in _LANGUAGE}
 
 
-def unknown_names(masked: str, known: Collection[str]) -> Iterator[tuple[str, int]]:
+def _takes_from(words: list[str], at: int) -> bool:
+    """Whether the FROM at ``at`` belongs to EXTRACT(YEAR FROM x) or TRIM(BOTH 'a' FROM x), so that a value follows."""
+    return at > 1 and (words[at - 2] == "(" and (words[at - 1] in _BEFORE_FROM or words[at - 1][0] == "'")
+                       or words[at - 2] in ("LEADING", "TRAILING", "BOTH"))
+
+
+def unknown_names(masked: str, known: Collection[str], schemas: Collection[str] = (),
+                  objects: Mapping[str, Collection[str] | None] | None = None) -> Iterator[tuple[str, int]]:
     """(name as written, where) for each name in ``masked`` (mask_oracle with positions) that nothing explains.
-    ``known``: the folded names of the upload and of the object's package."""
+    ``known``: the folded names of the upload and of the object's package. ``schemas`` and ``objects``: for a name with its schema in
+    front, the schemas and what they hold, with the names in it for a package and None for anything else."""
     found = list(_TOKEN.finditer(masked))
     tokens = [m.group() for m in found]
     words = [t.upper() for t in tokens] + ["", "", ""]
@@ -148,10 +157,20 @@ def unknown_names(masked: str, known: Collection[str]) -> Iterator[tuple[str, in
         if before == "(" and (after == "FROM" and words[at] in _BEFORE_FROM or at > 1 and words[at - 2] in _PARTITION):
             continue
         alias = end < len(tokens) and _NAME.match(tokens[end]) and after not in _LANGUAGE and words[end + 1] in _ALIAS_BEFORE
-        value = before in _VALUE_AFTER and (after in _ENDS_VALUE or alias)
+        value = (before in _VALUE_AFTER or before == "FROM") and (after in _ENDS_VALUE or alias)
         if not (value or before in _STATEMENT and after == ";") or before == "RETURN" and after in ("IS", "AS"):
             continue                                       # RETURN t IS: the type that a function returns
         if before == "ON" and after in ("FOR", "WHEN"):
             continue                                       # the table of a trigger
-        if _fold(token) not in known and _fold(token) not in declared:
+        if before == "FROM" and not (after == ")" and _takes_from(words, at - 1)):
+            continue                                       # a table
+        parts = [_fold(t) for t in tokens[at:end:2]]
+        if parts[0] in declared or parts == ["dbms_output", "new_line"]:
+            continue
+        if len(parts) > 1 and parts[0] in schemas:
+            inside = (objects or {}).get(parts[1], ())
+            explained = inside is None or parts[1] in (objects or {}) and (len(parts) == 2 or parts[2] in inside)
+        else:
+            explained = parts[0] in known
+        if not explained:
             yield "".join(tokens[at:end]), found[at].start()
