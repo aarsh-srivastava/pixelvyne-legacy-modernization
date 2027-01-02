@@ -126,6 +126,12 @@ not followed from the second table into a third.
 object too: Oracle gives a row the same number each time, PostgreSQL a new one each time, and the tests leave such
 columns out.
 
+**A name that nothing explains** stops its object, with everything that depends on it. Oracle calls a function without
+brackets too, so `run_it` in `v := run_it;` can be a function that is not in the upload, and PostgreSQL looks it up only when
+the line runs. The name must be declared in the code, be a column in the upload, an uploaded object, or a word of the language.
+It is not worked out which table a column belongs to: a missing function that is called like any uploaded column, or like something
+declared elsewhere in the same object, is not found.
+
 **SQL that is built when it runs** (`EXECUTE IMMEDIATE`, `OPEN c FOR` a string or a variable, `DBMS_SQL`,
 `DBMS_UTILITY.EXEC_DDL_STATEMENT`) stops its object the same way.
 
