@@ -213,6 +213,14 @@ The setup stops, and changes nothing, when the role could do more than that in t
 map in which PUBLIC may create, an earlier grant, or an object it owns elsewhere. Settings that were made for
 the role in this database are reset.
 
-**Converted code never runs as this role, but the role alone does not ensure it.** PostgreSQL runs a trigger that a
-foreign key with ON DELETE CASCADE or SET NULL fires as the owner of the table. Such keys must therefore be refused
+**Converted code never runs as this role, but the role alone does not ensure it.** PostgreSQL can run a trigger that
+a foreign key with ON DELETE CASCADE or SET NULL fires as the owner of the table. Such keys must therefore be refused
 before a table is created for this role; `schema/migrator.py` does that.
+
+**On a prepared target the owner is the admin that made the tables, a superuser.** There the key stays and the
+trigger is checked (`migration/owner_triggers.py`). Before a deployment is kept, PostgreSQL's catalogue is asked
+for converted triggers that an action of a foreign key (ON DELETE or ON UPDATE with CASCADE, SET NULL or SET DEFAULT)
+would run as the owner: a BEFORE trigger for an event the action causes, or any such trigger with a WHEN condition.
+From PostgreSQL 18 on, AFTER triggers count as well. Such a trigger is not deployed. It goes to a person, and what
+can fire it is not converted. A target that already holds one, from an earlier run, is refused before anything is
+converted, with the trigger's name.

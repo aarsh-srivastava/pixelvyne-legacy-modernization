@@ -29,6 +29,9 @@ commits; any error rolls back completely, so the previously deployed version sta
 live. The connection is always left with no transaction open, because validation
 uses its own transactions afterwards.
 
+Before the commit the catalogue is asked for converted triggers that PostgreSQL would run as the owner of a
+table, a superuser on a prepared target (``owner_triggers``). While there is one, nothing is deployed.
+
 ``DeployResult.ok`` is True only after commit. Errors carry SQLSTATE and
 PostgreSQL's message, never connection details.
 """
@@ -42,6 +45,7 @@ import psycopg
 from psycopg import sql
 from psycopg.pq import TransactionStatus
 
+from app.migration.owner_triggers import triggers_run_as_owner
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
 
 KINDS = ("function", "procedure", "view", "trigger")
@@ -534,6 +538,8 @@ class PostgresDeployer:
                     cur.execute(drop)
                 for statement in plan.statements:
                     cur.execute(statement)
+                if found := triggers_run_as_owner(cur):
+                    raise DeploymentRefused(f"{'; '.join(found)}, and converted code may only run as {self.runner_role}")
         except DeploymentRefused as exc:
             return DeployResult(ok=False, error=f"Refused: {exc}", refused=True)
         except psycopg.Error as exc:

@@ -56,6 +56,7 @@ from app.contracts.object_ids import IDENTIFIER_PATTERN
 from app.migration import check_rules
 from app.migration.compat import COMPAT_SCHEMA, HELPERS
 from app.migration.features import mask_oracle
+from app.migration.owner_triggers import triggers_run_as_owner
 from app.migration.plsql_translator import column_type_as_written, text_for_types, translate_type
 from app.migration.table_constraints import Change, Constraint, Item, tables_meant, upload_statements
 from app.migration.target_roles import DEPLOYER_ROLE, RUNNER_ROLE
@@ -176,6 +177,10 @@ def preflight(deployer, runner, *, database: str, tables: list, sequences: list)
             lacking = _missing(deployer, role, kind, names, privileges)
             if lacking:
                 problems.append(f"{role} lacks rights on {kind}(s) {'; '.join(lacking)}: {ROLES_HINT}")
+
+        # left by an earlier run: a test that changes the referenced table would fire it
+        problems += [f"{found}, but converted code may only run as {RUNNER_ROLE}: drop that trigger, or {RESET_HINT}"
+                     for found in triggers_run_as_owner(deployer)]
 
         for name, signature, argtypes, _kind in HELPERS:
             helper = deployer.execute(

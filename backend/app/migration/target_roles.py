@@ -14,8 +14,8 @@ A third role is made only for a target whose tables PixelVyne creates itself (``
 
 * ``pv_schema_owner`` creates and owns the tables and sequences of the mapped schemas. It can create
   nothing anywhere else. No other role is a member of it. Converted code must never run as it: PostgreSQL
-  runs a trigger that ON DELETE CASCADE or SET NULL fires as the owner of the table, so whoever creates tables
-  as this role must refuse those keys.
+  can run a trigger that ON DELETE CASCADE or SET NULL fires as the owner of the table (``owner_triggers``), so
+  whoever creates tables as this role must refuse those keys.
 
 Neither role is a superuser, can create databases or roles, or belongs to any
 other role (so no ``pg_read_server_files`` and similar). Both get a
