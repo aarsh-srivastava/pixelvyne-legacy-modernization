@@ -68,6 +68,18 @@ def _unquoted(masked: str) -> str:
     return masked.replace('"', " ")
 
 
+def _with_new(obj):
+    """``obj``; a trigger that calls its new row something else (REFERENCING NEW AS x) with :NEW again."""
+    from app.contracts import ObjectType
+    from app.migration.features import mask_oracle
+
+    renamed = _NEW_AS.search(_unquoted(mask_oracle(obj.source_code))) if obj.type == ObjectType.TRIGGER else None
+    if renamed is None or renamed.group(1).upper() == "NEW":
+        return obj
+    source = re.sub(rf':\s*"?{re.escape(renamed.group(1))}"?\s*\.', ":NEW.", obj.source_code, flags=re.I)
+    return obj.model_copy(update={"source_code": source})
+
+
 def generated_columns(objects: Iterable) -> Generated:
     """{table key: its columns that a sequence fills}, for every uploaded table: from the code, through a variable
     too, from a DEFAULT and from IDENTITY."""
@@ -89,24 +101,25 @@ def generated_columns(objects: Iterable) -> Generated:
         except ValueError:          # an unterminated string: the object stops for that already
             return None
 
-    usable = [o for o in objects if readable(o) is not None]
+    usable = [_with_new(o) for o in objects if readable(o) is not None]
+    tables = [o for o in usable if o.type == ObjectType.TABLE]
     filled = [*filled_columns(usable, _NEXTVAL), *identity_columns(usable)]
     for obj in usable:
         if obj.type == ObjectType.TABLE:
             continue
         code = readable(obj)
-        own = filled_columns([obj, *(t for t in tables if t in usable)], _NEXTVAL) if obj.type == ObjectType.TRIGGER else []
+        own = filled_columns([obj, *tables], _NEXTVAL) if obj.type == ObjectType.TRIGGER else []
         kept = {m.group(1) for m in _KEPT_IN.finditer(code)}
         kept |= {name for m in _SELECTED_INTO.finditer(code) for name in re.findall(rf"(?<![\w$#:.]){_NAME}", m.group(1))}
         if kept:
             names = "|".join(map(re.escape, sorted(kept)))
             pattern = re.compile(rf"(?<![\w$#:.])(?:{names})(?![\w$#])", re.I)
-            own += filled_columns([obj, *(t for t in tables if t in usable)], pattern)
+            own += filled_columns([obj, *tables], pattern)
             filled += own
         if obj.type == ObjectType.TRIGGER and obj.trigger is not None and _TRIGGER_UPDATES.search(_unquoted(code)):
             table = key_of_object(obj.trigger.table)
             found.on_update.setdefault(table, set()).update(column for name, column in own if name == table)
-    for name, table in oracle_tables([o.source_code for o in tables if o in usable]).items():
+    for name, table in oracle_tables([o.source_code for o in tables]).items():
         found.defaults[name] = [(c.name.lower(), s.lower()) for c in table.columns.values()
                                 for s in _SEQUENCE.findall(_unquoted(c.default or ""))]
     for table, column in filled:

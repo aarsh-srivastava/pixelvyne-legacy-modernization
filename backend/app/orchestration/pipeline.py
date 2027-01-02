@@ -194,6 +194,7 @@ class Analysis:
     changed: dict = field(default_factory=dict)   # Detection.changed
     later_keys: tuple = ()                        # Detection.later_keys
     looser_keys: dict = field(default_factory=dict)      # Detection.looser_keys
+    read_back: dict = field(default_factory=dict)        # Detection.read_back
 
     @property
     def objects(self) -> list:
@@ -211,17 +212,17 @@ def analyse(sources: list[SourceFile], dialect: SourceDialect = ORACLE) -> Analy
     found = dialect.detect(parsed, graph)
     return Analysis(parsed, graph, dict(found.references), found.readiness, found.routes,
                     graph if found.reach is None else found.reach, dict(found.changed), found.later_keys,
-                    dict(found.looser_keys))
+                    dict(found.looser_keys), dict(found.read_back))
 
 
 def sign_offs(analysis: Analysis) -> dict[str, str]:
     """{object_id: why it may not end plain passed}: what an unread statement can change, a table with a unique key that
-    PostgreSQL checks in another way, and what depends on either in any way that would block it (failure_paths), had
-    that object failed."""
-    from app.migration import null_uniqueness, unverified
+    PostgreSQL checks in another way, code that reads a sequence's number back, and what depends on one of them in any way
+    that would block it (failure_paths), had that object failed."""
+    from app.migration import null_uniqueness, number_read_back, unverified
 
     kinds = {o.object_id: o.type.value for o in analysis.objects}
-    changed, looser = analysis.changed, analysis.looser_keys
+    changed, looser, reads = analysis.changed, analysis.looser_keys, analysis.read_back
     # a table that is in no file can hold a key to one that is: it is a root too
     roots_said = {key.table: said for key, said in analysis.later_keys} | changed
     found = [
@@ -229,6 +230,8 @@ def sign_offs(analysis: Analysis) -> dict[str, str]:
         {i: unverified.dependant_reason(r, roots_said) for i, r in _users(analysis, roots_said, changed).items()},
         {i: null_uniqueness.own_reason(said) for i, said in looser.items()},
         {i: null_uniqueness.dependant_reason(r, looser) for i, r in _users(analysis, looser, looser).items()},
+        {i: number_read_back.own_reason(said) for i, said in reads.items()},
+        {i: number_read_back.dependant_reason(r, reads) for i, r in _users(analysis, reads, reads).items()},
     ]
     return {i: SIGN_OFF + ". Also, ".join(why[i].removeprefix(SIGN_OFF) for why in found if i in why)
             for i in kinds if any(i in why for why in found)}
