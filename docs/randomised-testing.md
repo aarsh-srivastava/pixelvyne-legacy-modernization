@@ -282,9 +282,9 @@ Two weaker spots, which are not property failures:
 
 Every other fault variant was stopped before its tests ran.
 
-**Question for Aarsh.** 65 members in 44 of the 500 seeds passed although Oracle would refuse their whole
-package body, because a sibling has a missing or wrong reference (for example seeds 1, 2 and 22; the
-script lists them all). PixelVyne judges each member on its own. Is that intended?
+**Decided and fixed since (#82).** 65 members in 44 of the 500 seeds passed although Oracle would refuse their
+whole package body, because a sibling has a missing or wrong reference (for example seeds 1, 2 and 22).
+Now one such reference stops the whole package, and the model holds every member to it.
 
 ## Limits
 

@@ -106,7 +106,9 @@ def package(**parts: str) -> str:
 
 def test_a_name_inside_a_member_stops_that_member():
     code = package(m1='DELETE FROM "My Table";') + proc("x", "pk.m1;") + proc("y", "pk.m2;")
-    assert names(code) == {"pk.m1", "x"}
+    assert names(code) == {"pk.m1", "pk.m2", "x", "y"}         # Oracle compiles a package body as one unit
+    stops = {f.object_id: f.detail for f in analysed(code + OTHER).readiness.findings if "My Table" in f.detail}
+    assert any("pk.m1" in i for i in stops) and not any("pk.m2" in i for i in stops)
 
 
 @pytest.mark.parametrize("parts", [

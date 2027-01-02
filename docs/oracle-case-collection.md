@@ -121,6 +121,8 @@ describe the code they stand next to. The pull requests merged since then change
 | dd-020 | only that table stops (what is left of OC-25) | #80 |
 | dd-018 | the upload is refused, since it holds only a statement PixelVyne does not read | #70 |
 | vw-015 | as expected: CREATE FORCE VIEW is read | #70 |
+| pk-013 | as expected: the caller stops, since the package has no body; OC-36 is fixed | #82 |
+| pk-029 | still OC-10; `fill` now goes to a person too, because the other routine of its package fails | #82 |
 | qn-012 | the table goes to a person under a stand-in id; OC-21 is fixed | #84 |
 | pk-016 | the case now expects a stop: the sequence number is kept in a variable and passed on | #94 |
 

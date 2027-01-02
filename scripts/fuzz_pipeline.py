@@ -86,7 +86,6 @@ def main(argv: list[str] | None = None) -> int:
     failures, results = [], []
     coverage, by_variant = Counter(), Counter()
     clean_misses: dict[tuple[str, str, str], list[int]] = defaultdict(list)   # not a property: false failures
-    siblings: dict[int, list[str]] = {}         # an observation, not a property (see uncompilable_siblings)
     first_by_cause: dict[tuple[str, str], int] = {}
     for seed in seeds:
         upload = generate(seed, routine_endings=args.routine_endings)
@@ -109,15 +108,12 @@ def main(argv: list[str] | None = None) -> int:
                 why = re.sub(r"\b[a-z_]+:[\w.$#]+", "<object>", facts["reasons"].get(object_id, ""))
                 why = re.sub(r"\d+", "N", why)[:150]
                 clean_misses[(object_id.split(":")[0], status, why)].append(seed)
-        passed = [o for o in facts["uncompilable_siblings"] if facts["statuses"].get(o) == "passed"]
-        if passed:
-            siblings[seed] = passed
         results.append({"seed": seed, "failures": [f.__dict__ for f in found], "run_status": facts["run_status"],
                         "crash": facts["crash"], "statuses": facts["statuses"], "must_not_pass": bad,
                         "plan_refused": facts["plan_refused"], "problems": facts["problems"],
                         "order_only": facts.get("order_only", False), "reached": facts.get("reached", {}),
                         "reasons": facts.get("reasons", {}), "digest": facts.get("digest"),
-                        "uncompilable_siblings_passed": passed,
+                        "may_stop_with_package": facts["may_stop_with_package"],
                         "faults": [[o, st.fault, st.variant] for o, st in upload.faults()]})
         mark = "ok" if not found else f"{len(found)} FAILED"
         print(f"seed {seed}: {mark} ({facts['run_status']}, {len(facts['statuses'])} objects, {len(bad)} must not pass)",
@@ -151,8 +147,6 @@ def main(argv: list[str] | None = None) -> int:
         print(f"outcomes of {title}:")
         for what in ("code", "packages", "tables and sequences"):
             print(f"  {what}: {dict(sorted((s, n) for (g, w, s), n in coverage.items() if (g, w) == (group, what)))}")
-    print(f"passed, but in a package whose body Oracle would refuse because of a sibling (not a property): "
-          f"{sum(map(len, siblings.values()))} in {len(siblings)} seeds ({', '.join(map(str, siblings))})")
     print("objects with a fault of their own, by fault variant:")
     for (variant, status, reached), n in sorted(by_variant.items()):
         print(f"  {variant}: {n} {status}, {reached}")

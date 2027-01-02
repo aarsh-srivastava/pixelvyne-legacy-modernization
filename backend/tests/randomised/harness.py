@@ -352,7 +352,7 @@ def check(upload: Upload, *, url: str | None = None, determinism: bool = True,
              "run_status": first.run.status.value if first.run is not None else None,
              "plan_refused": first.plan_refused,
              "problems": list(first.run.problems) if first.run is not None else [],
-             "uncompilable_siblings": upload.uncompilable_siblings()}
+             "may_stop_with_package": upload.may_stop_with_package()}
     if first.crash:
         failures.append(Failure(seed, "no_crash", first.crash, cause=f"crash: {first.crash}"))
         return failures, facts

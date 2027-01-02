@@ -275,11 +275,11 @@ def test_compiling_an_object_changes_nothing():
     assert set(statuses(result_of(TABLES, CODE + "ALTER FUNCTION cnt_t COMPILE;\n")).values()) == {PASSED}
 
 
-def test_a_dropped_package_changes_its_routines():
+def test_a_dropped_package_stops_its_routines():
     package = ("CREATE PACKAGE p AS\n  FUNCTION f RETURN NUMBER;\nEND p;\n/\nCREATE PACKAGE BODY p AS\n"
                "  FUNCTION f RETURN NUMBER IS\n  BEGIN\n    RETURN 1;\n  END f;\nEND p;\n/\n")
     result = result_of(TABLES, CODE + package + "DROP PACKAGE p;\n")
-    assert statuses(result)["function:legacy.p.f"] == REVIEW and statuses(result)[CNT] == PASSED
+    assert statuses(result)["function:legacy.p.f"] == "not_converted" and statuses(result)[CNT] == PASSED
 
 
 # ================================================================== scope: everything, or a refusal

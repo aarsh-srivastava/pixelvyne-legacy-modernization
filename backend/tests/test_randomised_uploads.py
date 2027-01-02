@@ -377,6 +377,8 @@ def test_db_the_ci_seeds_pass_and_stop_code_objects(server):
             if object_id in facts["must_not_pass"]:
                 bad += 1
                 continue
+            if object_id in facts["may_stop_with_package"]:
+                continue
             clean[kind] += 1
             passed[kind] += status == "passed"
     assert set(clean) == {"function", "procedure", "view", "trigger"} and all(passed[k] >= 1 for k in clean), passed

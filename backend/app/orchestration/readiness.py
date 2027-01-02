@@ -57,6 +57,7 @@ from app.migration.features import (
     schema_map_findings,
     semantic_risks,
 )
+from app.migration.package_checks import check_packages, unresolved_id
 from app.migration.sequence_flow import generated_columns
 from app.migration.table_reach import with_unseen_uses
 from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unclear_keys, unresolved_reference_kinds
@@ -140,6 +141,13 @@ def feature_reports(objects: list[IRObject]) -> dict[str, object]:
                                          columns=columns, references=[o.object_id, *o.depends_on],
                                          unsupported=unsupported, effects=effects, generated=generated)
             for o in objects if o.type not in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE)}
+
+
+def incomplete_package(name: str, broken_by: Iterable[str]) -> str:
+    """Why no routine of a package can pass, naming the routines that break it."""
+    which = ", ".join(i.split(":", 1)[0] + " " + i.split(".", 1)[1] for i in broken_by) or "its own declarations"
+    return (f"package {name} is incomplete: Oracle compiles a package body as one unit, and {which} cannot be shown to "
+            "compile, so no routine of the package can pass")
 
 
 #: The finding's name for a table that cannot be migrated for a reason of its own or of a table it references.
@@ -259,6 +267,7 @@ def build_readiness(
     joined_words: frozenset[str] | None = None,
     unread: Iterable = (),
     reenabled_triggers: Iterable[str] = (),
+    changes=None,
 ) -> ReadinessReport:
     """G9: the report, from the analysis alone. ``routes`` is run_result.routes_for(objects);
     ``references`` is references_by_line(...); ``locations`` is ParseResult.locations."""
@@ -278,6 +287,16 @@ def build_readiness(
     unmapped = outside_schema_map(by_id)
     unmapped_refs = {o.object_id: refs for o in objects if o.type is ObjectType.TABLE and o.object_id not in unmapped
                      and (refs := sorted(unmapped.intersection(o.depends_on)))}
+    # Oracle compiles a package body as one unit: what breaks one routine stops the whole package.
+    checks = check_packages(objects, graph, stops, changes)
+    for problem in checks.problems:
+        obj = by_id[problem.object_id]
+        package = obj.package or obj.name
+        reference = unresolved_id(problem, package, parse_object_id(obj.object_id).schema)
+        owners = {obj.object_id, *(p for p, ids in checks.members.items() if obj.object_id in ids)}
+        for owner in sorted(owners):
+            if reference not in stops.setdefault(owner, []):
+                stops[owner].append(reference)
     # And a table with a foreign key that does not tell which table it means: every one it may be is named.
     unclear = unclear_keys(o for o in objects if o.type is ObjectType.TABLE)
     said = {table: {ref for refs in reasons.values() for ref in refs} for table, reasons in unclear.items()}
@@ -287,7 +306,7 @@ def build_readiness(
     roots = {*stops, *unmapped_refs}
     tables = frozenset(o.object_id for o in objects if o.type in (ObjectType.TABLE, ObjectType.VIEW))
     reach = with_unseen_uses(objects, graph, joined_words) if roots else graph
-    downstream = {root: _stopped_with(reach, root, tables) for root in roots}
+    downstream = {root: sorted(checks.reach(lambda i: _stopped_with(reach, i, tables), root)) for root in roots}
     stopped_by = _root_causes(stops, unmapped_refs, downstream)
 
     def blocks(root: str) -> list[str]:
@@ -296,6 +315,8 @@ def build_readiness(
     for root, refs in stops.items():
         obj, location = by_id[root], locations.get(root)
         for ref in sorted(refs):
+            if (root, ref) not in kinds and ref not in said.get(root, ()):
+                continue                       # a problem of a package, reported below
             hit = next((r for r in references[root].references if r.target == ref), None) if root in references else None
             path = ref.split(":", 1)[1]
             if ref in said.get(root, ()):
@@ -329,6 +350,17 @@ def build_readiness(
             findings.append(_finding(FindingCode.EXTERNAL_REFERENCE, by_id[table], locations.get(table),
                                      hit.line if hit else None, hit.text if hit else None,
                                      f"requires a decision: {why}", blocks(table)))
+
+    for problem in checks.problems:
+        obj = by_id[problem.object_id]
+        owners = {problem.object_id, *(p for p, ids in checks.members.items() if problem.object_id in ids)}
+        findings.append(_finding(FindingCode.UNRESOLVED_REFERENCE, obj, locations.get(problem.object_id), problem.line,
+                                 problem.text, problem.detail,
+                                 sorted({i for owner in owners for i in blocks(owner)})))
+    for package_id, broken_by in sorted(checks.broken.items()):
+        findings.append(_finding(
+            FindingCode.ANALYSIS_INCOMPLETE, by_id[package_id], locations.get(package_id), None, None,
+            incomplete_package(by_id[package_id].name, [i for i in broken_by if i != package_id])))
 
     # Tables and sequences of a schema the map leaves out: nothing says where they go (decision 3);
     # and those declared with a quoted, case-sensitive name, which nothing downstream can check safely.

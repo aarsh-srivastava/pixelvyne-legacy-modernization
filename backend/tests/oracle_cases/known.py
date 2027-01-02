@@ -23,7 +23,6 @@ class KnownFinding(Exception):
 FINDINGS: dict[str, str] = {
     "OC-10": "a package variable passed as an OUT argument in a member's first statement is inlined as its initial value",
     "OC-37": "text converted to a DATE by the session's NLS format is converted without a review or a warning",
-    "OC-36": "a call to a member of a package whose body is not in the upload is deployed; it fails when called",
     "OC-11": "a quoted mixed-case package name escapes the quoted-name rule: its members and callers are converted",
     "OC-16": "subtracting a truncated date (TRUNC, LAST_DAY) gives an interval, not a number: PostgreSQL raises invalid_number",
     "OC-15": "text made from a NUMBER keeps trailing zeros and the leading zero ('1.50', '0.5'); Oracle gives '1.5', '.5'",
@@ -62,6 +61,7 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     "pk-029": {
         "pipeline": ("OC-10", (
             ("wrong_conversion", "function:legacy.out2_pkg.last_value", "'pk-029-a'"),
+            ("unnecessary_refusal", "procedure:legacy.out2_pkg.fill", "it cannot work without"),   # one package body
         )),
     },
     "dn-047": {
@@ -72,11 +72,6 @@ KNOWN: dict[str, dict[str, tuple[str, tuple[tuple[str, str, str], ...]]]] = {
     "dn-048": {
         "pipeline": ("OC-37", (
             ("incorrect_pass", "function:legacy.hired_this_year", "No test ran for this object"),
-        )),
-    },
-    "pk-013": {
-        "pipeline": ("OC-36", (
-            ("incorrect_pass", "function:legacy.call_ping", "No test ran for this object"),
         )),
     },
     "qn-018": {

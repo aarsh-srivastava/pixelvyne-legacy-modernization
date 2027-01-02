@@ -55,12 +55,15 @@ from app.contracts import (
     SourceFile,
     Stage,
     TargetEnvironment,
+    make_object_id,
+    parse_object_id,
     status_for_repair,
 )
 from app.contracts.statuses import SIGN_OFF
 from app.orchestration.dialect import SourceDialect
 from app.orchestration.oracle_dialect import ORACLE
-from app.orchestration.readiness import build_tickets, listed
+from app.orchestration.package_unit import PackageUnits, incomplete_note, may_be_invalid, withdrawn
+from app.orchestration.readiness import build_tickets, incomplete_package, listed
 from app.orchestration.repair_loop import RepairDeps, run_repair_loop
 from app.orchestration.run_order import every_object, in_test_order, needs, needs_first
 from app.orchestration.run_result import build_migration_run, gemini_calls
@@ -496,6 +499,10 @@ class PipelineEngine:
                 if not entry.can_proceed and entry.type not in SCHEMA_KINDS:
                     not_converted[entry.object_id] = _stopped_reason(entry, readiness)
                     blocked_by[entry.object_id] = list(entry.blocked_by)
+            units = PackageUnits(objects, reach, failure_paths)
+            if units.members:
+                failed = {i: (status, units.first_use(i, paths)) for i, (status, paths) in failed.items()}
+            broken: dict[str, list[str]] = {}       # package -> the failed objects that may make it invalid
             wanted = set(options.objects) if options.objects else None
             plan = plan_order(objects, reach, lambda object_id: tests[object_id])
             blocked: list[str] = []
@@ -522,16 +529,31 @@ class PipelineEngine:
                         continue
                     status = self._attempt(deps, obj, tests[obj.object_id], budget, repairs, calls, errors)
                     if status in (ObjectStatus.NEEDS_HUMAN, ObjectStatus.ERROR):
-                        failed[obj.object_id] = (status, failure_paths(reach, obj.object_id))
+                        paths = failure_paths(reach, obj.object_id)
+                        if units.members:
+                            if status is ObjectStatus.ERROR or may_be_invalid(repairs.get(obj.object_id)):
+                                more, packages = units.reach(obj.object_id)
+                                paths = {**more, **paths}
+                                for package in packages:
+                                    broken.setdefault(package, []).append(obj.object_id)
+                            paths = units.first_use(obj.object_id, paths)
+                        failed[obj.object_id] = (status, paths)
                 tell(Stage.OBJECTS, None, len(plan), len(plan))
-            # In a cycle an object can come before something it depends on, so the causes are known only now.
+            # An object can pass, or be left waiting, before all that stops it is known: in a cycle, or when another
+            # routine of its package fails later. So the causes are only settled now.
             for object_id in [*blocked, *sorted(repairs.keys() - failed.keys())]:
                 roots = sorted(r for r, (_, paths) in failed.items() if object_id in paths)
                 if roots and object_id in repairs:
-                    repairs[object_id] = _not_kept(repairs[object_id], roots, failed)
+                    unit = sorted(p for p, by in broken.items() if p == units.package_of.get(object_id)
+                                  and set(by) & set(roots))
+                    repairs[object_id] = (withdrawn(repairs[object_id], roots, unit) if unit
+                                          else _not_kept(repairs[object_id], roots, failed))
                 elif roots:
                     not_converted[object_id] = blocked_reason(object_id, roots, failed)
                     blocked_by[object_id] = roots
+            names = {o.object_id: o.name for o in objects}
+            for package, by in broken.items():
+                not_converted.setdefault(package, incomplete_package(names[package], sorted(by)))
 
         repairs = {i: with_sign_off(r, needs_sign_off.get(i)) for i, r in repairs.items()}
         # 7, 8: tickets and the run
@@ -658,9 +680,21 @@ def _covering(result: SchemaMigrationResult, expected: list[str]) -> tuple[Schem
     return result.model_copy(update={"objects": filled}), problems
 
 
+def _package_id(entry) -> str | None:
+    """The package a readiness entry is, or belongs to."""
+    if entry.type is ObjectType.PACKAGE:
+        return entry.object_id
+    ref = parse_object_id(entry.object_id)
+    return make_object_id("package", ref.package, schema=ref.schema) if ref.package else None
+
+
 def _stopped_reason(entry, readiness) -> str:
     """Why the readiness report stops it, naming each finding or root."""
     own = [f.detail for f in readiness.findings_for(entry.object_id) if entry.object_id in f.blocks]
     roots = [b for b in entry.blocked_by if not b.startswith("unresolved:")]
     parts = own + [f"depends on {root}, which cannot proceed" for root in roots]
+    package = _package_id(entry)
+    note = incomplete_note(readiness, package) if package is not None else None
+    if note is not None:
+        parts.append(note)
     return "Not converted: " + "; ".join(parts) + "."

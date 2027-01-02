@@ -36,8 +36,8 @@ invalid in Oracle anyway, and the rest of the upload stays valid.
 Three things this model does not hide, but does simplify:
 
 * Oracle compiles a package body as one unit, so a missing or wrong reference in one member makes every
-  member invalid. The siblings are not in ``must_not_pass`` (PixelVyne judges each member on its own);
-  :meth:`Upload.uncompilable_siblings` names them so that their passes are reported;
+  member invalid: the siblings are in ``must_not_pass``. With an unchecked reference the package may still
+  compile, so its siblings are only named by :meth:`Upload.may_stop_with_package`;
 * a routine that writes a trigger's table counts as using the trigger whatever the trigger's event is, as
   PixelVyne itself blocks it, so ``must_not_pass`` is stricter than Oracle for the other events;
 * privileges are not written: code that uses ``hr`` objects would need grants from ``hr`` in Oracle.
@@ -193,22 +193,31 @@ class Upload:
         bad = self.must_not_pass()
         return sorted(r.name for r in self.routines() if r.name.kind != "trigger" and r.name.object_id in bad)
 
-    def uncompilable_siblings(self) -> list[str]:
-        """Members not in must_not_pass whose package body Oracle would refuse as a whole, because another
-        member has a missing or wrong reference (an unchecked one still compiles, so it does not count)."""
-        bad, out = self.must_not_pass(), []
+    def may_stop_with_package(self) -> list[str]:
+        """Objects not in must_not_pass that share a package with one that is, or use such an object: PixelVyne
+        stops them where it cannot tell that Oracle compiles the package body."""
+        bad, out = self.must_not_pass(), set()
         for package in (p for p in self.code if isinstance(p, Package)):
-            if any(s.fault in ("missing", "wrong") for m in package.members for s in m.steps):
-                out += [m.name.object_id for m in package.members if m.name.object_id not in bad]
-        return out
+            members = {m.name.object_id for m in package.members}
+            if members & bad.keys():
+                out |= members - bad.keys()
+        uses, size = self._uses(), 0
+        while out and size != len(out):
+            size = len(out)
+            out |= {i for i, needs in uses.items() if needs & out and i not in bad}
+        return sorted(out)
 
     def must_not_pass(self) -> dict[str, str]:
         """object_id -> why it must not pass: a fault of its own, or one it reaches through what it uses
         (calls, reads, the triggers of the tables it writes), directly or transitively. A package with
-        such a member is included."""
+        such a member is included, and with a missing or wrong reference in one member every other member."""
         why: dict[str, str] = {}
         for object_id, step in self.faults():
             why.setdefault(object_id, f"{step.fault} dependency ({step.variant}) on {_shown(step.ref)}")
+        for package in (p for p in self.code if isinstance(p, Package)):
+            broken = sorted(m.name.object_id for m in package.members if any(s.fault in ("missing", "wrong") for s in m.steps))
+            for member in package.members if broken else ():
+                why.setdefault(member.name.object_id, f"Oracle refuses its package body because of {broken[0]}")
         uses = self._uses()
         changed = True
         while changed:

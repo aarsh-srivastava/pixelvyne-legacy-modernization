@@ -63,6 +63,7 @@ class ParsedSources:
     joined_words: frozenset[str] | None = None
     unread: tuple[Any, ...] = ()
     reenabled_triggers: frozenset[str] = frozenset()
+    changes: Any = None                    # package_ddl.Changes: what scripts do to objects after their CREATE
 
 
 @dataclass(frozen=True)
