@@ -92,13 +92,14 @@ def routing_reasons(objects: Iterable[IRObject]) -> dict[str, str]:
     names = known_names(objects)
     columns, generated = column_types(objects), generated_columns(objects)
     effects = RoutineEffects(objects)
+    unsupported = quoted_case_names(objects)
     reasons = {}
     for obj in objects:
         if obj.type in (ObjectType.TABLE, ObjectType.SEQUENCE, ObjectType.PACKAGE):
             continue
         report = detect_features(obj.source_code, package=obj.package, packages=packages, names=names,
                                  columns=columns, references=[obj.object_id, *obj.depends_on],
-                                 unsupported=quoted_case_names(objects), effects=effects, generated=generated)
+                                 unsupported=unsupported, effects=effects, generated=generated)
         if report.handling is Handling.REVIEW:
             reasons[obj.object_id] = "routed to review: " + report.review_reason()
         elif report.handling is Handling.LLM:

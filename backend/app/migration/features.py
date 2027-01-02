@@ -586,6 +586,8 @@ def detect_features(
 
     Each finding carries the line of its first occurrence in ``source``.
     """
+    from app.parsers.unsupported_names import has_stand_in
+
     packages = {k.lower(): v for k, v in (packages or {}).items()}
     report = FeatureReport()
     try:
@@ -650,8 +652,14 @@ def detect_features(
             report.add(OUTSIDE_SCHEMA_MAP, Handling.REVIEW, detail)
         for i, object_id in enumerate(references):
             declared = (unsupported or {}).get(object_id)
+            if i and has_stand_in(object_id) and not object_id.startswith("unresolved:"):
+                continue                 # "My Table", declared here: its marker, also a reference, says it better
             if declared is not None:
-                report.add(QUOTED_NAME, Handling.REVIEW, quoted_name_reason(object_id, declared, own=i == 0))
+                places = getattr(unsupported, "named_by", {}).get(object_id, "")
+                at = masked.find(declared) if places else -1
+                here = () if at < 0 else (line_of(masked, at), " ".join(masked.splitlines()[line_of(masked, at) - 1].split()))
+                report.add(QUOTED_NAME, Handling.REVIEW,
+                           quoted_name_reason(object_id, declared, own=i == 0, named_by=places), *here)
         if unsupported:      # quoted case-sensitive names are uploaded: SQL run from text could reach them
             try:
                 runs = runs_sql_text(source)
@@ -719,11 +727,13 @@ _QUOTED_HEAD = re.compile(
 
 
 def _case_sensitive(owner: str | None, name: str) -> str | None:
-    """The part of a declared name that is quoted and not all upper case: the name itself, else its schema
+    """The part of a declared name that is quoted and not all upper case, or that no object id can hold: the name itself, else its schema
     ("Hr"."DEPT" is no table of the schema HR); None when Oracle folds both."""
+    from app.parsers.unsupported_names import is_supported
     from app.schema.schema_map import quoted_lookalike
 
-    return next((part for part in (name, owner) if part and quoted_lookalike(part)), None)
+    return next((part for part in (name, owner)
+                 if part and (quoted_lookalike(part) or part[0] == '"' and not is_supported(part))), None)
 
 
 def quoted_case_names(objects: Iterable) -> dict[str, str]:
@@ -732,7 +742,16 @@ def quoted_case_names(objects: Iterable) -> dict[str, str]:
     M3a plan fold names to lower case, so such an object cannot be checked or tested safely: it and
     everything that uses it go to review (17 Dec validation of #53). A quoted upper-case name ("EMP") is
     EMP, and fine. The same for one in a schema declared so ("Hr"."DEPT"), which gives the schema's name."""
-    found: dict[str, str] = {}
+    from app.parsers.unsupported_names import QuotedNames, has_stand_in, named_places
+
+    objects = list(objects)
+    found = QuotedNames()
+    markers = {d for obj in objects for d in obj.depends_on if d.startswith("unresolved:") and has_stand_in(d)}
+    if markers:                          # names no object id can hold ("My Table"), declared here or only used
+        written, places = named_places(objects, markers)
+        for found_marker in sorted(markers):
+            found[found_marker] = written.get(found_marker, '"?"')
+            found.named_by[found_marker] = places.get(found_marker, "")
     for obj in objects:
         if getattr(obj.type, "value", obj.type) not in ("table", "view", "sequence"):
             continue
@@ -756,6 +775,7 @@ def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
     case-sensitive name, read from raw DDL (no parse needed), for code that has only the sources, such
     as the M3a plan. Same rule as quoted_case_names."""
     from app.contracts.object_ids import make_object_id, normalize_identifier
+    from app.parsers.unsupported_names import object_name
     from app.schema.schema_map import upload_schema
 
     found: dict[str, str] = {}
@@ -770,17 +790,27 @@ def quoted_case_declarations(texts: Iterable[str]) -> dict[str, str]:
                 continue
             try:
                 schema = normalize_identifier(match.group(2)) if match.group(2) else upload_schema()
-                found[make_object_id(match.group(1).lower(), normalize_identifier(match.group(3)),
+                found[make_object_id(match.group(1).lower(), object_name(match.group(3)),
                                      schema=schema)] = declared
             except ValueError:
                 continue
     return found
 
 
-def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "uses") -> str:
+def quoted_name_reason(object_id: str, declared: str, *, own: bool, how: str = "uses",
+                       named_by: str = "") -> str:
     """Why an object cannot be checked: it is ``object_id`` (``own``), or it reaches it, ``how`` being
     "uses", "references" (a foreign key, directly or through other tables) or "names in a string"
     (dynamic SQL)."""
+    from app.parsers.unsupported_names import has_stand_in, shown
+
+    if has_stand_in(object_id):          # its id is a stand-in, which says nothing to a reader
+        name = shown(declared)
+        what = (f"it is declared as {name}" if own else f"a string in it (dynamic SQL) names {name}"
+                if how == "names in a string" else f"it uses or reaches {name}")
+        return (f"{what}{f', which is named in {named_by}' if named_by and not own else ''}: a quoted name with "
+                "characters PixelVyne does not support (letters, digits, _, $ and # only), so it can neither check nor "
+                "test what depends on it")
     name = object_id.split(':', 1)[1]
     what = ("it is" if own else f"a string in it (dynamic SQL) names {name}, which is" if how == "names in a string"
             else f"it {how} {name}, which is")

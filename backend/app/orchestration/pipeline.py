@@ -66,6 +66,7 @@ from app.orchestration.run_order import every_object, in_test_order, needs, need
 from app.orchestration.run_result import build_migration_run, gemini_calls
 from app.orchestration.stages import StagesFactory, cases_for, live_stages, live_stages_with
 from app.parsers.dependency_analyzer import analyze_dependencies
+from app.parsers.unsupported_names import has_stand_in
 
 log = logging.getLogger(__name__)
 
@@ -383,6 +384,12 @@ def _cannot_migrate(result: SchemaMigrationResult, objects) -> tuple[SchemaMigra
     return result.model_copy(update={"objects": objects_out}), affected
 
 
+def _reaches_unsupported_name(obj) -> bool:
+    """Whether ``obj`` uses or reaches a name no object id can hold ("My Table"): it needs a person itself, with
+    that reason (features.QUOTED_NAME), whatever else failed. The converter never converts it."""
+    return any(d.startswith("unresolved:") and has_stand_in(d) for d in obj.depends_on)
+
+
 def _selected(obj, wanted: set[str] | None) -> bool:
     if wanted is None:
         return True
@@ -510,7 +517,7 @@ class PipelineEngine:
                     if not _selected(obj, wanted):
                         not_converted[obj.object_id] = "Not converted: not selected for this run (options.objects)."
                         continue
-                    if any(obj.object_id in paths for _, paths in failed.values()):
+                    if any(obj.object_id in paths for _, paths in failed.values()) and not _reaches_unsupported_name(obj):
                         blocked.append(obj.object_id)   # G5: never blamed for what it depends on
                         continue
                     status = self._attempt(deps, obj, tests[obj.object_id], budget, repairs, calls, errors)

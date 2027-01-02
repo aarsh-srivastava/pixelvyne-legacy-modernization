@@ -14,7 +14,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.contracts import ObjectStatus, RunStatus, SourceFile
+from app.contracts import ObjectStatus, Route, RunStatus, SourceFile
 from app.orchestration.pipeline import analyse
 from app.schema.active import schema_map_in_use
 from app.schema.ddl import plan_schema
@@ -256,9 +256,10 @@ def test_a_key_to_a_name_no_id_can_hold_is_not_a_key_to_a_similar_one(written, k
     result = offline(ddl)
     outcome = result.outcome(EMP)
     assert outcome.status is ObjectStatus.NEEDS_HUMAN and written in outcome.reason, outcome
-    assert outcome.reason.count("references") == 1, outcome.reason
+    assert outcome.reason.count("references") <= 1, outcome.reason
     assert written in details(result, EMP)
-    blocked(result, "cnt_emp")
+    user = result.outcome(CNT_EMP)                     # it reaches the name, so a person decides on it too
+    assert user.status is ObjectStatus.NEEDS_HUMAN and user.route is Route.REVIEW, user
     passed(result, CNT_LONE, "table:legacy.mydept", "table:legacy.my_dept", "table:hr.mydept", "table:hr.my_dept")
     if not key.startswith("d NUMBER(4), FOREIGN"):     # the plan does not read an unnamed table-level key yet (FK-1)
         assert written in planned(ddl).refused[EMP]

@@ -31,6 +31,7 @@ from collections.abc import Iterable
 
 from app.contracts.object_ids import parse_object_id
 from app.migration.features import quoted_case_names, quoted_case_referrers, quoted_name_reason
+from app.parsers.unsupported_names import has_stand_in
 
 
 def _is_table(obj) -> bool:
@@ -103,9 +104,9 @@ def unclear_keys(tables: Iterable) -> dict[str, dict[str, tuple[str, ...]]]:
         for name in names:
             try:
                 found.append(make_unresolved_id(_normalized(split_reference(name)), default_schema=own))
-            except ValueError:                         # a name no id can hold: the reason still says it
+            except ValueError:
                 continue
-        return tuple(found)
+        return tuple(i for i in found if not has_stand_in(i))      # a name no id can hold: the reason still says it
 
     tables = list(tables)
     quoted = quoted_case_names(tables)
@@ -150,6 +151,8 @@ def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
 
     def problem(reference: str) -> str | None:
         """What is wrong with a referenced object itself."""
+        if has_stand_in(reference):                              # "My Table": to_quoted has it, with its real name
+            return None
         if reference.startswith("unresolved:"):
             if reference not in keys and classify_reference(reference, ()) == "system":
                 return None
@@ -192,7 +195,8 @@ def tables_that_cannot_migrate(objects: Iterable) -> dict[str, str]:
             reasons.append(types[object_id])
         if object_id in to_quoted:
             root = to_quoted[object_id]
-            reasons.append(quoted_name_reason(root, quoted[root], own=False, how="references"))
+            reasons.append(quoted_name_reason(root, quoted[root], own=False, how="references",
+                                              named_by=quoted.named_by.get(root, "")))
         reasons += unclear.get(object_id, ())
         said = {ref for refs in unclear.get(object_id, {}).values() for ref in refs}
         reasons += [f"it references {_shown(ref)}, {bad[ref]}" for ref in references[object_id]

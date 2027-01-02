@@ -29,6 +29,8 @@ from app.contracts import (
 )
 from app.parsers.statements import SourceStatement, changes_no_object, described, needs_slash, scan
 from app.migration.features import mask_oracle
+from app.parsers import unsupported_names
+from app.parsers.unsupported_names import has_stand_in, object_name
 from app.parsers.trigger_state import trigger_history, with_state
 from app.upload_schema import upload_schema
 
@@ -641,8 +643,9 @@ def _from_list_tables(masked: str) -> list[tuple[int, int]]:
 
 
 class UnsupportedTableName(MigrationInputError):
-    """A table later in a FROM list has a name no object id can hold ("My Table"). Leaving it out would
-    hide a dependency, so the upload is refused. The name itself is not repeated: it is text of the file."""
+    """A table later in a FROM list has an unquoted name no object id can hold (a number, letters outside
+    ASCII). Leaving it out would hide a dependency, so the upload is refused. The name itself is not repeated:
+    it is text of the file. A quoted one ("My Table") stops only what uses it (unsupported_names.py)."""
 
     def __init__(self, offset: int, where: str = ""):
         self.offset = offset           # where the name starts, in the text that was read
@@ -888,15 +891,11 @@ def extract_trigger_metadata(source: str) -> dict | None:
         ]
 
 
-    table_reference = re.sub(
-        r"\s+", "", trigger_match.group("table")
-    )
+    table_reference = _without_spaces(trigger_match.group("table"))
 
     # Include the optional schema qualification.
     if trigger_match.group("second"):
-        table_reference += "." + re.sub(
-            r"\s+", "", trigger_match.group("second")
-        )
+        table_reference += "." + _without_spaces(trigger_match.group("second"))
 
 
     return {
@@ -944,7 +943,13 @@ def split_reference(reference: str) -> list[str]:
 
 
 def _normalized(parts: list[str]) -> str:
-    return ".".join(normalize_name(part) for part in parts)
+    """The name as ids have it, with a stand-in for a quoted part no id can hold (unsupported_names.py)."""
+    return ".".join(object_name(part) for part in parts)
+
+
+def _without_spaces(reference: str) -> str:
+    """A name as written, without the spaces around its dots: hr . "My Table" -> hr."My Table"."""
+    return "".join(m.group() for m in re.finditer(r'"[^"]*"|[^\s"]+', reference))
 
 
 def name_regex(canonical: str) -> str:
@@ -1063,8 +1068,8 @@ class NameResolver:
         elif len(parts) <= 2:
             # emp where the upload declares "Emp" (or "Emp" where it declares EMP): one id, two objects to
             # Oracle. Say which spelling the upload has instead of "in no uploaded file".
-            schema = normalize_name(parts[0]) if len(parts) == 2 else normalize_name(current or self.schema)
-            declared = self.spellings.get((schema, normalize_name(parts[-1])))
+            schema = object_name(parts[0]) if len(parts) == 2 else normalize_name(current or self.schema)
+            declared = self.spellings.get((schema, object_name(parts[-1])))
             if declared is not None:
                 self.notes[found] = ("other_spelling", written, declared)
         return found
@@ -1152,7 +1157,7 @@ class NameResolver:
 
 def _raw_table_references(source: str) -> list[str]:
     """Table and view references as written (quotes kept), for resolution."""
-    reads, writes = _table_references(source, lambda value: re.sub(r"\s+", "", value))
+    reads, writes = _table_references(source, _without_spaces)
     return [*reads, *writes]
 
 
@@ -2028,6 +2033,10 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
     """
 
     discovered: list[dict] = []
+    loose: list[tuple[str, str]] = []                # (place, text) of each statement that is no object
+    for filename, content in sources.items():
+        if has_stand_in(content):
+            raise MigrationInputError(f"{filename}: names like unsupported_name_... are PixelVyne's own")
     spellings: dict[str, SchemaSpelling] = {}       # canonical schema -> first CREATE naming it
     unusable: list[SchemaSpelling] = []
     unread: list[UnreadStatement] = []
@@ -2043,10 +2052,13 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         for statement, first_line in split_statements_with_lines(cleaned):
             match = CREATE_PATTERN.search(statement)
             if not match:
+                loose.append((f"{filename} line {first_line}", statement))
                 continue
 
             kind = get_object_kind(match)
-            name = normalize_name(match.group("name"))
+            # A table, view or sequence can have a name no id can hold; a routine, trigger or package cannot.
+            named = object_name if kind in {"TABLE", "VIEW", "SEQUENCE"} else normalize_name
+            name = named(match.group("name"))
             line = _line_at(statement, match.start(), first_line)
             if match.group("guard") and kind.startswith("PACKAGE"):
                 # stricter than for the other kinds until a package made this way was compared with Oracle
@@ -2126,14 +2138,16 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
             merged[key]["source_parts"].append(item["source"])
             merged[key]["part_places"].append((item["filename"], item["line"]))
 
+    created = {key: tuple(item["source_parts"]) for key, item in merged.items()}        # before the ALTER TABLEs join them
     unread = _without(unread, _add_constraints(sources, merged))
 
     objects: list[IRObject] = []
+    units: list[unsupported_names.Unit] = []
     locations: dict[str, SourceLocation] = {}
     declared_names: dict[str, str] = {}
 
     # Second pass: extract metadata and construct IR.
-    for item in merged.values():
+    for key, item in merged.items():
         name = item["name"]
         kind = item["kind"]
         object_type = TYPE_MAP[kind]
@@ -2172,6 +2186,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         )
         locations[object_id] = SourceLocation(item["filename"], item["line"])
         declared_names[object_id] = item["declared"]
+        unit_members = []
         objects.append(
             IRObject(
                 object_id=object_id,
@@ -2222,6 +2237,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                     schema=item["schema_id"],
                     package=name,
                 )
+                unit_members.append((member_id, member["declared"], member["start"], member_source))
                 member_place = _member_location(item, member["start"])
                 if member_id not in locations:
                     locations[member_id] = member_place
@@ -2247,6 +2263,8 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
                         ),
                     )
                 )
+        units.append(unsupported_names.Unit(object_id, object_type.value, item["declared"],
+                                            "\n\n".join(created[key]), created[key], tuple(unit_members)))
 
     check_unique_object_ids(
         (obj.object_id, f"{obj.name} in {obj.source_file}")
@@ -2263,6 +2281,7 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         if obj.type == ObjectType.TABLE and (altered is None or obj.name in altered):
             obj.oracle_features = sorted({*obj.oracle_features, ALTERED_TABLE})
     reference_notes = resolve_object_dependencies(objects, declared_names, declared_schemas, synonyms)
+    _stop_unsupported_names(objects, units, loose)
 
     # ENABLE / DISABLE statements (OC-35)
     states, reenabled = trigger_history(sources, [o.object_id for o in objects if o.type is ObjectType.TRIGGER])
@@ -2281,6 +2300,34 @@ def parse_sources_detailed(sources: dict[str, str]) -> ParseResult:
         joined_words=frozenset().union(*map(joined_words, sources.values())),
         unread=tuple(unread),
     )
+
+
+def _stop_unsupported_names(objects: list[IRObject], units: list[unsupported_names.Unit],
+                            loose: list[tuple[str, str]]) -> None:
+    """When an object uses or declares a name no object id can hold, give every object that uses or reaches it the
+    name's marker as a dependency: features sends those to a person."""
+    used = {part for obj in objects for name in (obj.name, *obj.reads_tables, *obj.writes_tables, *obj.depends_on)
+            if has_stand_in(name) for part in re.split(r"[.:]", name) if has_stand_in(part)}
+    texts = [text for unit in units for text in unit.parts] + [text for _, text in loose]
+    written = {text[1:-1] for source in texts for text in re.findall(r'"[^"]+"', source)
+               if not unsupported_names.is_supported(text)}
+    if not used and not written:
+        return
+    names = {name for name in written if unsupported_names.stand_in(name) in used}
+    names |= unsupported_names.used_names(units, loose, create=CREATE_PATTERN, schema=DEFAULT_SCHEMA)
+    if not names and not used:
+        return
+    if not {unsupported_names.stand_in(name) for name in names} >= used:
+        raise unsupported_names.UnclearNameUse("the upload uses a name PixelVyne cannot handle (letters, digits, _, $ "
+                                               "and # only), and it was not found again in the text")
+    blocked = unsupported_names.find_blocked(units, loose, names, create=CREATE_PATTERN)
+    for obj in objects:
+        kept = {d for d in obj.depends_on if not (d.startswith("unresolved:") and has_stand_in(d))}
+        markers = {unsupported_names.marker(name, DEFAULT_SCHEMA) for name in blocked.get(obj.object_id, ())}
+        if not markers and (len(kept) < len(obj.depends_on) or has_stand_in(" ".join([obj.name, *kept]))):
+            raise unsupported_names.UnclearNameUse(f"{obj.object_id} uses a name PixelVyne cannot handle (letters, "
+                                                   "digits, _, $ and # only) in a way that was not found again")
+        obj.depends_on = sorted(kept | markers)
 
 
 def _add_constraints(sources: dict[str, str], merged: dict[tuple[str, str, str], dict]) -> list[tuple[str, int, str]]:

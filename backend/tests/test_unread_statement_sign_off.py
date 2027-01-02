@@ -133,12 +133,18 @@ def test_a_table_read_in_full_that_matches_still_passes():
     "TRUNCATE TABLE t;\n", "ALTER INDEX t_ix REBUILD;\n", "SET DEFINE OFF\n", "PROMPT made\n",
     "CREATE INDEX t_ix ON t (code);\n", "CREATE INDEX t_ix\n  ON legacy.t (code DESC, id)\n  TABLESPACE users NOLOGGING;\n",
     "CREATE INDEX t_ix ON t (code);\nDROP INDEX t_ix;\n", "DROP INDEX elsewhere_ix;\n",
-    "ALTER TABLE t RENAME CONSTRAINT a TO b;\n", 'ALTER TABLE "MY TAB" ADD x NUMBER;\n',
+    "ALTER TABLE t RENAME CONSTRAINT a TO b;\n",
     "ALTER SESSION SET NLS_DATE_FORMAT = 'DD-MON-RR' NLS_LANGUAGE = AMERICAN;\n",
     "ALTER SESSION SET EVENTS '10150 TRACE NAME CONTEXT FOREVER, LEVEL 1';\n", "ALTER SESSION ENABLE PARALLEL DML;\n",
 ])
 def test_a_statement_that_changes_no_uploaded_definition_downgrades_nothing(statement):
     assert set(statuses(result_of(TABLES + statement)).values()) == {PASSED}
+
+
+def test_a_change_to_a_table_with_a_name_no_id_can_hold_refuses_the_upload():
+    """Nothing says for certain which objects that name concerns (unsupported_names.py)."""
+    with pytest.raises(MigrationInputError, match="uses a name it cannot handle"):
+        result_of(TABLES + 'ALTER TABLE "MY TAB" ADD x NUMBER;\n')
 
 
 def test_dropping_an_object_before_it_is_created_is_only_the_usual_clean_up():

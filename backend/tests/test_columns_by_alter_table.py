@@ -11,7 +11,7 @@ from __future__ import annotations
 
 import pytest
 
-from app.contracts import ObjectStatus, RunStatus
+from app.contracts import MigrationInputError, ObjectStatus, RunStatus
 from app.migration.plsql_translator import column_types_from_ddl
 from app.migration.prepared_target import oracle_tables_by_schema
 from app.migration.table_constraints import statements
@@ -104,7 +104,6 @@ NOT_READ = {
     "add-default-on-null": ("ALTER TABLE emp ADD e NUMBER DEFAULT ON NULL 5;", "column e"),
     "add-no-type": ("ALTER TABLE emp ADD e;", "without a type"),
     "add-quoted": ('ALTER TABLE emp ADD "Amt" NUMBER;', "quoted name"),
-    "add-odd-name": ('ALTER TABLE emp ADD "MY AMT" NUMBER;', "quoted name"),
     "add-no-brackets": ("ALTER TABLE emp ADD e NUMBER, f DATE;", "column e"),
     "add-disabled-key": ("ALTER TABLE emp ADD e NUMBER(4) UNIQUE DISABLE;", "is DISABLE"),
     "add-there": ("ALTER TABLE emp ADD v VARCHAR2(9);", "declared more than once"),
@@ -142,6 +141,12 @@ def test_what_is_not_read_to_the_end_needs_a_person_and_stops_only_its_users(cha
     assert outcome.status is ObjectStatus.NEEDS_HUMAN and reason in outcome.reason, outcome
     blocked(result, "cnt_emp")
     passed(result, "table:legacy.lone", CNT_LONE, "table:hr.dept")
+
+
+def test_a_column_added_with_a_name_no_id_can_hold_refuses_the_upload():
+    """What the name in such a statement stands for is not told apart (unsupported_names.used_names)."""
+    with pytest.raises(MigrationInputError, match="uses a name it cannot handle"):
+        offline(DEPT + LONE + PLAIN + 'ALTER TABLE emp ADD "MY AMT" NUMBER;\n')
 
 
 @pytest.mark.parametrize("change", [

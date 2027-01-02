@@ -62,6 +62,7 @@ from app.migration.table_reach import with_unseen_uses
 from app.migration.table_support import outside_schema_map, tables_that_cannot_migrate, unclear_keys, unresolved_reference_kinds
 from app.parsers.dependency_analyzer import DependencyGraph
 from app.parsers.references import ObjectReferences
+from app.parsers.unsupported_names import has_stand_in
 from app.contracts.object_ids import normalize_identifier
 from app.contracts.readiness import redact
 
@@ -269,7 +270,8 @@ def build_readiness(
     stops: dict[str, list[str]] = {}       # object_id -> its own stopping references
     kinds = unresolved_reference_kinds(objects, graph)
     for (object_id, reference), kind in kinds.items():
-        if kind in _STOPPING_KINDS:            # system objects never block
+        # system objects never block; "My Table": a QUOTED_NAME finding on each object it reaches
+        if kind in _STOPPING_KINDS and not has_stand_in(reference):
             stops.setdefault(object_id, []).append(reference)
     # A table whose foreign key leads to an uploaded table of an unmapped schema is stopped the same way, with
     # all that uses it: that schema has no place in PostgreSQL until someone decides (FK-7, 28 Dec audit).
@@ -343,6 +345,11 @@ def build_readiness(
             elif obj.object_id in unusable and obj.object_id not in stops and obj.object_id not in stopped_by:
                 findings.append(_finding(FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None,
                                          f"{UNSUPPORTED_TABLE}: {unusable[obj.object_id]}"))
+            for reached in obj.depends_on:
+                if reached in quoted.named_by and obj.object_id not in quoted and obj.object_id not in unusable:
+                    findings.append(_finding(
+                        FindingCode.REVIEW_FEATURE, obj, locations.get(obj.object_id), None, None, f"{QUOTED_NAME}: "
+                        + quoted_name_reason(reached, quoted[reached], own=False, named_by=quoted.named_by[reached])))
 
     # Constructs, from the same feature report the converter routes by.
     for object_id, report in feature_reports(objects).items():

@@ -2455,7 +2455,7 @@
    "category": "quoted_names",
    "file": "cases/quoted_names/qn-012.sql",
    "title": "Quoted name with a space",
-   "objects": 0,
+   "objects": 1,
    "tests": 0,
    "uncertain": false
   },

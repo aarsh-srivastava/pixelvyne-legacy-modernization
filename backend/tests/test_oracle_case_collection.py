@@ -70,7 +70,7 @@ def test_every_known_finding_names_a_case_a_level_and_a_described_finding():
 
 
 V = runner.Verdict
-ONE = {"x": {"analysis": ("OC-21", (("crash", "", "ValueError"),))}}
+ONE = {"x": {"analysis": ("OC-22", (("crash", "", "ValueError"),))}}
 
 
 def test_only_the_documented_verdicts_count_as_a_known_finding():

@@ -276,7 +276,9 @@ def _quoted_reach(objects) -> dict[str, str]:
         node = queue.popleft()
         for user in users.get(node, ()):
             if user not in found:
-                found[user] = (f"uses {node}, declared as {quoted[node]}" if node in quoted
+                found[user] = (f"uses or reaches {quoted[node]}, a quoted name with characters PixelVyne does not support"
+                               if node in quoted.named_by else
+                               f"uses {node}, declared as {quoted[node]}" if node in quoted
                                else f"uses {node}, which {found[node]}")
                 queue.append(user)
     return found
