@@ -144,6 +144,27 @@ sequence numbers it draws are used up, on both databases.
 **Not shown by a run:** that the code in the Oracle copy is the code that was uploaded (only the names and
 kinds of objects are compared), and anything about another schema than the one migrated.
 
+## Known limits
+
+A `passed` object gave the same results in the tests that ran. **These cases are not covered, so `passed` does not rule them out:**
+
+- **A sequence number read back with a query.** Code that selects such a column and does more than compare it ends
+  `passed_needs_review` at best. The search is not complete: a number that a second table received from the first one is not
+  followed, and a column that the upload does not show a sequence to fill is not known.
+- **A trigger that renames `NEW`.** `REFERENCING NEW AS x` with `:x.n` filled from a sequence counts like `:NEW.n`, so other code
+  with `RETURNING n INTO v` stops. That both could be converted, by Gemini too, would not make them equivalent.
+- **SQL that is built when it runs.** The forms named above, Oracle's own packages, calls to anything that is not uploaded
+  or known, and names that nothing in the upload explains (`v := run_it;`) stop the object. `DBMS_OUTPUT` is the exception: it only writes
+  text, and with Gemini on code that uses it can be converted. None of this is proof that every way to run such SQL is found. A
+  missing function that is called like an uploaded column, or like something declared in the same object, is not seen.
+- **PostgreSQL settings** that are not checked: the list is in the next section.
+- **The moment around the commit.** When the outcome is not known, neither "it failed" nor "it is safe to run again" is meant.
+  Somebody has to look into the target first: it may hold everything.
+
+**What the payroll sample shows.** The complete run on a real Oracle (31 December 2026, commit `5001f4c`) has no disabled trigger,
+broken package, `IF NOT EXISTS`, `RETURNING`, `CURRVAL` or dynamic SQL. It shows that the rules for these leave the
+sample alone. It does not test them against Oracle.
+
 ## PostgreSQL settings
 
 A superuser can change how triggers and converted code run without touching a table: for the server, for all roles, a
